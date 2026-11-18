@@ -77,7 +77,7 @@ export const Config: Schema<Config> = Schema.object({
   greetingBatchPauseSeconds: Schema.number().default(30).description('旧配置兼容；工作台不再分组暂停'),
 })
 
-const HELP = '浏览器自动化与 AI 招聘助手：复用薪招网关操作已登录浏览器，并支持简历采集与薪人薪事入库。'
+const HELP = '招聘助手 - AI寻聘官：复用薪招网关操作已登录浏览器，并支持简历采集与薪人薪事入库。'
 const taskInputSchema = (schema: z.ZodType, kind: string) => {
   const input = z.toJSONSchema(schema, { io: 'input' })
   const properties = { ...input.properties }

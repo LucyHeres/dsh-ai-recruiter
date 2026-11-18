@@ -42,7 +42,7 @@ export function apply(ctx: Context) {
     return result.value as never
   }
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: 'ai-recruiter', inject: () => ({ rpc, navigation }) }, WorkbenchPage))
-  ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: 'ai-recruiter', label: 'AI 招聘工作台', order: 80 }, TalentSearchIcon))
+  ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: 'ai-recruiter', label: '招聘助手 - AI寻聘官', order: 80 }, TalentSearchIcon))
   registerSessionPanel(ctx, rpc, position => { navigation.visit(position); ctx.layout.selectPanel('ai-recruiter' as MainPanelId); if (ctx.sidebarRight.isExpanded()) ctx.sidebarRight.toggleExpanded() })}
 
 const statusNames: Record<WorkbenchJob['status'], string> = {
