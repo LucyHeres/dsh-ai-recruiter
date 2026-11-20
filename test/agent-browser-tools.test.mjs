@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import ts from 'typescript'
 
-// Transpile just this dependency graph into memory. No dist build or browser is
+// Transpile just this dependency graph into memory. No lib build or browser is
 // required, and createRequire retains the project's normal package resolution.
 const modules = new Map()
 async function moduleUrl(url) {

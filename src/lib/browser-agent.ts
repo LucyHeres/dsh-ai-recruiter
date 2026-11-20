@@ -32,6 +32,9 @@ export type BrowserAgentOptions = {
   tools: BrowserAgentTool[]
   signal: AbortSignal
   maxTurns?: number
+  /** A host milestone, never a model claim or refreshed snapshot/ref. */
+  progressKey?: () => string | number
+  maxTurnsWithoutProgress?: number
   maxDurationMs?: number
   modelTurnTimeoutMs?: number
   maxOutputTokens?: number
@@ -91,10 +94,12 @@ export async function runBrowserAgent(llm: Llm, route: Route, options: BrowserAg
   const modelTurnTimeoutMs = options.modelTurnTimeoutMs ?? 90000
   const maxOutputTokens = options.maxOutputTokens ?? 4096
   let turns = 0, modelMs = 0, toolMs = 0
+  let progressKey = options.progressKey?.(), turnsWithoutProgress = 0
   const result = (status: BrowserAgentResult['status'], message: string): BrowserAgentResult => ({ status, message, turns, modelMs, toolMs })
   if (options.inputImages?.length) return result('stopped', 'BROWSER_AGENT_IMAGE_ADMISSION_REQUIRED: 图片必须先经过宿主附件服务，不能静默降级为文本请求')
   if (!Number.isInteger(maxTurns) || maxTurns < 1 || !Number.isFinite(maxDurationMs) || maxDurationMs <= 0 || !Number.isFinite(modelTurnTimeoutMs) || modelTurnTimeoutMs <= 0
-    || !Number.isInteger(maxOutputTokens) || maxOutputTokens < 256 || maxOutputTokens > 8192) return result('stopped', 'BROWSER_AGENT_BUDGET_INVALID')
+    || !Number.isInteger(maxOutputTokens) || maxOutputTokens < 256 || maxOutputTokens > 8192
+    || options.maxTurnsWithoutProgress !== undefined && (!options.progressKey || !Number.isInteger(options.maxTurnsWithoutProgress) || options.maxTurnsWithoutProgress < 1)) return result('stopped', 'BROWSER_AGENT_BUDGET_INVALID')
   const deadline = new AbortController(), budgetError = failure('BROWSER_AGENT_DURATION_BUDGET')
   const timer = setTimeout(() => deadline.abort(budgetError), maxDurationMs)
   const signal = AbortSignal.any([options.signal, deadline.signal])
@@ -169,7 +174,7 @@ export async function runBrowserAgent(llm: Llm, route: Route, options: BrowserAg
       }
     }
     appendSeeds(options.initialToolResults ?? [])
-    for (; turns < maxTurns;) {
+    for (;;) {
       signal.throwIfAborted()
       if (options.isComplete?.()) return result('completed', '目标已完成')
       if (options.beforeTurn) {
@@ -178,6 +183,14 @@ export async function runBrowserAgent(llm: Llm, route: Route, options: BrowserAg
         finally { toolMs += Date.now() - started }
         signal.throwIfAborted()
         if (options.isComplete?.()) return result('completed', '目标已完成')
+      }
+      // The last navigation action can restore the fixed route. Give the host
+      // its final collection attempt before checking the inference budget.
+      if (turns >= maxTurns) return result('budget', 'BROWSER_AGENT_TURN_BUDGET: 已达到本次推理轮数上限')
+      const currentProgress = options.progressKey?.()
+      if (currentProgress !== progressKey) { progressKey = currentProgress; turnsWithoutProgress = 0 }
+      if (options.maxTurnsWithoutProgress !== undefined && turnsWithoutProgress >= options.maxTurnsWithoutProgress) {
+        return result('budget', 'BROWSER_AGENT_NO_PROGRESS_BUDGET: 浏览器连续恢复仍无新进展，已保留结果并停止')
       }
       // Resolve definitions each turn: new MCP tool schemas need no core changes.
       const registry = new Map<string, BrowserAgentTool>()
@@ -199,6 +212,7 @@ export async function runBrowserAgent(llm: Llm, route: Route, options: BrowserAg
       let assembler = new BlockAssembler()
       let finished = false, firstChunkMs: number | undefined, firstContentMs: number | undefined, chunks = 0
       turns++
+      turnsWithoutProgress++
       // 一次「流正常结束但没有 finish」不等于任务应该失败：它通常是提供方的瞬时
       // 抖动。只有整轮一个 chunk 都没产出时才重试一次，避免把可恢复的抖动直接
       // 变成任务失败（真实事故：交棒后 185ms 就以 MODEL_INCOMPLETE 结束整任务）。
@@ -366,7 +380,6 @@ export async function runBrowserAgent(llm: Llm, route: Route, options: BrowserAg
       groups.push([assistant, ...replies])
       if (completed) return result('completed', '目标已完成')
     }
-    return result('budget', 'BROWSER_AGENT_TURN_BUDGET: 已达到本次推理轮数上限')
   } catch (error) {
     const cause = fatalError ?? error
     log('warn', 'stopped', { turn: turns, errorCode: errorCode(cause), cancelled: options.signal.aborted, budget: deadline.signal.reason === budgetError })

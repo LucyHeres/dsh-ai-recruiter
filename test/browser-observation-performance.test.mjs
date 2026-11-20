@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { AgentBrowserTools } from '../dist/lib/agent-browser-tools.js'
-import { runBrowserAgent } from '../dist/lib/browser-agent.js'
-import { modelPageObservation } from '../dist/lib/model-observation.js'
+import { AgentBrowserTools } from '../lib/lib/agent-browser-tools.js'
+import { runBrowserAgent } from '../lib/lib/browser-agent.js'
+import { modelPageObservation } from '../lib/lib/model-observation.js'
 
 const origin = 'https://observed.test'
 const signal = () => new AbortController().signal

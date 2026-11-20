@@ -4,7 +4,7 @@ import { PLATFORMS, type JobOption, type Platform, type WorkbenchJob, type Workb
 import { SelectMenu } from '../components/select-menu.js'
 import { SidePanel } from '../components/side-panel.js'
 import { JobDescription } from '../components/job-description.js'
-import type { CommunicationSyncResult, SourcingCandidateDetail, SourcingJob, SourcingPosition, SourcingResults, SourcingResultCandidate, ReceivedResumeAttachment, ResumeDownloadChunk, CandidateListProfile } from '../../shared/sourcing.js'
+import type { CommunicationSyncResult, SourcingCandidateDetail, SourcingJob, SourcingRun, SourcingPosition, SourcingResults, SourcingResultCandidate, ReceivedResumeAttachment, ResumeDownloadChunk, CandidateListProfile } from '../../shared/sourcing.js'
 import { readResumeDownload } from '../received-resume-download.js'
 import { sourcingRunNotice } from '../../shared/sourcing-status.js'
 import { communicationLabels, communicationState, greetingLabel, greetingDetail, greetingNotice, hasGreeted } from '../../shared/communication.js'
@@ -14,6 +14,7 @@ import { renderPlatformTag } from '../components/platform-tag.js'
 import { defaultSourcingSettings, SOURCING_MAX_LIMIT, withSourcingJobDescription, type SourcingSettings } from '../../shared/sourcing-settings.js'
 import { isExtensionRequired, extensionNeedsSetup, extensionSetupMessage } from '../../shared/connection-status.js'
 import { useResizableSplit } from '../components/resizable-split.js'
+import type { SourcingStartObserver } from '../sourcing-start.js'
 
 type Rpc = <T>(method: string, request?: unknown, signal?: AbortSignal) => Promise<T>
 const stamp = (s: string) => new Date(s).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
@@ -24,6 +25,10 @@ const phases: Record<string, string> = { connecting: '正在连接浏览器扩�
 const channelStates = { queued: '等待中', running: '寻聘中', completed: '已完成', stopped: '已停止', failed: '未完成' }
 type CandidateFilters = { score: string; communication: string; received: string; platform: string }
 type TalentNotice = { message: string; error?: boolean }
+type SourcingLaunch = {
+  id: string; jobId: string; platforms: Platform[]; limit: number; minimumScore: number
+  status: 'starting' | 'confirming' | 'failed' | 'accepted'; job?: SourcingJob; error?: string
+}
 const emptyFilters: CandidateFilters = { score: 'all', communication: 'all', received: 'all', platform: 'all' }
 /** Result toasts carry a full sync summary; keep them readable before auto-dismiss. */
 const NOTICE_DURATION_MS = 6000
@@ -82,7 +87,7 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
   blockingReason?: string
   /** Undefined permits workbench history; null means this conversation has no execution. */
   executionId?: string | null
-  onStart: (settings: Record<string, unknown>) => void; onReconcile: () => void
+  onStart: (settings: Record<string, unknown>, observer?: SourcingStartObserver) => void; onReconcile: () => void
   onRequireExtension?: () => void
 }) {
   const [jobs, setJobs] = useState<JobOption[]>([])
@@ -95,7 +100,6 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
   const [limit, setLimit] = useState(20)
   const [results, setResults] = useState<SourcingResults>()
   const [roundId, setRoundId] = useState('all')
-  const resultRoundId = executionId === undefined ? roundId : executionId
   const [detailData, setDetailData] = useState<SourcingCandidateDetail>()
   const [view, setView] = useState<'requirements' | 'results'>('results')
   const [selectedKey, setSelectedKey] = useState('')
@@ -116,6 +120,8 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
   const [downloading, setDownloading] = useState('')
   const [jobDescription, setJobDescription] = useState<string>()
   const [candidateQuery, setCandidateQuery] = useState('')
+  const [launch, setLaunch] = useState<SourcingLaunch>()
+  const launchRequest = useRef<string>()
   const candidateSearch = useRef<HTMLInputElement>(null)
   const communicationRequest = useRef<AbortController>()
   const downloadRequest = useRef<AbortController>()
@@ -125,7 +131,7 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
   const filterMenu = useRef<HTMLDetailsElement>(null), feedbackMenu = useRef<HTMLDetailsElement>(null), attachmentMenu = useRef<HTMLDetailsElement>(null)
   useEffect(() => {
     setCommunicationNotice(undefined); setSyncingCommunication(false); setStartingUpload(false); setDownloading('')
-    return () => { communicationRequest.current?.abort(); communicationRequest.current = undefined; downloadRequest.current?.abort(); downloadRequest.current = undefined; uploadRequest.current?.abort(); uploadRequest.current = undefined }
+    return () => { launchRequest.current = undefined; communicationRequest.current?.abort(); communicationRequest.current = undefined; downloadRequest.current?.abort(); downloadRequest.current = undefined; uploadRequest.current?.abort(); uploadRequest.current = undefined }
   }, [jobId])
   useEffect(() => {
     if (!communicationNotice) return
@@ -162,9 +168,17 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
   }, [jobId, position?.id, availablePlatforms.join(',')])
   useEffect(() => { if (positionId && positionId !== jobId) changeJob(positionId) }, [positionId])
   const detailPane = useRef<HTMLElement>(null), listPane = useRef<HTMLDivElement>(null), wasMobileDetail = useRef(false)
-  const activeJob = state?.jobs.find(row => row.id === state.activeJobId)
-  const activeUpload = activeJob?.resumeSource === 'platform_received' && activeJob.jobId === jobId && ['queued', 'running', 'stopping'].includes(activeJob.status) ? activeJob : undefined
-  const currentActive = activeJob?.kind === 'talent_sourcing' && (activeJob as SourcingJob).jobId === jobId && (executionId === undefined || activeJob.id === executionId) && ['queued', 'running', 'stopping'].includes(activeJob.status)
+  const activeLaunch = launch?.jobId === jobId ? launch : undefined
+  const observedLaunchJob = state?.jobs.find(row => row.id === activeLaunch?.id && row.kind === 'talent_sourcing') as SourcingJob | undefined
+  const launchJob = observedLaunchJob && (!activeLaunch?.job || observedLaunchJob.updatedAt >= activeLaunch.job.updatedAt) ? observedLaunchJob : activeLaunch?.job
+  const resultRoundId = executionId === undefined ? roundId : launchJob?.id ?? executionId
+  const stateActiveJob = state?.jobs.find(row => row.id === state.activeJobId)
+  const activeJob = launchJob ?? stateActiveJob
+  const activeUpload = stateActiveJob?.resumeSource === 'platform_received' && stateActiveJob.jobId === jobId && ['queued', 'running', 'stopping'].includes(stateActiveJob.status) ? stateActiveJob : undefined
+  const currentActive = activeJob?.kind === 'talent_sourcing' && (activeJob as SourcingJob).jobId === jobId && (executionId === undefined || activeJob.id === resultRoundId) && ['queued', 'running', 'stopping'].includes(activeJob.status)
+  const expectedRunId = activeLaunch?.id ?? (currentActive && (resultRoundId === 'all' || resultRoundId === activeJob.id) ? activeJob.id : undefined)
+  // A task identity change triggers a fetch immediately and aborts the prior poll.
+  const progressRevision = `${expectedRunId ?? ''}:${activeLaunch?.status ?? ''}:${launchJob?.id ?? ''}`
   useEffect(() => { if (currentActive) setProgressExpanded(true) }, [currentActive])
   useEffect(() => { if (executionId !== undefined) { setSelectedKey(''); setDetailData(undefined); setMobileDetail(false); setDetail('analysis'); setError('') } }, [executionId])
 
@@ -201,7 +215,7 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
       finally { if (!abort.signal.aborted) timer = setTimeout(poll, 2000) }
     }
     void poll(); return () => { abort.abort(); clearTimeout(timer) }
-  }, [jobId, resultRoundId, rpc, reload])
+  }, [jobId, resultRoundId, rpc, reload, progressRevision])
   useEffect(() => {
     if (selectedTaskId && selectedTaskId !== selectedRecord?.id) setRoundId('all')
   }, [selectedTaskId])
@@ -213,10 +227,16 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
   }, [selectedRecord])
 
   const displayedResults = resultRoundId && results?.jobId === jobId && results.roundId === resultRoundId ? results : undefined
-  const displayedRun = executionId === undefined || displayedResults?.current?.id === executionId ? displayedResults?.current : undefined
-  const rounds = executionId === undefined ? displayedResults?.rounds ?? (results?.jobId === jobId ? results.rounds : []) : displayedResults?.rounds.filter(round => round.id === executionId) ?? []
+  const resultRun = displayedResults?.current
+  const matchingRun = (!expectedRunId || resultRun?.id === expectedRunId) && (executionId === undefined || resultRun?.id === resultRoundId) ? resultRun : undefined
+  const liveJob = expectedRunId && activeJob?.id === expectedRunId && activeJob.kind === 'talent_sourcing' ? activeJob as SourcingJob : undefined
+  const liveRun: SourcingRun | undefined = liveJob ? { ...liveJob, candidateCount: liveJob.channels.reduce((sum, channel) => sum + (channel.candidateCount ?? 0), 0) } : undefined
+  const displayedRun = liveRun && (!matchingRun || liveRun.updatedAt > matchingRun.updatedAt) ? liveRun : matchingRun
+  const launchPending = !!activeLaunch && !displayedRun && activeLaunch.status !== 'failed'
+  const launchLabel = activeLaunch?.status === 'failed' ? '启动失败' : activeLaunch?.status === 'confirming' ? '正在确认启动结果' : '正在启动本轮寻聘'
+  const rounds = executionId === undefined ? displayedResults?.rounds ?? (results?.jobId === jobId ? results.rounds : []) : displayedResults?.rounds.filter(round => round.id === resultRoundId) ?? []
   const { splitRoot, splitHandle } = useResizableSplit(!compact && view === 'results' && !!jobId && (!!displayedResults || rounds.length > 0))
-  const allCandidates = (displayedResults?.candidates ?? []).filter(row => executionId === undefined || row.roundId === executionId)
+  const allCandidates = (displayedResults?.candidates ?? []).filter(row => executionId === undefined || row.roundId === resultRoundId)
   const searchTerms = candidateQuery.normalize('NFKC').trim().toLowerCase().split(/\s+/).filter(Boolean)
   const candidates = allCandidates.filter(row =>
     (!row.scoring?.needsReview && row.score >= sourcingMinimumScore(row)) && (filter.score === 'all' || row.score >= Number(filter.score))
@@ -250,6 +270,7 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
   const validLimit = Number.isInteger(limit) && limit >= 1 && limit <= SOURCING_MAX_LIMIT
   const valid = !!effectivePosition && !!(effectivePosition.description.trim() || supplement.trim()) && selectedPlatforms.length > 0 && validLimit && Number.isInteger(minimumScore) && minimumScore >= 0 && minimumScore <= 100
   function changeJob(id: string) {
+    launchRequest.current = undefined; setLaunch(undefined)
     setJobId(id); setPosition(undefined); setPlatforms([]); setResults(undefined); setRoundId('all'); setDetailData(undefined); setSupplement(''); setSelectedKey(''); setView('results'); setFilter(emptyFilters); setError(''); setMobileDetail(false)
     setLimit(20); setMinimumScore(DEFAULT_MINIMUM_SCORE)
     setJobDescription(undefined)
@@ -267,7 +288,7 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
   }
   function changeView(next: 'requirements' | 'results') { setView(next) }
   function selectCandidate(key: string) { setSelectedKey(key); setDetail('analysis'); setMobileDetail(true) }
-  function changeRound(id: string) { setRoundId(id); setSelectedKey(''); setDetail('analysis'); setMobileDetail(false) }
+  function changeRound(id: string) { launchRequest.current = undefined; setLaunch(undefined); setRoundId(id); setSelectedKey(''); setDetail('analysis'); setMobileDetail(false) }
   useEffect(() => { detailPane.current?.scrollTo({ top: 0 }) }, [selected?.resultKey, detail])
   useEffect(() => {
     const pane = detailPane.current
@@ -355,13 +376,13 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
   async function stopSourcing() {
     if (!currentActive || stopping) return
     setStopping(true)
-    try { await rpc('stop', { id: state?.activeJobId }) }
+    try { await rpc('stop', { id: activeJob?.id }) }
     catch (e) { setError(e instanceof Error ? e.message : String(e)) }
     finally { setStopping(false) }
   }
   const actionStopping = currentActive && (stopping || activeJob?.status === 'stopping')
-  const actionDisabled = currentActive ? actionStopping : !jobId || locked || pending || !!busy || !extensionRequired && (positionLoading || !availablePlatforms.length)
-  const actionLabel = currentActive ? actionStopping ? '正在停止…' : '停止寻聘' : busy ? '正在处理…' : '开始寻聘'
+  const actionDisabled = currentActive ? actionStopping : launchPending || !jobId || locked || pending || !!busy || !extensionRequired && (positionLoading || !availablePlatforms.length)
+  const actionLabel = currentActive ? actionStopping ? '正在停止…' : '停止寻聘' : launchPending ? activeLaunch?.status === 'confirming' ? '正在确认…' : '正在启动…' : busy ? '正在处理…' : '开始寻聘'
   const ActionIcon = currentActive ? StopIcon : PlayIcon
   const startDisabledReason = !jobId ? '请先选择招聘职位'
     : pending ? '启动结果尚未确认，请刷新任务状态'
@@ -387,7 +408,24 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
     if (currentActive) { void stopSourcing(); return }
     if (requireExtension()) return
     if (!valid) { changeView('requirements'); return }
-    setError(''); onStart({ jobId, platforms: selectedPlatforms, supplement, ...(jobDescription === undefined ? {} : { jobDescription }), limit, minimumScore, autoGreet: true, confirmed: true }); setView('results')
+    if (launchRequest.current && launchRequest.current !== activeLaunch?.id) return
+    const id = crypto.randomUUID()
+    launchRequest.current = id
+    setLaunch({ id, jobId, platforms: [...selectedPlatforms], limit, minimumScore, status: 'starting' })
+    setProgressExpanded(true); setRoundId('all'); setView('results'); setError('')
+    const observer: SourcingStartObserver = {
+      accepted: job => {
+        if (launchRequest.current !== id || settingsJobId.current !== jobId || job.kind !== 'talent_sourcing' || job.id !== id) return
+        setLaunch(previous => previous?.id === id ? { ...previous, status: 'accepted', job: job as SourcingJob, error: undefined } : previous)
+      },
+      failed: (failure, uncertain) => {
+        if (launchRequest.current !== id || settingsJobId.current !== jobId) return
+        const message = failure instanceof Error ? failure.message : String(failure)
+        setLaunch(previous => previous?.id === id ? { ...previous, status: uncertain ? 'confirming' : 'failed', error: message } : previous)
+      },
+    }
+    try { onStart({ id, jobId, platforms: selectedPlatforms, supplement, ...(jobDescription === undefined ? {} : { jobDescription }), limit, minimumScore, autoGreet: true, confirmed: true }, observer) }
+    catch (failure) { observer.failed(failure, false) }
   }
   const hasFilters = searchTerms.length > 0 || executionId === undefined && roundId !== 'all' || Object.values(filter).some(value => value !== 'all')
   const activeFilterCount = Object.values(filter).filter(value => value && value !== 'all').length
@@ -412,7 +450,7 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
       <header className="air-hunt-progress-header" onClick={event => {
         if ((event.target as Element).closest('.air-hunt-toggle, .air-sourcing-context-actions')) return
         setProgressExpanded(v => !v)
-      }}><button type="button" className="air-hunt-toggle" aria-expanded={progressExpanded} aria-controls="air-hunt-progress-body" onClick={() => setProgressExpanded(v => !v)}><ChevronDownIcon aria-hidden="true" /><h2>寻聘进度</h2><span className={`air-sourcing-caption is-${displayedRun?.status || 'idle'}`}>{displayedRun ? states[displayedRun.status] : '尚未开始'}{displayedRun?.status === 'running' && <SourcingLoadingDots />}</span></button><div className="air-sourcing-context-actions">
+      }}><button type="button" className="air-hunt-toggle" aria-expanded={progressExpanded} aria-controls="air-hunt-progress-body" onClick={() => setProgressExpanded(v => !v)}><ChevronDownIcon aria-hidden="true" /><h2>寻聘进度</h2><span className={`air-sourcing-caption is-${displayedRun?.status || (activeLaunch?.status === 'failed' ? 'failed' : launchPending ? 'queued' : 'idle')}`}>{displayedRun ? states[displayedRun.status] : activeLaunch ? launchLabel : '尚未开始'}{(displayedRun?.status === 'running' || launchPending) && <SourcingLoadingDots />}</span></button><div className="air-sourcing-context-actions">
         <button type="button" className="air-button air-button-outline" disabled={!jobId} onClick={() => changeView('requirements')}><GearIcon aria-hidden="true" />寻聘设置</button>
         {actionButton()}
       </div></header>
@@ -421,9 +459,9 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
             <span className="air-sourcing-progress-label">已找到 <b>{displayedRun.candidateCount}</b> / {sourcingTotalTarget(displayedRun)} 人</span>
             <progress aria-label="本轮候选人评估进度" className="air-progress-track" max={sourcingTotalTarget(displayedRun)} value={displayedRun.candidateCount} />
             <span className="air-sourcing-phase">{batchRunning ? displayedRun.phase === 'searching' && displayedRun.sourceMode === 'search' ? '正在搜索候选人' : phases[displayedRun.phase || ''] || '正在处理本轮寻聘' : ''}</span>
-            <span className="air-sourcing-run-meta"><span>{executionId !== undefined ? '本次执行' : roundId === 'all' ? '最近一轮' : '所选轮次'}</span><time dateTime={displayedRun.createdAt}>{stamp(displayedRun.createdAt)}</time></span>
+            <span className="air-sourcing-run-meta"><span>{executionId !== undefined ? '本次执行' : activeLaunch ? '本轮寻聘' : roundId === 'all' ? '最近一轮' : '所选轮次'}</span><time dateTime={displayedRun.createdAt}>{stamp(displayedRun.createdAt)}</time></span>
           </div>
-          <div className="air-hunt-metrics"><span>最低匹配度 <b>{sourcingMinimumScore(displayedRun)}</b> 分</span><span>已扫描 <b>{displayedRun.scanned ?? displayedRun.candidateCount}</b> 人</span><span>已跳过 <b>{(displayedRun.skippedLowScore ?? 0) + (displayedRun.skippedByFilters ?? 0) + (displayedRun.skippedUnverified ?? 0)}</b> 人</span><span>已打招呼 <b>{displayedRun.greetings?.filter(hasGreeted).length ?? 0}</b> 人</span><span>{displayedRun.autoGreet ? '自动打招呼已开启' : '自动打招呼未开启'}</span></div>
+          <div className="air-hunt-metrics"><span>最低匹配度 <b>{sourcingMinimumScore(displayedRun)}</b> 分</span><span>已初筛 <b>{displayedRun.scanned ?? displayedRun.candidateCount}</b> 人</span><span title={displayedRun.listRejectedCount == null ? '历史轮次未记录初筛淘汰人数' : '在列表初筛阶段因条件不符或缺少依据被跳过，尚未进行详情评分'}>初筛淘汰 <b>{displayedRun.listRejectedCount ?? '未记录'}</b>{displayedRun.listRejectedCount != null && ' 人'}</span><span title={displayedRun.evaluatedCount == null ? '历史轮次未记录完成详情评估的人数' : '已读取简历并完成详情评估的人数'}>详情评估 <b>{displayedRun.evaluatedCount ?? '未记录'}</b>{displayedRun.evaluatedCount != null && ' 人'}</span><span title="已完成详情评估，但匹配分数低于本轮最低匹配度">低于分数线 <b>{displayedRun.skippedLowScore ?? 0}</b> 人</span><span title="包括初筛和详情评估中证据不足，以及无法可靠读取简历的人选">证据不足 <b>{displayedRun.skippedUnverified ?? 0}</b> 人</span><span>已跳过 <b>{(displayedRun.skippedLowScore ?? 0) + (displayedRun.skippedByFilters ?? 0) + (displayedRun.skippedUnverified ?? 0) + (displayedRun.skippedHardConditions ?? 0)}</b> 人</span><span>已打招呼 <b>{displayedRun.greetings?.filter(hasGreeted).length ?? 0}</b> 人</span><span>{displayedRun.autoGreet ? '自动打招呼已开启' : '自动打招呼未开启'}</span></div>
           {['stopped', 'failed', 'unknown'].includes(displayedRun.status) && <p className="air-hunt-notice" role="status">{sourcingRunNotice(displayedRun)}</p>}
           <details className="air-sourcing-execution" key={displayedRun.id}><summary>执行详情</summary>
             <div className="air-sourcing-execution-body">
@@ -434,7 +472,12 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
             </div>
           </details>
         </div>
-</> : <div className="air-hunt-idle"><span>{selectedPlatforms.map(platform => PLATFORMS[platform].label).join(' / ') || (positionLoading ? '正在读取职位发布渠道…' : availablePlatforms.length ? '请选择本轮寻聘平台' : positionChannels?.length ? '当前发布渠道暂不支持自动寻聘' : '当前职位暂无可寻聘的发布渠道')}</span><span>每个平台 {limit} 人 · 共 {limit * selectedPlatforms.length} 人</span><span>最低匹配度 {Number.isInteger(minimumScore) ? `${minimumScore} 分` : '未设置'}</span><span>自动打招呼已开启</span></div>}</div>}
+</> : activeLaunch ? <div className="air-sourcing-run" role="status" aria-live="polite" aria-busy={launchPending}>
+          <div className="air-sourcing-run-summary"><span className="air-sourcing-phase">{launchLabel}{launchPending && <SourcingLoadingDots />}</span><span>{activeLaunch.platforms.map(platform => PLATFORMS[platform].label).join(' / ')}</span></div>
+          <div className="air-hunt-metrics"><span>每个平台 {activeLaunch.limit} 人 · 共 {activeLaunch.limit * activeLaunch.platforms.length} 人</span><span>最低匹配度 <b>{activeLaunch.minimumScore}</b> 分</span></div>
+          {activeLaunch.status === 'confirming' && <p className="air-hunt-notice">启动请求暂未确认，正在核对本轮任务，请勿重复启动。</p>}
+          {activeLaunch.status === 'failed' && <p className="air-hunt-notice">{activeLaunch.error || '本轮寻聘未能启动，请重试。'}</p>}
+        </div> : <div className="air-hunt-idle"><span>{selectedPlatforms.map(platform => PLATFORMS[platform].label).join(' / ') || (positionLoading ? '正在读取职位发布渠道…' : availablePlatforms.length ? '请选择本轮寻聘平台' : positionChannels?.length ? '当前发布渠道暂不支持自动寻聘' : '当前职位暂无可寻聘的发布渠道')}</span><span>每个平台 {limit} 人 · 共 {limit * selectedPlatforms.length} 人</span><span>最低匹配度 {Number.isInteger(minimumScore) ? `${minimumScore} 分` : '未设置'}</span><span>自动打招呼已开启</span></div>}</div>}
     </section>
     {error && <div className="air-alert" role="alert">{error}<button type="button" className="air-text-button" onClick={() => setError('')}>关闭</button></div>}
     {pending && <div className="air-pending"><p>任务启动结果暂未确认，请刷新任务状态后再操作。</p><button type="button" className="air-text-button" disabled={!!busy} onClick={onReconcile}>刷新任务状态</button></div>}

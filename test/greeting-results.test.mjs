@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { greetingResultRows, taskResultRows } from '../dist/shared/greeting-results.js'
+import { greetingResultRows, taskResultRows } from '../lib/shared/greeting-results.js'
 const row = (name, stage, n, extra = {}) => ({ key: `${name}-${n}`, name, stage, detail: `${stage}-${n}`, updatedAt: `2026-10-16T07:00:0${n}Z`, ...extra })
 test('historical failed attempts followed by confirmation show two people rather than four attempts', () => {
   const raw = [row('王冠奇', 'failed', 1), row('王冠奇', 'succeeded', 2, { confirmedAt: 'confirmed' }),

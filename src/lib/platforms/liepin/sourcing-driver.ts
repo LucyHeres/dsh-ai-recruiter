@@ -35,8 +35,8 @@ export class LiepinSourcingDriver implements SourcingDriver {
   private readonly evidence: LiepinSearchEvidence
   private readonly names: string[]
   private listDocument?: string
-  private advanced?: string
   private stalledAdvances = 0
+  private stalledSignature?: string
   private openedSource?: string
   private cardView?: { page: any; cards: SourcingCard[] }
   private readonly recommendation: boolean
@@ -172,7 +172,7 @@ export class LiepinSourcingDriver implements SourcingDriver {
     await this.browser.click(search.ref)
     const proof = await this.searchProof()
     this.listDocument = this.page().documentId
-    this.advanced = undefined
+    this.stalledAdvances = 0
     return proof
   }
   private async prepareRecommendation(): Promise<SearchConfirmation> {
@@ -231,7 +231,7 @@ export class LiepinSourcingDriver implements SourcingDriver {
       }
     }
     const proof = await this.searchProof()
-    this.listDocument = this.page().documentId; this.advanced = undefined; this.stalledAdvances = 0
+    this.listDocument = this.page().documentId; this.stalledAdvances = 0
     return proof
   }
   async cards(options: { refresh?: boolean } = {}): Promise<SourcingCard[]> {
@@ -406,18 +406,34 @@ export class LiepinSourcingDriver implements SourcingDriver {
     // Timers, online hints, item counts and document scroll coordinates cannot
     // prove that the candidate list advanced. Only the visible identities do.
     const signature = hash(cards.map(card => card.sourceId).sort())
-    this.stalledAdvances = signature === this.advanced ? this.stalledAdvances + 1 : 0
+    if (signature !== this.stalledSignature) this.stalledAdvances = 0
     if (this.stalledAdvances >= 2) throw new SourcingHandoff('list_no_progress')
-    this.advanced = signature
     const next = page.items.filter((i: any) => inViewport(i, page) && normalized(i.name) === '下一页' && !statesOf(i).includes('disabled'))
     if (next.length === 1) await this.browser.click(next[0].ref)
     else {
-      const labels = new Set([...greetingLabels('liepin'), ...completedGreetingLabels])
-      const anchor = page.items.find((item: any) => inViewport(item, page) && labels.has(normalized(item.name)) && nameOf(normalized(item.context?.text)))
+      // The lowest verified card avoids sticky headers and floating controls
+      // over the first card. Never use a business-write button as the wheel anchor.
+      const anchor = [...cards].reverse().map(card => page.items.find((item: any) => item.ref === card.openRef))
+        .find(item => item && inViewport(item, page))
       if (!anchor) throw new SourcingHandoff('candidate_scroll_anchor_unverified')
       await this.browser.execute('browser_scroll', { ...this.browser.locator(anchor.ref),
-        deltaY: Math.min(500, Math.max(120, Math.floor(Number(page.viewport?.height ?? 600) * 0.5))), purpose: 'navigation' })
+        deltaY: Math.min(900, Math.max(120, Math.floor(Number(page.viewport?.height ?? 600) * (this.stalledAdvances ? .8 : .5)))), purpose: 'navigation' })
     }
+    // A wheel receipt can precede smooth scrolling and infinite-list loading.
+    // Re-observe before another wheel or a model handoff; refs, timers and raw
+    // scroll coordinates alone never count as candidate-list progress.
+    for (const ms of [0, 80, 160, 320]) {
+      if (ms) await delay(ms, undefined, { signal: this.context.signal })
+      await this.browser.snapshot('dom', true)
+      const fresh = await this.cards({ refresh: false })
+      if (this.hasEnd(this.page()) || hash(fresh.map(card => card.sourceId).sort()) !== signature) {
+        this.stalledAdvances = 0
+        this.stalledSignature = undefined
+        return {}
+      }
+    }
+    this.stalledAdvances++
+    this.stalledSignature = signature
     return {}
   }
   async greeting(name: string, candidateKey: string) {

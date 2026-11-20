@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { BOSS_RESUME_IMPORT_ROUTE, BOSS_SOURCING_ROUTE } from '../dist/lib/platforms/boss/ai-route.js'
-import { bossDefinition } from '../dist/lib/platforms/boss/definition.js'
-import { recruitmentPlatform } from '../dist/lib/platforms/registry.js'
-import { resumeAgentSystem } from '../dist/lib/resume-agent.js'
+import { BOSS_RESUME_IMPORT_ROUTE, BOSS_SOURCING_ROUTE } from '../lib/lib/platforms/boss/ai-route.js'
+import { bossDefinition } from '../lib/lib/platforms/boss/definition.js'
+import { recruitmentPlatform } from '../lib/lib/platforms/registry.js'
+import { resumeAgentSystem } from '../lib/lib/resume-agent.js'
 
 test('BOSS 寻聘路径包含真实详情读取与图片正文核验', () => {
   const boss = recruitmentPlatform('boss')

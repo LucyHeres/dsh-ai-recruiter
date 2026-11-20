@@ -5,7 +5,7 @@ import { createRequire } from 'node:module'
 import { runInNewContext } from 'node:vm'
 
 const require = createRequire(import.meta.url)
-const source = await readFile(new URL('../dist/client.js', import.meta.url), 'utf8')
+const source = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
 
 function fixture() {
   let factory, states = [], effects = [], index = 0, refs = [], refIndex = 0, responder = () => ({})

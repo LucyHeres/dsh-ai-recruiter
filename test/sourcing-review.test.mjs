@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { communicationIndex, candidateCommunication, sourcingResults, taskHistoryPage } from '../dist/lib/sourcing-review.js'
-import { hash } from '../dist/lib/store.js'
+import { communicationIndex, candidateCommunication, sourcingResults, taskHistoryPage } from '../lib/lib/sourcing-review.js'
+import { hash } from '../lib/lib/store.js'
 const url = 'https://www.liepin.com/resume/known'
 const candidate = { profileUrl: url, platform: 'liepin' }
 const greeting = result => ({ kind:'greeting', platform:'liepin', results: [{ key:hash(['liepin',url]),name:'同名人',identityKind:'url',...result }] })
@@ -16,7 +16,7 @@ test('task history and rounds use the full per-platform target and preserve hist
 })
 
 test('historical and configured executions apply their own thresholds to results and position counts',async()=>{
- const {positionOverview}=await import('../dist/lib/position-overview.js')
+ const {positionOverview}=await import('../lib/lib/position-overview.js')
  const jobs=[{id:'legacy',score:55},{id:'lower',score:35,minimumScore:30},{id:'higher',score:75,minimumScore:80},{id:'zero',score:0,minimumScore:0}].map((row,i)=>({...row,kind:'talent_sourcing',jobId:'java',createdAt:`2026-10-${10+i}`,updatedAt:'now',status:'completed',limit:10,detail:'',channels:[],supplement:'',candidates:[{...candidate,profileUrl:`${url}/${row.id}`,key:row.id,name:'示例',score:row.score,scope:'online',fields:[],collectedAt:'now'}],results:[]}))
  const all=sourcingResults(jobs,'java','all',new Map())
  assert.deepEqual(all.candidates.map(row=>row.key),['zero','lower'])
@@ -54,8 +54,8 @@ test('unified task history paginates across all three task types without leaking
 })
 
 test('records API opens tasks beyond the recent state window and enriches only the requested sourcing batch', async () => {
-  const { Workbench } = await import('../dist/lib/workbench.js')
-  const { Store } = await import('../dist/lib/store.js')
+  const { Workbench } = await import('../lib/lib/workbench.js')
+  const { Store } = await import('../lib/lib/store.js')
   const { mkdtemp, rm } = await import('node:fs/promises')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
@@ -97,8 +97,8 @@ test('all-round results include rounds older than the former 50-round window wit
  assert.throws(()=>sourcingResults([...jobs,foreign],'java','foreign',new Map()),/没有这轮/)
 })
 test('result and detail APIs preserve per-round scoring evidence and cannot cross positions',async()=>{
- const {Workbench}=await import('../dist/lib/workbench.js')
- const {Store}=await import('../dist/lib/store.js')
+ const {Workbench}=await import('../lib/lib/workbench.js')
+ const {Store}=await import('../lib/lib/store.js')
  const {mkdtemp,rm}=await import('node:fs/promises')
  const {tmpdir}=await import('node:os');const {join}=await import('node:path');const {randomUUID}=await import('node:crypto')
  const dir=await mkdtemp(join(tmpdir(),'sourcing-rounds-'))
@@ -128,8 +128,8 @@ test('communication status follows the observed resume ID across tasks without m
 })
 
 test('corrected BOSS candidate aliases retain communication and resume receipt while two raw greeting receipts count one person',async()=>{
- const {positionOverview}=await import('../dist/lib/position-overview.js')
- const {candidateResumeReceipt,candidateContactKeys}=await import('../dist/lib/candidate-contact.js')
+ const {positionOverview}=await import('../lib/lib/position-overview.js')
+ const {candidateResumeReceipt,candidateContactKeys}=await import('../lib/lib/candidate-contact.js')
  const person={key:'canonical',identityAliases:['before-greeting','after-greeting'],name:'李哲',platform:'boss',profileUrl:'',score:68,scope:'online',fields:[],collectedAt:'now'}
  const greetings=[{key:'receipt-1',candidateKey:'before-greeting',platform:'boss',stage:'succeeded',clickedAt:'past'},
   {key:'receipt-2',candidateKey:'after-greeting',platform:'boss',stage:'skipped',knownContacted:true}]

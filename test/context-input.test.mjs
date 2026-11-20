@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { readObjectInput } from '../dist/lib/object-input.js'
-import { readBusinessContext } from '../dist/lib/business-context.js'
+import { readObjectInput } from '../lib/lib/object-input.js'
+import { readBusinessContext } from '../lib/lib/business-context.js'
 
 const query = { hireStatus: 0, limit: 50, offset: 0 }
 const signal = new AbortController().signal

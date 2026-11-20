@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { ArrowTopRightIcon, Cross2Icon, DesktopIcon, ReloadIcon } from '@radix-ui/react-icons'
-import { EXTENSION_INSTALL_URL, MINIMUM_EXTENSION_VERSION, type ExtensionInstallation } from '../../shared/workbench.js'
+import { EXTENSION_INSTALL_URL, EXTENSION_UPGRADE_URL, MINIMUM_EXTENSION_VERSION, type ExtensionInstallation } from '../../shared/workbench.js'
 import { EXTENSION_MISSING_MESSAGE, EXTENSION_UPGRADE_MESSAGE, EXTENSION_UNCONFIRMED_MESSAGE, EXTENSION_DESCRIPTION, extensionNeedsSetup, extensionSetupMessage } from '../../shared/connection-status.js'
 
 type Rpc = <T>(method: string, request?: unknown, signal?: AbortSignal) => Promise<T>
@@ -71,10 +71,10 @@ export function ExtensionInstallGuide({ missing, outdated, unconfirmed, version,
     <section ref={dialog} role="dialog" tabIndex={-1} className="air-extension-guide" aria-labelledby="air-extension-guide-title" aria-describedby="air-extension-guide-description">
     <header><span className="air-extension-guide-icon"><DesktopIcon aria-hidden="true" /></span><button type="button" className="air-icon-button" aria-label="关闭安装引导" onClick={onClose}><Cross2Icon aria-hidden="true" /></button></header>
     <h2 id="air-extension-guide-title">{outdated ? EXTENSION_UPGRADE_MESSAGE : unconfirmed ? EXTENSION_UNCONFIRMED_MESSAGE : missing ? EXTENSION_MISSING_MESSAGE : '安装【薪招】浏览器扩展'}</h2>
-    <p id="air-extension-guide-description">{EXTENSION_DESCRIPTION}{version ? `当前版本为 ${version}。` : ''}需要 {MINIMUM_EXTENSION_VERSION} 或更高版本。</p>
+    <p id="air-extension-guide-description">{EXTENSION_DESCRIPTION}{version ? `当前版本为 ${version}。` : ''}需要 {MINIMUM_EXTENSION_VERSION} 或以上版本。</p>
     {notice && <p className="air-extension-guide-notice" role="status">{notice}</p>}
     <div className="air-extension-guide-actions">
-      <a className="air-button air-button-primary" href={EXTENSION_INSTALL_URL} target="_blank" rel="noreferrer">{outdated ? '去升级薪招' : '去安装薪招'}<ArrowTopRightIcon aria-hidden="true" /></a>
+      <a className="air-button air-button-primary" href={outdated ? EXTENSION_UPGRADE_URL : EXTENSION_INSTALL_URL} target="_blank" rel="noreferrer">{outdated ? '去升级薪招' : '去安装薪招'}<ArrowTopRightIcon aria-hidden="true" /></a>
       <button type="button" className="air-button air-button-outline" disabled={checking} onClick={onCheck}><ReloadIcon aria-hidden="true" />{checking ? '正在检测…' : outdated ? '已升级，重新检测' : '已安装，重新检测'}</button>
     </div>
     </section>

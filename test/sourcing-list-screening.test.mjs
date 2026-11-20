@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { assessListCandidate, validateListCriteria } from '../dist/lib/sourcing/list-screening.js'
-import { requirementsSpec } from '../dist/lib/sourcing/contracts.js'
-import { evaluateSources } from '../dist/lib/sourcing/evaluator.js'
+import { assessListCandidate, validateListCriteria } from '../lib/lib/sourcing/list-screening.js'
+import { requirementsSpec } from '../lib/lib/sourcing/contracts.js'
+import { evaluateSources } from '../lib/lib/sourcing/evaluator.js'
+import { resolveSalaryAssessment } from '../lib/lib/sourcing/salary.js'
 
 const source = '年龄35岁以下；工作经验5-10年；期望工作城市北京；学历本科；有甲公司任职经历；期望月薪20-30K'
 const criteria = [
@@ -58,7 +59,7 @@ test('preview model only receives six-dimensional list requirements, never detai
     assert.deepEqual(options.goal.listCriteria, requirements.listCriteria)
     assert.equal(options.tools[0].inputSchema.properties.candidates.items.properties.assessments, undefined)
     assert.match(options.system, /不能把现居城市当作工作意向/)
-    assert.match(options.system, /不能仅凭区间有交集/)
+    assert.match(options.goal.salaryPolicy, /不能要求候选人期望区间完整包含或完整落入职位预算/)
     const candidates = options.goal.candidates.map(s => ({ sourceId: s.sourceId, listAssessments: requirements.listCriteria.map(c => ({ field: c.field, state: s.sourceId === 'second' && c.field === 'age' ? 'mismatch' : 'match', evidenceId: 0, reason: 'Explicit list evidence' })) }))
     await assert.rejects(options.tools[0].execute({ candidates: [candidates[0], candidates[0]] }), /SOURCE_MISMATCH/)
     await assert.rejects(options.tools[0].execute({ candidates: candidates.map(c => ({ ...c, listAssessments: c.listAssessments.map(r => ({ ...r, evidenceId: 999 })) })) }), /EVIDENCE_MISSING/)
@@ -69,6 +70,40 @@ test('preview model only receives six-dimensional list requirements, never detai
   assert.equal(assessListCandidate(requirements.listCriteria, result[1].listAssessments, sources[1].text).qualified, false)
   assert.deepEqual(result[0].assessments, [])
   assert.equal(result[1].listAssessments[0].quote, sources[1].text)
+})
+
+test('ordinary employer budgets compare affordability rather than requiring containment of salary ranges', () => {
+  const budget = { field: 'salary', requirement: '薪资范围10000–15000元/月', quote: '薪酬范围：10000–15000' }
+  for (const [salary, state] of [['8-13K', 'match'], ['9-10K', 'match'], ['7-8K', 'match'], ['15-20K', 'match'], ['18-25K', 'mismatch'], ['8千-1.3万/月', 'match']]) {
+    const text = `陈先生，期望薪资${salary}`
+    const row = resolveSalaryAssessment(budget, { field: 'salary', state: 'mismatch', quote: text, reason: '旧模型区间判断' }, text)
+    assert.equal(row.state, state, salary)
+    assert.ok(text.includes(row.quote))
+    assert.equal(assessListCandidate([budget], [row], text).qualified, state === 'match')
+  }
+})
+
+test('salary checks preserve explicit constraints and never confuse current pay, currencies or annual packages', () => {
+  const budget = { field: 'salary', requirement: '预算10-15K/月', quote: '预算10-15K/月' }
+  const original = text => ({ field: 'salary', state: 'unknown', quote: '', reason: '等待核实' })
+  for (const text of ['目前薪资8-13K', '期望年薪20-30万', '期望月薪8-13K美元', '期望薪资面议', '期望薪资1-2万', '期望薪资8-13K，底薪加提成', '负责营收8-13K', '期望工作城市深圳；目前月薪8-13K']) {
+    const row = resolveSalaryAssessment(budget, original(text), text)
+    assert.equal(row.state, 'unknown', text)
+  }
+  for (const requirement of ['当前薪资10-15K', '期望薪资必须在10-15K范围内', '期望薪资至少10K']) {
+    const row = original(''); assert.equal(resolveSalaryAssessment({ ...budget, requirement }, row, '期望薪资8-13K'), row)
+  }
+  const row = resolveSalaryAssessment(budget, original(''), '目前月薪30K；期望薪资8-13K/月')
+  assert.equal(row.state, 'match'); assert.equal(row.quote, '期望薪资8-13K/月')
+})
+
+test('host salary validation corrects a source-bound model rejection before the candidate reaches preflight', async () => {
+  const requirements = { criteria: [], listCriteria: [{ field: 'salary', requirement: '月薪预算10000–15000元/月', quote: '10000–15000' }] }
+  const [result] = await evaluateSources(async options => {
+    await options.tools[0].execute({ candidates: [{ sourceId: 'person', listAssessments: [{ field: 'salary', state: 'mismatch', evidenceId: 0, reason: '8-13K未覆盖整个10-15K区间' }] }] })
+    return done
+  }, requirements, [{ sourceId: 'person', name: '陈先生', text: '陈先生；期望薪资8-13K' }], signal(), undefined, 'preview')
+  assert.equal(result.listAssessments[0].state, 'match')
 })
 
 test('omitted list evidence remains unknown, while no configured list requirements avoids a model call', async () => {

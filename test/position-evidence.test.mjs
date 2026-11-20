@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { findPositionEvidence, verifyPositionEvidence } from '../dist/lib/position-evidence.js'
-import { positionBusinessIds, positionChoices } from '../dist/lib/position-controls.js'
-import { bossDocumentTitle, verifyBossDocumentPosition } from '../dist/lib/platforms/boss/search-evidence.js'
+import { findPositionEvidence, verifyPositionEvidence } from '../lib/lib/position-evidence.js'
+import { positionBusinessIds, positionChoices } from '../lib/lib/position-controls.js'
+import { bossDocumentTitle, verifyBossDocumentPosition } from '../lib/lib/platforms/boss/search-evidence.js'
 
 const job = { platform: 'liepin', jobId: 'host-job', jobName: 'Java工程师', platformJobs: [{ id: '123', name: 'Java工程师' }] }
 const current = (elementId, extra = {}) => ({ ref: 'position', role: 'tab', name: 'Java工程师', states: ['selected'], elementId, ...extra })

@@ -11,6 +11,7 @@ import type { JobOption, WorkbenchState } from '../shared/workbench.js'
 import type { SourcingJob } from '../shared/sourcing.js'
 import { SelectMenu } from './components/select-menu.js'
 import { SourcingPanel } from './features/sourcing-panel.js'
+import { startWasRejected, type SourcingStartObserver } from './sourcing-start.js'
 import { useExtensionSetup } from './components/extension-setup.js'
 import { isExtensionRequired } from '../shared/connection-status.js'
 import { taskResultRows } from '../shared/greeting-results.js'
@@ -89,6 +90,7 @@ export function SessionRecruitmentPanel({ sessionId, rpc, openWorkbench }: Props
   const [reloadPositions, setReloadPositions] = useState(0)
   const pending = useRef<{ sessionId: string; task: Record<string, unknown> & { id: string } }>()
   const actionLock = useRef(false), mounted = useRef(true)
+  const startObserver = useRef<SourcingStartObserver>()
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
   useEffect(() => {
     const abort = new AbortController()
@@ -133,14 +135,23 @@ export function SessionRecruitmentPanel({ sessionId, rpc, openWorkbench }: Props
     }
     finally { actionLock.current = false; if (mounted.current) setBusy('') }
   }
-  function start(settings: Record<string, unknown>) {
+  function start(settings: Record<string, unknown>, observer?: SourcingStartObserver) {
     if (setup.required) { setup.show(); return }
     void perform('启动任务', async () => {
-      const request = { sessionId, task: { ...settings, kind: 'talent_sourcing', id: crypto.randomUUID() } }
+      const request = { sessionId, task: { ...settings, kind: 'talent_sourcing', id: typeof settings.id === 'string' ? settings.id : crypto.randomUUID() } }
       pending.current = request
-      await rpc('startSessionTask', request)
-      const value = await rpc<WorkbenchState>('state')
+      startObserver.current = observer
+      let job: WorkbenchJob
+      try { job = await rpc<WorkbenchJob>('startSessionTask', request) }
+      catch (failure) {
+        const rejected = startWasRejected(failure) || isExtensionRequired(failure)
+        if (rejected) pending.current = undefined
+        observer?.failed(failure, !rejected)
+        throw failure
+      }
+      observer?.accepted(job)
       pending.current = undefined
+      const value = await rpc<WorkbenchState>('state')
       if (mounted.current) setWorkbench(value)
     })
   }
@@ -148,7 +159,8 @@ export function SessionRecruitmentPanel({ sessionId, rpc, openWorkbench }: Props
     void perform('刷新任务状态', async () => {
       const request = pending.current; if (!request) return
       const value = await rpc<SessionTasks>('sessionTasks', { sessionId })
-      if (!value.jobs.some(job => job.id === request.task.id)) await rpc('startSessionTask', request)
+      const existing = value.jobs.find(job => job.id === request.task.id)
+      startObserver.current?.accepted(existing ?? await rpc<WorkbenchJob>('startSessionTask', request))
       const next = await rpc<WorkbenchState>('state')
       pending.current = undefined
       if (mounted.current) setWorkbench(next)

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
-import { liepinPromotionClose, dismissLiepinPromotion } from '../dist/lib/platforms/liepin/promotion-overlay.js'
-import { LiepinSourcingDriver } from '../dist/lib/platforms/liepin/sourcing-driver.js'
-import { recruitmentPlatform } from '../dist/lib/platforms/registry.js'
-import { SourcingBrowser } from '../dist/lib/sourcing/browser.js'
-import { assertSourcingNavigation } from '../dist/lib/sourcing-policy.js'
-import { modelPageObservation } from '../dist/lib/model-observation.js'
+import { liepinPromotionClose, dismissLiepinPromotion } from '../lib/lib/platforms/liepin/promotion-overlay.js'
+import { LiepinSourcingDriver } from '../lib/lib/platforms/liepin/sourcing-driver.js'
+import { recruitmentPlatform } from '../lib/lib/platforms/registry.js'
+import { SourcingBrowser } from '../lib/lib/sourcing/browser.js'
+import { assertSourcingNavigation } from '../lib/lib/sourcing-policy.js'
+import { modelPageObservation } from '../lib/lib/model-observation.js'
 
 const captured = JSON.parse(readFileSync(new URL('./fixtures/liepin-promotion-overlay.json', import.meta.url)))
 const signal = () => new AbortController().signal

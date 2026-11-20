@@ -3,8 +3,8 @@ import { test } from 'node:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DeveloperLog } from '../dist/lib/developer-log.js'
-import { XinClient } from '../dist/lib/xin-client.js'
+import { DeveloperLog } from '../lib/lib/developer-log.js'
+import { XinClient } from '../lib/lib/xin-client.js'
 
 const token = 'test-access-sensitive', session = 'test-session-sensitive', csrf = 'test-csrf-sensitive'
 const auth = {

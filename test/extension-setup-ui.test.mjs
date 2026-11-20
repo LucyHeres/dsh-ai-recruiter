@@ -13,7 +13,7 @@ const sourcing = tree => find(tree, node => typeof node.props.onReconcile === 'f
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
 function fixture(status = 'not_installed', responder) {
-  const snapshot = { jobs: [], activeJobId: null, extensionInstallation: { status, version: status === 'outdated' ? '3.2.45' : undefined, detail: status === 'outdated' ? '当前薪招扩展版本为 3.2.45，请升级至 3.2.46 或更高版本。' : '未检测到薪招扩展', checkedAt: '', source: 'browser_profile' },
+  const snapshot = { jobs: [], activeJobId: null, extensionInstallation: { status, version: status === 'outdated' ? '3.2.41' : undefined, detail: status === 'outdated' ? '当前薪招扩展版本为 3.2.41，请升级至 3.2.42 或以上。' : '未检测到薪招扩展', checkedAt: '', source: 'browser_profile' },
     connection: { ready: false, gateway: true, connected: false, connecting: true, busy: false } }
   const states = [snapshot, 'talent_sourcing', Date.now(), '', '', '', {}, '', false, undefined, { id: 'java', name: 'Java' }, false]
   const refs = [], requests = []; let index = 0, refIndex = 0, effects = [], Page
@@ -88,9 +88,9 @@ test('outdated extension prompts an upgrade and cannot connect or start until a 
   view.render(); view.autoPrompt()
   let tree = view.render()
   assert.equal(find(tree, node => node.type?.name === 'Connection' && node.props.label === '安装扩展').props.detail, '需升级')
-  assert.match(text(tree), /请升级【薪招】浏览器扩展至 3\.2\.46 或更高版本/)
+  assert.match(text(tree), /请升级【薪招】浏览器扩展版本至 3\.2\.42 或以上/)
   const dialog = guide(tree).type(guide(tree).props)
-  assert.match(text(dialog), /当前版本为 3\.2\.45/)
+  assert.match(text(dialog), /当前版本为 3\.2\.41/)
   assert.match(text(dialog), /去升级薪招/)
   assert.match(text(dialog), /已升级，重新检测/)
   guide(tree).props.onClose()
@@ -111,13 +111,13 @@ test('outdated extension prompts an upgrade and cannot connect or start until a 
 test('a version that remains outdated keeps the upgrade guide open after rechecking', async () => {
   const view = fixture('outdated', async method => {
     assert.equal(method, 'checkExtension')
-    return { status: 'outdated', version: '3.2.45', detail: '当前版本 3.2.45，请升级至 3.2.46 或更高版本。' }
+    return { status: 'outdated', version: '3.2.41', detail: '当前版本 3.2.41，请升级至 3.2.42 或以上。' }
   })
   view.render(); view.autoPrompt()
   guide(view.render()).props.onCheck(); await tick()
   const tree = view.render()
   assert.ok(guide(tree))
-  assert.match(text(guide(tree).type(guide(tree).props)), /当前版本 3\.2\.45，请升级至 3\.2\.46/)
+  assert.match(text(guide(tree).type(guide(tree).props)), /当前版本 3\.2\.41，请升级至 3\.2\.42/)
   assert.equal(view.state().extensionInstallation.status, 'outdated')
 })
 

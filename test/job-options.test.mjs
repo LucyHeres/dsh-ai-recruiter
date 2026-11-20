@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { jobPublishedChannels, jobSourcingPlatforms, readJobOptions } from '../dist/lib/job-options.js'
-import { readSourcingPosition } from '../dist/lib/sourcing-position.js'
+import { jobPublishedChannels, jobSourcingPlatforms, readJobOptions } from '../lib/lib/job-options.js'
+import { readSourcingPosition } from '../lib/lib/sourcing-position.js'
 
 test('job channel metadata determines supported sourcing platforms without adding platform requests', async () => {
   const calls = []

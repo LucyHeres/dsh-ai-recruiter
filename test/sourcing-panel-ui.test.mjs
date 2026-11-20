@@ -30,6 +30,15 @@ const find=(tree,predicate)=>elements(tree).find(row=>row?.props&&predicate(row)
 const button=(tree,label)=>find(tree,row=>row.type==='button'&&(text(row)===label||row.props['aria-label']===label))
 const cards=tree=>elements(tree).filter(row=>row?.props?.className?.startsWith('air-sourcing-person '))
 
+test('sourcing metrics distinguish list rejection from completed detail scores without inventing historical counts',()=>{
+ const run={...current,scanned:66,listRejectedCount:66,evaluatedCount:0,skippedByFilters:66,skippedLowScore:0}
+ const view=fixture({results:{...results,current:run}},false,false,{state:{activeJobId:'new',jobs:[{...run,kind:'talent_sourcing'}]}})
+ const metrics=find(view.render(),row=>row.props.className==='air-hunt-metrics')
+ assert.match(text(metrics).replace(/\s+/g,' '),/已初筛 66 人.*初筛淘汰 66 人.*详情评估 0 人.*低于分数线 0 人/)
+ const legacy=find(fixture().render(),row=>row.props.className==='air-hunt-metrics')
+ assert.match(text(legacy).replace(/\s+/g,' '),/初筛淘汰 未记录.*详情评估 未记录/)
+})
+
 test('sync opens setup without making a request when the extension is missing or outdated',async()=>{
  for(const status of ['not_installed','outdated']){
  let prompts=0
@@ -54,8 +63,8 @@ test('both sourcing buttons explain missing installation before validating setti
 })
 
 test('edits restore per position after leaving the panel without starting a task',async()=>{
- const {Store}=await import('../dist/lib/store.js')
- const {Workbench}=await import('../dist/lib/workbench.js')
+ const {Store}=await import('../lib/lib/store.js')
+ const {Workbench}=await import('../lib/lib/workbench.js')
  const {mkdtemp,rm}=await import('node:fs/promises')
  const {tmpdir}=await import('node:os');const {join}=await import('node:path')
  const directory=await mkdtemp(join(tmpdir(),'sourcing-settings-ui-'))

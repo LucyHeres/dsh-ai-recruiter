@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { LiepinPositionRoute } from '../dist/lib/platforms/liepin/position-route.js'
+import { LiepinPositionRoute } from '../lib/lib/platforms/liepin/position-route.js'
 
-import { StandardPositionRoute } from '../dist/lib/platforms/types.js'
+import { StandardPositionRoute } from '../lib/lib/platforms/types.js'
 
 const trigger = { ref: 'top', role: 'div', name: '不限职位', controls: 'top-popup' }
 const choice = { ref: 'choice', role: 'span', name: 'Java开发' }

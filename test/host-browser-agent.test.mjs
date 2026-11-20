@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { hostBrowserAgent } from '../dist/lib/host-browser-agent.js'
+import { hostBrowserAgent } from '../lib/lib/host-browser-agent.js'
 
 function fixture(config = {}, efforts = ['low', 'high']) {
   const selected = { provider: 'existing-host', model: 'existing-model', reasoningEffort: 'high' }

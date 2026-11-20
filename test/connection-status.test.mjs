@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { browserConnectionStatus } from '../dist/shared/connection-status.js'
+import { browserConnectionStatus } from '../lib/shared/connection-status.js'
 
 test('browser status has only connected and disconnected labels', () => {
   const state = { jobs: [], activeJobId: null, extensionInstallation: { status: 'installed', version: '3.2.46' }, connection: { ready: false, available: false, busy: false, activeWorkflow: false } }

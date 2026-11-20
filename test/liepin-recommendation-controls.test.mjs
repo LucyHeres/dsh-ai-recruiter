@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
-import { LiepinSearchEvidence } from '../dist/lib/platforms/liepin/search-evidence.js'
-import { recommendationFilterDialog } from '../dist/lib/platforms/liepin/recommendation-controls.js'
-import { assertSourcingNavigation } from '../dist/lib/sourcing-policy.js'
+import { LiepinSearchEvidence } from '../lib/lib/platforms/liepin/search-evidence.js'
+import { recommendationFilterDialog } from '../lib/lib/platforms/liepin/recommendation-controls.js'
+import { assertSourcingNavigation } from '../lib/lib/sourcing-policy.js'
 const captured = JSON.parse(readFileSync(new URL('./fixtures/liepin-recommend-filter-controls.json', import.meta.url)))
 function fixture() {
   const { page, inspections } = structuredClone(captured)

@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import { runInNewContext } from 'node:vm'
 import { buildSync } from 'esbuild'
 import { randomUUID } from 'node:crypto'
-import { Workbench } from '../dist/lib/workbench.js'
+import { Workbench } from '../lib/lib/workbench.js'
 const require = createRequire(import.meta.url)
 function moduleOf(entry, react) {
   const source = buildSync({ entryPoints:[entry], bundle:true, write:false, format:'cjs', platform:'node', jsx:'automatic', define:{'process.env.NODE_ENV':'"production"'}, loader:{'.css':'text'}, external:['react','react/*'] }).outputFiles[0].text

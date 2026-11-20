@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { bindResumeDetail, matchesResumeDetail } from '../dist/lib/resume-detail-identity.js'
-import { LiepinSearchEvidence } from '../dist/lib/platforms/liepin/search-evidence.js'
+import { bindResumeDetail, matchesResumeDetail } from '../lib/lib/resume-detail-identity.js'
+import { LiepinSearchEvidence } from '../lib/lib/platforms/liepin/search-evidence.js'
 const text='陈先生 Java开发 工作经历：负责订单系统研发及数据库优化。'.repeat(8)
 const candidate={key:'candidate',name:'陈先生',resumeText:text,sourceUrl:'https://lpt.liepin.com/recommend'}
 const page=()=>({tabId:1,snapshotId:'old',documentId:'doc',url:candidate.sourceUrl,items:[{ref:'dialog',role:'dialog',name:'推荐职位： Java开发',states:[]},{ref:'identity',role:'text',name:'陈先生',dialogRef:'dialog'},{ref:'send',role:'button',name:'立即沟通',dialogRef:'dialog'},{ref:'outside',role:'button',name:'立即沟通'}],dialogs:[{ref:'dialog',text:'推荐职位：\nJava开发\n'+text}]})

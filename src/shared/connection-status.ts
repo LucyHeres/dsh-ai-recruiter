@@ -4,7 +4,7 @@ export const EXTENSION_REQUIRED_CODE = 'BROWSER_EXTENSION_NOT_INSTALLED'
 export const EXTENSION_UPGRADE_CODE = 'BROWSER_EXTENSION_OUTDATED'
 export const EXTENSION_VERSION_UNKNOWN_CODE = 'BROWSER_EXTENSION_VERSION_UNKNOWN'
 export const EXTENSION_MISSING_MESSAGE = '尚未安装【薪招】浏览器扩展'
-export const EXTENSION_UPGRADE_MESSAGE = `请升级【薪招】浏览器扩展至 ${MINIMUM_EXTENSION_VERSION} 或更高版本`
+export const EXTENSION_UPGRADE_MESSAGE = `请升级【薪招】浏览器扩展版本至 ${MINIMUM_EXTENSION_VERSION} 或以上.`
 export const EXTENSION_UNCONFIRMED_MESSAGE = '尚未确认【薪招】浏览器扩展的安装状态'
 export const EXTENSION_DESCRIPTION = '浏览器扩展可以为插件提供招聘平台的自动化访问与操作能力。'
 export const isExtensionRequired = (error: unknown) => [EXTENSION_REQUIRED_CODE, EXTENSION_UPGRADE_CODE, EXTENSION_VERSION_UNKNOWN_CODE].some(code => String(error instanceof Error ? error.message : error).includes(code))

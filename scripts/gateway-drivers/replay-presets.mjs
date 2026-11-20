@@ -3,8 +3,8 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { GreetingAgent } from '../../dist/lib/greeting-agent.js'
-import { Store } from '../../dist/lib/store.js'
+import { GreetingAgent } from '../../lib/lib/greeting-agent.js'
+import { Store } from '../../lib/lib/store.js'
 
 const page = JSON.parse(await readFile(process.argv[2], 'utf8'))
 const original = JSON.parse(await readFile(process.argv[3], 'utf8'))

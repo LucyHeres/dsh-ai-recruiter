@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { inspectedSourcingClose } from '../dist/lib/sourcing-policy.js'
-import { runSourcingWorkflow } from '../dist/lib/sourcing/fast-runner.js'
+import { inspectedSourcingClose } from '../lib/lib/sourcing-policy.js'
+import { runSourcingWorkflow } from '../lib/lib/sourcing/fast-runner.js'
 
 test('inspected close icons require close semantics and foreground ownership', () => {
   const page = { items: [{ ref: 'close', name: '', dialogRef: 'popup' }], dialogs: [{ ref: 'popup', closeRef: 'close' }] }

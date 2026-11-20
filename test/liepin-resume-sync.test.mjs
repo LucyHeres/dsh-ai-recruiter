@@ -4,11 +4,11 @@ import { mkdtemp, rm, readFile, writeFile, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { Store, hash } from '../dist/lib/store.js'
-import { syncLiepinResumes, refreshLiepinAttachment, assertLiepinResumeRead } from '../dist/lib/platforms/liepin/resume-sync.js'
-import { liepinResumeResponses } from '../dist/lib/platforms/liepin/received-resumes.js'
-import { resumeFileFingerprint } from '../dist/lib/received-resume-file.js'
-import { receivedResumes, saveReceivedResume, updateReceivedResume } from '../dist/lib/received-resume-store.js'
+import { Store, hash } from '../lib/lib/store.js'
+import { syncLiepinResumes, refreshLiepinAttachment, assertLiepinResumeRead } from '../lib/lib/platforms/liepin/resume-sync.js'
+import { liepinResumeResponses } from '../lib/lib/platforms/liepin/received-resumes.js'
+import { resumeFileFingerprint } from '../lib/lib/received-resume-file.js'
+import { receivedResumes, saveReceivedResume, updateReceivedResume } from '../lib/lib/received-resume-store.js'
 
 const person = index => ({ key: hash(`resume_${index}`), platform: 'liepin', name: `候选人${index}`,
   platformIdentity: { kind: 'resume', id: `resume_${index}`, source: 'card_class' }, fields: [], score: 90 })

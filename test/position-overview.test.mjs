@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { hash } from '../dist/lib/store.js'
-import { positionOverview } from '../dist/lib/position-overview.js'
-import { dailyUsage } from '../dist/lib/greeting-policy.js'
-import { communicationIndex, candidateCommunication } from '../dist/lib/sourcing-review.js'
-import { candidateContactKeys } from '../dist/lib/candidate-contact.js'
+import { hash } from '../lib/lib/store.js'
+import { positionOverview } from '../lib/lib/position-overview.js'
+import { dailyUsage } from '../lib/lib/greeting-policy.js'
+import { communicationIndex, candidateCommunication } from '../lib/lib/sourcing-review.js'
+import { candidateContactKeys } from '../lib/lib/candidate-contact.js'
 const now = new Date().toISOString()
 const candidate={key:'person',name:'候选人',platform:'liepin',score:80,scope:'online',profileUrl:''}
 const greeting={key:'contact',candidateKey:'person',platform:'liepin',name:'候选人',stage:'succeeded',clickedAt:now,attemptedAt:now,updatedAt:now}

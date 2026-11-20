@@ -3,12 +3,12 @@ import { test } from 'node:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { GreetingAgent } from '../dist/lib/greeting-agent.js'
-import { runResumeAgent } from '../dist/lib/resume-agent.js'
-import { runBrowserAgent } from '../dist/lib/browser-agent.js'
-import { AgentBrowserTools } from '../dist/lib/agent-browser-tools.js'
-import { Store } from '../dist/lib/store.js'
-import { runRecruitmentAgent } from '../dist/lib/recruitment-presets.js'
+import { GreetingAgent } from '../lib/lib/greeting-agent.js'
+import { runResumeAgent } from '../lib/lib/resume-agent.js'
+import { runBrowserAgent } from '../lib/lib/browser-agent.js'
+import { AgentBrowserTools } from '../lib/lib/agent-browser-tools.js'
+import { Store } from '../lib/lib/store.js'
+import { runRecruitmentAgent } from '../lib/lib/recruitment-presets.js'
 
 const string = { type: 'string' }
 

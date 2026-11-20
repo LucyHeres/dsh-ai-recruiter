@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Workbench } from '../dist/lib/workbench.js'
-import { recordCall } from '../dist/lib/call-journal.js'
+import { Workbench } from '../lib/lib/workbench.js'
+import { recordCall } from '../lib/lib/call-journal.js'
 import { randomUUID } from 'node:crypto'
 
 test('chat task identities are stable for a retried call and isolated across sessions', async () => {

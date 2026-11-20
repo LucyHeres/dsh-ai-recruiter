@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { actionEffects } from '../dist/lib/action-effects.js'
+import { actionEffects } from '../lib/lib/action-effects.js'
 
 const page = (revision, items, extra = {}) => ({ tabId: 1, snapshotId: 's' + revision,
   documentId: 'document', url: 'https://example.test/list', items, ...extra })

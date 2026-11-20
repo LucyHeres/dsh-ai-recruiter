@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { BrowserClient, McpError, unwrapToolResult } from '../dist/lib/browser-client.js'
-import { logError } from '../dist/lib/developer-log.js'
-import { browserFailureCode, pageFailureDetail } from '../dist/lib/browser-errors.js'
-import { recoverablePageError } from '../dist/lib/page-actions.js'
+import { BrowserClient, McpError, unwrapToolResult } from '../lib/lib/browser-client.js'
+import { logError } from '../lib/lib/developer-log.js'
+import { browserFailureCode, pageFailureDetail } from '../lib/lib/browser-errors.js'
+import { recoverablePageError } from '../lib/lib/page-actions.js'
 
 test('MCP errors retain exact gateway codes in diagnostics without remote bodies', () => {
   for (const code of ['PAGE_CHANGED', 'ELEMENT_OCCLUDED', 'ELEMENT_HIDDEN', 'ELEMENT_DISABLED', 'PAGE_DIALOG_BLOCKED', 'RESULT_UNKNOWN', 'PAGE_BRIDGE_UNAVAILABLE']) {

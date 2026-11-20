@@ -22,6 +22,7 @@ import { PositionHome } from './features/position-home.js'
 import { SidePanel } from './components/side-panel.js'
 import type { JobOption } from '../shared/workbench.js'
 import { SourcingPanel } from './features/sourcing-panel.js'
+import { startWasRejected, type SourcingStartObserver } from './sourcing-start.js'
 import { browserConnectionStatus, isExtensionRequired } from '../shared/connection-status.js'
 import { useExtensionSetup } from './components/extension-setup.js'
 import { createWorkbenchNavigation, type WorkbenchNavigation } from './workbench-navigation.js'
@@ -38,7 +39,7 @@ export function apply(ctx: Context) {
   ctx.effect(() => () => lifetime.abort())
   const rpc: Rpc = async (method, request, signal) => {
     const result = await (ctx.get('connection') as ConnectionHandle).rpc.call('/api', `aiRecruitWorkbench/${method}`, { args: request === undefined ? {} : { request } }, signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal)
-    if (!result.ok) throw new Error(result.error.message)
+    if (!result.ok) throw Object.assign(new Error(result.error.message), { remoteRejected: !/^gateway\/(?:internal|cancelled|unavailable|timeout)$/.test(result.error.code) })
     return result.value as never
   }
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: 'ai-recruiter', inject: () => ({ rpc, navigation }) }, WorkbenchPage))
@@ -70,6 +71,7 @@ function WorkbenchPage({ rpc, navigation }: PropsRuntime<'main'> & { rpc: Rpc; n
   const pending = useRef<Record<string, unknown> & { id: string; kind: TaskKind }>()
   const mounted = useRef(true)
   const actionInFlight = useRef(false)
+  const startObserver = useRef<SourcingStartObserver>()
   useEffect(() => navigation?.subscribe(next => { setPosition(next); setInspectedTask(undefined); setSelectedKind('talent_sourcing'); setSelected({}); setActivityOpen(false) }), [navigation])
 
   useEffect(() => {
@@ -140,13 +142,23 @@ function WorkbenchPage({ rpc, navigation }: PropsRuntime<'main'> & { rpc: Rpc; n
     return () => clearInterval(timer)
   }, [current?.nextActionAt])
 
-  function startTask(settings: Record<string, unknown>, kind: TaskKind = 'talent_sourcing') {
+  function startTask(settings: Record<string, unknown>, kind: TaskKind = 'talent_sourcing', observer?: SourcingStartObserver) {
     if (setup.required) { setup.show(); return }
     void act('启动任务', async () => {
-      const request = { ...settings, id: crypto.randomUUID(), kind }
+      const request = { ...settings, id: typeof settings.id === 'string' ? settings.id : crypto.randomUUID(), kind }
       pending.current = request
-      const job = await rpc<WorkbenchJob>('start', request)
+      startObserver.current = observer
+      let job: WorkbenchJob
+      try { job = await rpc<WorkbenchJob>('start', request) }
+      catch (failure) {
+        const rejected = startWasRejected(failure) || isExtensionRequired(failure)
+        if (rejected) pending.current = undefined
+        observer?.failed(failure, !rejected)
+        throw failure
+      }
       pending.current = undefined
+      observer?.accepted(job)
+      setInspectedTask(undefined)
       setSelectedKind(kind)
       if (kind === 'resume_import') setActivityOpen(true)
       setSelected(previous => ({ ...previous, [job.kind]: job.id })); setState(await rpc('state'))
@@ -157,9 +169,10 @@ function WorkbenchPage({ rpc, navigation }: PropsRuntime<'main'> & { rpc: Rpc; n
     void act('核对任务', async () => {
       const value = await rpc<WorkbenchState>('state'); setState(value)
       const job = value.jobs.find(job => job.id === pending.current?.id)
-      if (job) { setSelected(previous => ({ ...previous, [job.kind]: job.id })); pending.current = undefined }
+      if (job) { startObserver.current?.accepted(job); setSelected(previous => ({ ...previous, [job.kind]: job.id })); pending.current = undefined }
       else {
         const same = await rpc<WorkbenchJob>('start', pending.current)
+        startObserver.current?.accepted(same)
         pending.current = undefined; setSelected(previous => ({ ...previous, [same.kind]: same.id }))
       }
     })
@@ -231,7 +244,7 @@ function WorkbenchPage({ rpc, navigation }: PropsRuntime<'main'> & { rpc: Rpc; n
       </div>}
 
       {position && knownJobs.some(job => job.id === state?.activeJobId && job.kind === 'resume_import' && (job as WorkbenchJob & {jobId?: string}).jobId === position.id) && <div className="air-resume-live"><span><span className="air-status-dot" />简历正在入库到当前职位</span><button className="air-text-button" type="button" onClick={() => { setSelectedKind('resume_import'); setSelected(previous => ({...previous,resume_import:state?.activeJobId || ''})); setActivityOpen(true) }}>查看入库进度<ArrowRightIcon aria-hidden="true" /></button></div>}
-      {position ? <SourcingPanel key={`${position.id}:${dataRevision}`} positionId={position.id} rpc={rpc} state={state} locked={locked} pending={needsReconcile} busy={busy} blockingReason={blockingReason} onStart={settings => startTask(settings, 'talent_sourcing')} onReconcile={reconcileTask} onRequireExtension={setup.show} selectedTaskId={selected.talent_sourcing} selectedRecord={inspectedTask?.kind === 'talent_sourcing' ? inspectedTask : undefined} /> : <PositionHome key={dataRevision} rpc={rpc} onRecruit={job => { setPosition(job); setInspectedTask(undefined); setSelectedKind('talent_sourcing') }} />}
+      {position ? <SourcingPanel key={`${position.id}:${dataRevision}`} positionId={position.id} rpc={rpc} state={state} locked={locked} pending={needsReconcile} busy={busy} blockingReason={blockingReason} onStart={(settings, observer) => startTask(settings, 'talent_sourcing', observer)} onReconcile={reconcileTask} onRequireExtension={setup.show} selectedTaskId={selected.talent_sourcing} selectedRecord={inspectedTask?.kind === 'talent_sourcing' ? inspectedTask : undefined} /> : <PositionHome key={dataRevision} rpc={rpc} onRecruit={job => { setPosition(job); setInspectedTask(undefined); setSelectedKind('talent_sourcing') }} />}
     </div>
     {activityOpen && <SidePanel title={current?.kind === 'resume_import' ? '简历入库进度' : '任务详情'} onClose={() => setActivityOpen(false)} className="air-task-activity-panel">
         <section className="air-activity" aria-labelledby="air-activity-title">

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { candidateListProfile } from '../dist/lib/candidate-list-profile.js'
-import { sourcingResults } from '../dist/lib/sourcing-review.js'
+import { candidateListProfile } from '../lib/lib/candidate-list-profile.js'
+import { sourcingResults } from '../lib/lib/sourcing-review.js'
 
 const resume = `周先生
 29 岁

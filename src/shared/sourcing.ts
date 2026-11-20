@@ -72,6 +72,8 @@ export interface SourcingJob extends WorkbenchJob {
   platforms: Platform[]; sourceMode?: 'recommend' | 'search'; requirements?: SourcingRequirements; requirementVersion?: string
   limitScope?: 'per_platform'; searchFilters?: SourcingSearchFilters
   minimumScore?: number; autoGreet?: boolean; greetings?: SourcingGreeting[]; scanned?: number; skippedLowScore?: number; skippedByFilters?: number; skippedUnverified?: number
+  /** Absent on historical executions: never infer completed evaluations from scans. */
+  evaluatedCount?: number; listRejectedCount?: number; skippedHardConditions?: number
   platformJobs?: Partial<Record<Platform, { id: string; name: string }[]>>
   candidates: SourcingCandidate[]
   /** Verified identities read during list screening, including rejected candidates. */
@@ -83,7 +85,7 @@ export interface SourcingRound {
   id: string; jobId: string; number: number; createdAt: string; updatedAt: string
   status: SourcingJob['status']; limit: number; candidateCount: number
 }
-export type SourcingRun = Pick<SourcingJob, 'id' | 'jobId' | 'status' | 'phase' | 'createdAt' | 'updatedAt' | 'limit' | 'limitScope' | 'platforms' | 'sourceMode' | 'searchFilters' | 'detail' | 'channels' | 'position' | 'requirements' | 'supplement' | 'minimumScore' | 'autoGreet' | 'greetings' | 'scanned' | 'skippedLowScore' | 'skippedByFilters' | 'skippedUnverified' | 'events'> & { candidateCount: number }
+export type SourcingRun = Pick<SourcingJob, 'id' | 'jobId' | 'status' | 'phase' | 'createdAt' | 'updatedAt' | 'limit' | 'limitScope' | 'platforms' | 'sourceMode' | 'searchFilters' | 'detail' | 'channels' | 'position' | 'requirements' | 'supplement' | 'minimumScore' | 'autoGreet' | 'greetings' | 'scanned' | 'evaluatedCount' | 'listRejectedCount' | 'skippedHardConditions' | 'skippedLowScore' | 'skippedByFilters' | 'skippedUnverified' | 'events'> & { candidateCount: number }
 /** Lists carry identity/score metadata only; a selected evaluation loads its own evidence. */
 export type SourcingResultCandidate = Pick<SourcingCandidate, 'key' | 'name' | 'platform' | 'fields' | 'score' | 'coverage' | 'collectedAt' | 'communication' | 'resumeReceived' | 'resumeReceivedAt' | 'resumeAttachments' | 'scoring' | 'listProfile'> & {
   minimumScore?: number; resultKey: string; roundId: string; roundNumber: number; roundCreatedAt: string

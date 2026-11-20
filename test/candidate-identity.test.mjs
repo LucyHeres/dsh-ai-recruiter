@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { liepinCandidateIdentity } from '../dist/lib/platforms/liepin/candidate-identity.js'
-import { greetingOutcome, sameGreetingIdentity, platformIdentityKey } from '../dist/lib/candidate-identity.js'
-import { bossCandidateTextIdentity } from '../dist/lib/platforms/boss/candidate-identity.js'
-import { hash } from '../dist/lib/store.js'
+import { liepinCandidateIdentity } from '../lib/lib/platforms/liepin/candidate-identity.js'
+import { greetingOutcome, sameGreetingIdentity, platformIdentityKey } from '../lib/lib/candidate-identity.js'
+import { bossCandidateTextIdentity } from '../lib/lib/platforms/boss/candidate-identity.js'
+import { hash } from '../lib/lib/store.js'
 const identity = id => ({kind:'resume',id,source:'card_class'})
 const wrapper = id => ({attributes:{class:`newResumeItemWrap--YmIxZ xpath-resume-item-wrap xpath-resume-item-wrap-${id}`}})
 const page = {url:'https://lpt.liepin.com/recommend'}

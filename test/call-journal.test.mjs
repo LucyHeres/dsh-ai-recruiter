@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { journaledTool, listCalls, recordCall, summarizeCall } from '../dist/lib/call-journal.js'
+import { journaledTool, listCalls, recordCall, summarizeCall } from '../lib/lib/call-journal.js'
 
 test('call journal keeps recent calls per session, newest first, without page content', () => {
   recordCall('s1', 'ai_recruit_context', { tool: 'recruitment_getMyJobList', args: { keyword: '前端' } }, { ok: true, durationMs: 120 })

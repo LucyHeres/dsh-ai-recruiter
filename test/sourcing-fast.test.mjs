@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { evaluateSources, numberEvidence } from '../dist/lib/sourcing/evaluator.js'
-import { runSourcingWorkflow } from '../dist/lib/sourcing/fast-runner.js'
-import { SourcingHandoff } from '../dist/lib/sourcing/browser.js'
-import { recruitmentMatchingSkill } from '../dist/lib/browser-skill.js'
-import { hash } from '../dist/lib/store.js'
+import { evaluateSources, numberEvidence } from '../lib/lib/sourcing/evaluator.js'
+import { runSourcingWorkflow } from '../lib/lib/sourcing/fast-runner.js'
+import { SourcingHandoff } from '../lib/lib/sourcing/browser.js'
+import { recruitmentMatchingSkill } from '../lib/lib/browser-skill.js'
+import { hash } from '../lib/lib/store.js'
+import { runBrowserAgent } from '../lib/lib/browser-agent.js'
 
 const requirements = { keyword: 'Java', listCriteria: [{ field: 'education', requirement: '本科', quote: '本科' }], criteria: [{ id: 'java', label: 'Java', quote: 'Java开发', weight: 100, must: true }] }
 const judgement = (source, state = 'match') => ({ sourceId: source.sourceId, fields: [], assessments: [{ criterionId: 'java', state, evidenceId: state === 'unknown' ? null : 0, reason: '原文证据' }] })
@@ -394,4 +395,52 @@ test('navigation budget reports the last fixed-route failure instead of hiding i
   assert.equal(result.status, 'budget')
   assert.match(result.message, /BROWSER_AGENT_TURN_BUDGET.*最近固定流程问题：candidate_detail_unknown/)
   assert.equal(f.counts().recorded, 0)
+})
+
+test('fixed collection can recover twelve times with new screening progress and complete the final candidate', async () => {
+  let ready = false, pageNumber = 0, screened = 0, recorded = false, pending = false
+  const page = () => ({ tabId: 1, snapshotId: `s${pageNumber}`, documentId: 'doc', url: 'https://lpt.liepin.com/recommend', items: [] })
+  const scroll = { name: 'browser_scroll', description: 'Restore the candidate list', inputSchema: { type: 'object', properties: {} },
+    execute: async () => { pageNumber++; broker.inputRevision++; ready = true; return {} } }
+  const broker = { inputRevision: 0, currentPage: page, tools: [{ name: 'browser_snapshot', execute: async () => page() }] }
+  const locator = () => ({ tabId: 1, snapshotId: page().snapshotId, identityRef: 'resume', resumeRefs: ['resume'] })
+  const driver = { recognizes: async () => true, prepareSearch: async () => ({}),
+    cards: async () => {
+      if (!ready) throw new SourcingHandoff('list_no_progress')
+      return [{ sourceId: `person-${pageNumber}`, name: '陈先生', ref: 'name', evidenceRefs: ['name'], text: 'Java开发，本科' }]
+    },
+    advance: async () => { throw new SourcingHandoff('list_no_progress') },
+    open: async () => locator(), resume: async () => locator(), returnToList: async () => {},
+  }
+  const hooks = {
+    sourcing_confirm_search: async () => ({}),
+    sourcing_select_candidate: async () => { screened++; ready = false; pending = screened === 12; return { qualified: pending } },
+    sourcing_read_resume: async () => ({}),
+    sourcing_record_candidate: async () => { recorded = true; pending = false; return {} },
+  }
+  // Rebinding an already captured card after inference still uses the same page.
+  const cards = driver.cards
+  driver.cards = async () => ready || pending ? [{ sourceId: `person-${pageNumber}`, name: '陈先生', ref: 'name', evidenceRefs: ['name'], text: 'Java开发，本科' }] : cards()
+  const tools = Object.entries(hooks).map(([name, execute]) => ({ name, execute }))
+  const operations = { tools, recoveryTools: () => [scroll, ...tools], preview: async card => ({ text: card.text, duplicate: false }),
+    complete: () => recorded, remaining: () => recorded ? 0 : 1,
+    state: () => ({ searchReady: true, pending: pending ? '陈先生' : undefined, needsGreeting: false }),
+    captured: () => pending ? { name: '陈先生', text: 'Java开发，本科', scope: 'online' } : undefined }
+  const llm = { async *stream() {
+    const block = { type: 'tool-call', id: `restore-${pageNumber}`, name: 'browser_scroll', arguments: '{}' }
+    yield { type: 'block-start', index: 0, blockType: block.type }
+    yield { type: 'block-end', index: 0, block }
+    yield { type: 'finish', reason: { kind: 'tool-calls' } }
+  } }
+  const agent = async options => {
+    if (options.tools[0]?.name !== 'sourcing_submit_assessments') return runBrowserAgent(llm, { provider: 'test', model: 'test' }, options)
+    await options.tools[0].execute({ candidates: options.goal.candidates.map(source => options.goal.mode === 'preview'
+      ? { sourceId: source.sourceId, listAssessments: [{ field: 'education', state: 'match', evidenceId: 0, reason: '本科' }] }
+      : judgement(source)) }, options.signal)
+    return done
+  }
+  const result = await runSourcingWorkflow({ createSourcingDriver: () => driver }, { broker, job: { requirements, searchFilters: {} }, signal: signal() }, operations, agent,
+    { system: 'Recover the list', goal: {}, tools, signal: signal(), maxTurns: 20 })
+  assert.equal(result.status, 'completed', result.message)
+  assert.equal(screened, 12); assert.equal(recorded, true); assert.equal(pageNumber, 12)
 })

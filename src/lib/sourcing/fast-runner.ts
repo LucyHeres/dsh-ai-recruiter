@@ -22,6 +22,7 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
   const signal = AbortSignal.any([context.signal, deadline.signal])
   const candidateFilters = sourcingMode(context.job) === 'recommend' ? context.job.searchFilters : undefined
   let modelMs = 0, turns = 0
+  let progressRevision = 0
   let failedState: string | undefined
   let lastHandoff: string | undefined
   let obstructionFrame: number | undefined
@@ -157,6 +158,7 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
           const fresh = await driver.resume(name)
           const recorded = await execute('sourcing_record_candidate', { ...fresh, scope: captured.scope, fields: full!.fields,
             assessments: full!.assessments, filterAssessments: full!.filterAssessments, analysis: judgementAnalysis(full!, context.job.requirements!) })
+          progressRevision++
           if (recorded.needsGreeting) await execute('sourcing_greet_candidate', await driver.greeting(name, recorded.candidateKey))
           await returnToList()
         }
@@ -255,6 +257,7 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
             const page = context.broker.currentPage()
             const selected = await execute('sourcing_select_candidate', { tabId: page.tabId, snapshotId: page.snapshotId,
               name: card.name, ref: card.ref, evidenceRefs: card.evidenceRefs, ...(card.profileRef ? { profileRef: card.profileRef } : {}), listAssessments: judgement!.listAssessments })
+            if (!selected.duplicate) progressRevision++
             seen.add(card.sourceId)
             if (!selected.qualified) continue
             const locator = await driver.open(card)
@@ -319,7 +322,8 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
         }
       } : fallback.beforeTurn,
       isComplete: operations.complete,
-      maxTurns: driver ? Math.min(fallback.maxTurns ?? 8, 8) : fallback.maxTurns,
+      maxTurns: fallback.maxTurns,
+      ...(driver ? { progressKey: () => `${progressRevision}:${context.job.scanned ?? 0}:${context.job.candidates?.length ?? 0}`, maxTurnsWithoutProgress: 8 } : {}),
       maxDurationMs: Math.max(1, budget - (Date.now() - started)) })
     if (/OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE/.test(result.message)) throw new Error(result.message)
     return finish({ ...result, ...(result.status === 'budget' && lastHandoff ? { message: `${result.message}；最近固定流程问题：${lastHandoff}` } : {}),

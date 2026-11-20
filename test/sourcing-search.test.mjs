@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { deriveSourcingSearchFilters, hasSourcingPositionSelector, verifySourcingSearchFilters, verifySourcingSearchPosition, verifySourcingExhaustion } from '../dist/lib/sourcing-search.js'
-import { readSourcingPosition } from '../dist/lib/sourcing-position.js'
-import { sourcingTotalTarget } from '../dist/shared/sourcing-score.js'
+import { deriveSourcingSearchFilters, hasSourcingPositionSelector, verifySourcingSearchFilters, verifySourcingSearchPosition, verifySourcingExhaustion } from '../lib/lib/sourcing-search.js'
+import { readSourcingPosition } from '../lib/lib/sourcing-position.js'
+import { sourcingTotalTarget } from '../lib/shared/sourcing-score.js'
 const position = { id: 'job', name: 'Java开发', city: '湖北省/武汉市', description: 'Java开发，5年以上，大专及以上' }
 const page = items => ({ tabId: 1, snapshotId: 's', url: 'https://lpt.liepin.com/search', items })
 const selected = (ref, name) => ({ ref, name, role: 'option', states: ['selected'] })

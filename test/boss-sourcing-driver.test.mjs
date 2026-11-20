@@ -3,11 +3,11 @@ import { test } from 'node:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createSourcingSession } from '../dist/lib/sourcing/session.js'
-import { Store, hash } from '../dist/lib/store.js'
-import { normalized } from '../dist/lib/page-actions.js'
+import { createSourcingSession } from '../lib/lib/sourcing/session.js'
+import { Store, hash } from '../lib/lib/store.js'
+import { normalized } from '../lib/lib/page-actions.js'
 import { PNG } from 'pngjs'
-import { BossSourcingDriver } from '../dist/lib/platforms/boss/sourcing-driver.js'
+import { BossSourcingDriver } from '../lib/lib/platforms/boss/sourcing-driver.js'
 
 const entry = 'https://www.zhipin.com/web/chat/recommend'
 const frameEntry = 'https://www.zhipin.com/web/frame/recommend/?jobid=job123'
@@ -193,7 +193,7 @@ async function fixture(options = {}) {
       return { status: 'completed', message: 'transcribed', turns: 1, modelMs: 0, toolMs: 0 }
     }
     if (opts.tools[0]?.name !== 'sourcing_submit_assessments') {
-      navigationCalls++; assert.equal(opts.maxTurns, 8)
+      navigationCalls++; assert.equal(opts.maxTurnsWithoutProgress, 8); assert.ok(opts.maxTurns >= 8); assert.equal(typeof opts.progressKey, 'function')
       if (options.recoverObstruction) {
         assert.match(JSON.stringify(opts.initialToolResults), /obstruction.*先识别并处理遮挡/)
         const click = opts.tools.find(tool => tool.name === 'browser_click')

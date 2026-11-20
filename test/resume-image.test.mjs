@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { PNG } from 'pngjs'
-import { resumeImageOnWhite } from '../dist/lib/sourcing/resume-image.js'
+import { resumeImageOnWhite } from '../lib/lib/sourcing/resume-image.js'
 
 test('Canvas transparency becomes a white background while dark text and edge alpha retain their visual colors', () => {
   const png = new PNG({ width: 3, height: 1 })

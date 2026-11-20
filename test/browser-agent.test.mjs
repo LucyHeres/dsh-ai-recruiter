@@ -53,6 +53,38 @@ test('raw images require host admission and cannot silently become a text-only r
   assert.equal(llm.requests.length, 0)
 })
 
+test('verified host progress permits more than eight recovery turns while unchanged snapshots cannot renew that allowance', async () => {
+  let milestone = 0, inputs = 0, complete = false
+  const llm = model(Array.from({ length: 12 }, (_, i) => [call(`scroll-${i}`, 'browser_scroll')]))
+  const output = await runBrowserAgent(llm, route, options([tool('browser_scroll', async () => { inputs++; return {} })], {
+    maxTurns: 20, maxTurnsWithoutProgress: 8, progressKey: () => milestone,
+    beforeTurn: async () => {
+      // A real fixed-flow selection is made after each successful recovery.
+      if (inputs > milestone) milestone = inputs
+      if (milestone === 12) complete = true
+      return []
+    }, isComplete: () => complete,
+  }))
+  assert.equal(output.status, 'completed'); assert.equal(output.turns, 12)
+
+  let reads = 0
+  const stuck = model(Array.from({ length: 8 }, (_, i) => [call(`read-${i}`, 'browser_snapshot')]))
+  const stopped = await runBrowserAgent(stuck, route, options([tool('browser_snapshot', async () => ({ snapshotId: ++reads }), true)], {
+    maxTurns: 20, maxTurnsWithoutProgress: 8, progressKey: () => 'no-new-candidate',
+  }))
+  assert.equal(stopped.status, 'budget'); assert.equal(stopped.turns, 8)
+  assert.match(stopped.message, /NO_PROGRESS_BUDGET/)
+})
+
+test('the last allowed recovery input still hands back to host collection without another model call', async () => {
+  let restored = false, complete = false
+  const llm = model([[call('restore', 'browser_scroll')]])
+  const output = await runBrowserAgent(llm, route, options([tool('browser_scroll', async () => { restored = true; return {} })], {
+    maxTurns: 1, beforeTurn: async () => { if (restored) complete = true; return [] }, isComplete: () => complete,
+  }))
+  assert.equal(output.status, 'completed'); assert.equal(llm.requests.length, 1)
+})
+
 test('actual native schemas and route pass through; a new ordinary error returns to the model to choose another path', async () => {
   let complete = false
   const executed = [], schema = { type: 'object', properties: { invented: { type: 'string' } }, required: ['invented'] }

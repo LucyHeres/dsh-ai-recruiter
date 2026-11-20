@@ -3,9 +3,9 @@ import { test } from 'node:test'
 import { readdir, readFile } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { PLATFORMS, PLATFORM_KEYS } from '../dist/shared/workbench.js'
-import { platformDefinition } from '../dist/lib/platforms/catalog.js'
-import { recruitmentPlatform } from '../dist/lib/platforms/registry.js'
+import { PLATFORMS, PLATFORM_KEYS } from '../lib/shared/workbench.js'
+import { platformDefinition } from '../lib/lib/platforms/catalog.js'
+import { recruitmentPlatform } from '../lib/lib/platforms/registry.js'
 
 const sourceRoot = fileURLToPath(new URL('../src', import.meta.url))
 

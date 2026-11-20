@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { runResumeAgent } from '../dist/lib/resume-agent.js'
-import { runBrowserAgent } from '../dist/lib/browser-agent.js'
-import { AgentBrowserTools } from '../dist/lib/agent-browser-tools.js'
+import { runResumeAgent } from '../lib/lib/resume-agent.js'
+import { runBrowserAgent } from '../lib/lib/browser-agent.js'
+import { AgentBrowserTools } from '../lib/lib/agent-browser-tools.js'
 import { readFile } from 'node:fs/promises'
 
 const origin = 'https://lpt.liepin.com'

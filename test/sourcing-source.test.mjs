@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { sourcingStartSpec } from '../dist/lib/sourcing-policy.js'
-import { recruitmentPlatform } from '../dist/lib/platforms/registry.js'
-import { sourcingMode, sourcingEntry, isSourcingEntry, assertRecommendationPage, assertRecommendationNavigation, bootstrapSourcing } from '../dist/lib/sourcing/source.js'
-import { sourcingSystem } from '../dist/lib/sourcing/prompts.js'
+import { sourcingStartSpec } from '../lib/lib/sourcing-policy.js'
+import { recruitmentPlatform } from '../lib/lib/platforms/registry.js'
+import { sourcingMode, sourcingEntry, isSourcingEntry, assertRecommendationPage, assertRecommendationNavigation, bootstrapSourcing } from '../lib/lib/sourcing/source.js'
+import { sourcingSystem } from '../lib/lib/sourcing/prompts.js'
 
 const signal = new AbortController().signal
 const entry = 'https://lpt.liepin.com/recommend'

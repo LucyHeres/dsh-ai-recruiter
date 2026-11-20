@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { bossDocumentSelector, bossDocumentTitle, bossPositionChoices, verifyBossDocumentPosition } from '../dist/lib/platforms/boss/search-evidence.js'
-import { BossPositionRoute } from '../dist/lib/platforms/boss/position-route.js'
+import { bossDocumentSelector, bossDocumentTitle, bossPositionChoices, verifyBossDocumentPosition } from '../lib/lib/platforms/boss/search-evidence.js'
+import { BossPositionRoute } from '../lib/lib/platforms/boss/position-route.js'
 
 const name = '高级销售经理（上海）'
 const page = (open, revision = 1) => ({ tabId: 1, snapshotId: `s${revision}`, frameId: 3, frameInteraction: 'same-origin',

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
-import { LiepinSearchEvidence, liepinSearchControl } from '../dist/lib/platforms/liepin/search-evidence.js'
-import { verifySourcingSearchFilters } from '../dist/lib/sourcing-search.js'
+import { LiepinSearchEvidence, liepinSearchControl } from '../lib/lib/platforms/liepin/search-evidence.js'
+import { verifySourcingSearchFilters } from '../lib/lib/sourcing-search.js'
 const captured = JSON.parse(readFileSync(new URL('./fixtures/liepin-search-controls.json', import.meta.url)))
 function fixture() {
   const data = structuredClone(captured)

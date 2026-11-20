@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { withFixedListCriteria } from '../dist/lib/sourcing/requirement-policy.js'
-import { deriveSourcingSearchFilters } from '../dist/lib/sourcing-search.js'
-import { sourcingSource, sourcingVersion } from '../dist/lib/sourcing-policy.js'
-import { validateListCriteria } from '../dist/lib/sourcing/list-screening.js'
-import { candidateFilterFailure } from '../dist/lib/sourcing/candidate-filters.js'
-import { requirementsGoal, matchingInstructions } from '../dist/lib/sourcing/matching-skill.js'
+import { withFixedListCriteria } from '../lib/lib/sourcing/requirement-policy.js'
+import { deriveSourcingSearchFilters } from '../lib/lib/sourcing-search.js'
+import { sourcingSource, sourcingVersion } from '../lib/lib/sourcing-policy.js'
+import { validateListCriteria } from '../lib/lib/sourcing/list-screening.js'
+import { candidateFilterFailure } from '../lib/lib/sourcing/candidate-filters.js'
+import { requirementsGoal, matchingInstructions } from '../lib/lib/sourcing/matching-skill.js'
 
 const position = { id: 'sales', name: '高级销售经理', city: '上海市',
   description: '3年以上to B软件相关销售工作经验；本科及以上学历；工作城市北京。',

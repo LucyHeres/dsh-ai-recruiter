@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { assertSearchEvidence } from '../dist/lib/search-evidence.js'
-import { createGreetingJob } from '../dist/lib/greeting-policy.js'
-import { greetingEntry } from '../dist/shared/workbench.js'
+import { assertSearchEvidence } from '../lib/lib/search-evidence.js'
+import { createGreetingJob } from '../lib/lib/greeting-policy.js'
+import { greetingEntry } from '../lib/shared/workbench.js'
 
 const query = { keyword: 'java开发工程师', city: '北京', ageUnder: 35, experienceMin: 5, experienceMax: 10 }
 const page = () => ({ url: 'https://lpt.liepin.com/search', snapshotId: 'search', items: [

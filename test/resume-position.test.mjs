@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { selectedResumePosition } from '../dist/lib/resume-position.js'
+import { selectedResumePosition } from '../lib/lib/resume-position.js'
 
 test('a closed liepin source selector uses its observed parent selection label, not the typed query', () => {
   const page = { items: [

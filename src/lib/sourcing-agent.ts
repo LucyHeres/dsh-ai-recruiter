@@ -33,7 +33,7 @@ export class SourcingAgent {
     const input = sourcingStartSpec.parse(request)
     return { kind: this.kind, id: input.id, jobId: input.jobId, platform: input.platforms[0], platforms: input.platforms,
       ...(input.jobDescription === undefined ? {} : { jobDescription: input.jobDescription }),
-      supplement: input.supplement, sourceMode: input.sourceMode, limit: input.limit, limitScope: 'per_platform', minimumScore: input.minimumScore, autoGreet: input.autoGreet, greetings: [], scanned: 0, skippedLowScore: 0, candidates: [], viewedCandidates: [], channels: input.platforms.map(platform => ({ platform, status: 'queued', detail: '尚未开始', candidateCount: 0, limit: input.limit })),
+      supplement: input.supplement, sourceMode: input.sourceMode, limit: input.limit, limitScope: 'per_platform', minimumScore: input.minimumScore, autoGreet: input.autoGreet, greetings: [], scanned: 0, evaluatedCount: 0, listRejectedCount: 0, skippedHardConditions: 0, skippedLowScore: 0, candidates: [], viewedCandidates: [], channels: input.platforms.map(platform => ({ platform, status: 'queued', detail: '尚未开始', candidateCount: 0, limit: input.limit })),
       status: 'queued', detail: '正在读取职位要求', results: [], events: [], createdAt: now(), updatedAt: now() }
   }
   async prepare(job: SourcingJob, signal: AbortSignal) {
@@ -119,7 +119,7 @@ export class SourcingAgent {
         job.status = job.channels.every(row => row.status === 'completed') ? 'completed' : job.channels.some(row => row.status === 'failed') && !job.candidates.length ? 'failed' : 'stopped'
         const blocked = job.channels.filter(row => ['stopped', 'failed'].includes(row.status))
         const shortages = job.channels.filter(row => row.status === 'completed' && (row.candidateCount ?? 0) < (row.limit ?? job.limit))
-        job.detail = `本轮已初筛 ${job.scanned ?? 0} 人，已保存 ${job.candidates.length} 人（达标 ${sourcingQualifiedCount(job)} 人）${[...blocked, ...shortages].length ? `；${[...blocked, ...shortages].map(row => `${PLATFORMS[row.platform].label}：${sourcingChannelReason(row.detail)}`).join('；')}` : ''}`
+        job.detail = `本轮已初筛 ${job.scanned ?? 0} 人，详情评估 ${job.evaluatedCount ?? 0} 人，已保存 ${job.candidates.length} 人（达标 ${sourcingQualifiedCount(job)} 人）${[...blocked, ...shortages].length ? `；${[...blocked, ...shortages].map(row => `${PLATFORMS[row.platform].label}：${sourcingChannelReason(row.detail)}`).join('；')}` : ''}`
       } catch (error) { job.status = /OUTCOME_UNKNOWN|RESULT_UNKNOWN/.test(String(error)) ? 'unknown' : signal.aborted ? 'stopped' : 'failed'; job.detail = interruption || safeError(error) }
       finally {
         for (const row of job.greetings ?? []) if (row.stage === 'sending') { row.stage = row.attemptedAt ? 'unknown' : 'skipped'; row.detail = row.attemptedAt ? '招呼结果未知，禁止重发' : '任务结束前未执行招呼'; row.updatedAt = now() }

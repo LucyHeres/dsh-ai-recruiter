@@ -1,23 +1,23 @@
 {
   "name": "dsh-ai-recruiter",
-  "version": "1.0.6",
+  "version": "1.0.9",
   "description": "AI recruitment assistant with bundled Xinzhao browser gateway and browser-control skill.",
   "type": "module",
-  "main": "dist/index.js",
-  "types": "dist/index.d.ts",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "default": "./dist/index.js"
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
     },
     "./package.json": "./package.json",
     "./client": {
-      "types": "./dist/client/index.d.ts",
-      "default": "./dist/client.js"
+      "types": "./lib/client/index.d.ts",
+      "default": "./lib/client.js"
     }
   },
   "files": [
-    "dist",
+    "lib",
     "cordis.patch.yml",
     "README.md",
     "dsh-target.json",

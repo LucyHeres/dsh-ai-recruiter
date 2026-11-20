@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { MINIMUM_EXTENSION_VERSION, type ExtensionInstallation } from '../shared/workbench.js'
-import { extensionVersionStatus } from '../shared/connection-status.js'
+import { EXTENSION_UPGRADE_MESSAGE, extensionVersionStatus } from '../shared/connection-status.js'
 
 const EXTENSION_ID = 'elbamdfkepfcainfggecfjhahpjjdmdg'
 const result = (status: ExtensionInstallation['status'], detail: string, source: ExtensionInstallation['source']): ExtensionInstallation =>
@@ -11,7 +11,7 @@ const result = (status: ExtensionInstallation['status'], detail: string, source:
 function versionResult(version: unknown, source: ExtensionInstallation['source']): ExtensionInstallation {
   const status = extensionVersionStatus(version)
   const detail = status === 'installed' ? `已检测到薪招扩展 v${version}。`
-    : status === 'outdated' ? `当前薪招扩展版本为 ${version}，请升级至 ${MINIMUM_EXTENSION_VERSION} 或更高版本。`
+    : status === 'outdated' ? EXTENSION_UPGRADE_MESSAGE
     : `已检测到薪招扩展，但无法确认版本。请确认版本不低于 ${MINIMUM_EXTENSION_VERSION}，并重新连接浏览器。`
   return { ...result(status, detail, source), ...(status !== 'unknown' ? { version: version as string } : {}) }
 }

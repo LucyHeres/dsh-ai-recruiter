@@ -4,16 +4,16 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { Store, hash } from '../dist/lib/store.js'
-import { normalized } from '../dist/lib/page-actions.js'
-import { SourcingAgent } from '../dist/lib/sourcing-agent.js'
-import { assessCandidate, sourcingStartSpec, validateCriteria, assertSourcingNavigation, sourcingResumeParts, SourcingSearchTracker } from '../dist/lib/sourcing-policy.js'
-import { readSourcingPosition, plainJobText } from '../dist/lib/sourcing-position.js'
-import { Workbench } from '../dist/lib/workbench.js'
-import { sourcingCriterionScore } from '../dist/shared/sourcing-score.js'
-import { DeveloperLog } from '../dist/lib/developer-log.js'
-import { recruitmentPlatform } from '../dist/lib/platforms/registry.js'
-import { recruitmentMatchingSkill } from '../dist/lib/browser-skill.js'
+import { Store, hash } from '../lib/lib/store.js'
+import { normalized } from '../lib/lib/page-actions.js'
+import { SourcingAgent } from '../lib/lib/sourcing-agent.js'
+import { assessCandidate, sourcingStartSpec, validateCriteria, assertSourcingNavigation, sourcingResumeParts, SourcingSearchTracker } from '../lib/lib/sourcing-policy.js'
+import { readSourcingPosition, plainJobText } from '../lib/lib/sourcing-position.js'
+import { Workbench } from '../lib/lib/workbench.js'
+import { sourcingCriterionScore } from '../lib/shared/sourcing-score.js'
+import { DeveloperLog } from '../lib/lib/developer-log.js'
+import { recruitmentPlatform } from '../lib/lib/platforms/registry.js'
+import { recruitmentMatchingSkill } from '../lib/lib/browser-skill.js'
 
 const position = { id: 'job-1', name: 'Java 后端工程师', platforms: ['liepin', 'boss'], description: 'Java 后端开发，支付经验优先', city: '上海', department: '研发', fetchedAt: new Date().toISOString() }
 const criteria = [{ id: 'java', label: 'Java 后端开发', quote: 'Java 后端开发', must: true, weight: 60 }, { id: 'pay', label: '支付经验', quote: '支付经验优先', must: false, weight: 40 }]
@@ -693,7 +693,7 @@ test('fixed fields fill an omitted experience check before opening details even 
  assert.equal(out.job.minimumScore,6);assert.equal(out.job.skippedByFilters,1);assert.equal(out.job.skippedLowScore,0)
  assert.equal(out.job.candidates.length,0)
  assert.match(out.job.events.find(row=>row.message.includes('列表初筛 2/3')).message,/工作经验年限不符合.*1–3年.*6年/)
- assert.match(out.job.detail,/已初筛 1 人，已保存 0 人/)
+ assert.match(out.job.detail,/已初筛 1 人，详情评估 0 人，已保存 0 人/)
 })
 test('raising the detail threshold never blocks a qualified list card, but rejects its low final score',async()=>{
  const high=await fixture(async tools=>{await search(tools);assert.equal((await select(tools)).qualified,true);await tools.openResume();const saved=await tools.execute('sourcing_record_candidate',{...tools.identity(),identityRef:'card',resumeRefs:['card'],scope:'online',fields:[],assessments:[{...assessments[0],state:'partial'},assessments[1]],analysis:'部分符合'});assert.equal(saved.skipped,true);await finishExhausted(tools, '平台确认没有更多结果')},{minimumScore:80})
@@ -919,6 +919,9 @@ test('recommendation without a city UI filter proceeds only with per-candidate c
   assert.equal(out.job.status, 'completed', out.job.detail)
   assert.equal(out.job.candidates.length, 1)
   assert.deepEqual(out.job.candidates[0].filterAssessments.map(row => [row.field, row.state]), [['city', 'match']])
+  assert.equal(out.job.evaluatedCount, 1)
+  assert.equal(out.job.listRejectedCount, 0)
+  assert.ok(out.job.events.some(row => /页面未应用城市筛选/.test(row.message)))
 })
 
 for (const state of ['unknown', 'mismatch']) test('recommendation '+state+' conditions cannot be saved or greeted even with a passing skill score', async () => {
@@ -934,6 +937,8 @@ for (const state of ['unknown', 'mismatch']) test('recommendation '+state+' cond
   assert.equal(out.job.status, 'completed', out.job.detail)
   assert.equal(out.job.candidates.length, 0)
   assert.equal((out.job.skippedByFilters ?? 0) + (out.job.skippedUnverified ?? 0), 1)
+  assert.equal(out.job.listRejectedCount, 1)
+  assert.equal(out.job.evaluatedCount, 0)
   assert.equal(out.calls.includes('greeting_click'), false)
 })
 

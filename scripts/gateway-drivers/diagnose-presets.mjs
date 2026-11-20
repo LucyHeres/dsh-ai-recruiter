@@ -2,8 +2,8 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
-import { BrowserClient, gatewayOutcome, unwrapToolResult } from '../../dist/lib/browser-client.js'
-import { runRecruitmentAgent } from '../../dist/lib/recruitment-presets.js'
+import { BrowserClient, gatewayOutcome, unwrapToolResult } from '../../lib/lib/browser-client.js'
+import { runRecruitmentAgent } from '../../lib/lib/recruitment-presets.js'
 
 const job = JSON.parse(await readFile(process.argv[2], 'utf8'))
 const browser = new BrowserClient({ command: process.execPath, args: [resolve('browser-agent-gateway/mcp-server.js')] })

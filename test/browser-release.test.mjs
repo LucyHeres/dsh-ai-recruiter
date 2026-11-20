@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { releaseOwnedBrowser } from '../dist/lib/browser-release.js'
+import { releaseOwnedBrowser } from '../lib/lib/browser-release.js'
 
 test('cancel cleanup waits for the same in-flight task, then finishes once without input replay', async () => {
   const calls = []; let clock = 0, polls = 0

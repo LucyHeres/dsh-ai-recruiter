@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { hostGreetingPlanner, greetingActionSpec } from '../dist/lib/greeting-planner.js'
-import { nativePagePlanner } from '../dist/lib/page-tool-agent.js'
-import { pageInspector } from '../dist/lib/page-inspection.js'
-import { pageObservation } from '../dist/lib/page-actions.js'
-import { modelPageObservation } from '../dist/lib/model-observation.js'
+import { hostGreetingPlanner, greetingActionSpec } from '../lib/lib/greeting-planner.js'
+import { nativePagePlanner } from '../lib/lib/page-tool-agent.js'
+import { pageInspector } from '../lib/lib/page-inspection.js'
+import { pageObservation } from '../lib/lib/page-actions.js'
+import { modelPageObservation } from '../lib/lib/model-observation.js'
 
 const route = { provider: 'host', model: 'default' }
 const signal = () => new AbortController().signal

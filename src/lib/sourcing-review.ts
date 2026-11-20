@@ -70,7 +70,7 @@ export function sourcingResults(jobs: SourcingJob[], jobId: string, roundId: str
   })))
   return { jobId, roundId, rounds, current: run ? {
     id: run.id, jobId, status: run.status, phase: run.phase, createdAt: run.createdAt, updatedAt: run.updatedAt, limit: run.limit, limitScope: run.limitScope, platforms: run.platforms, sourceMode: run.sourceMode, searchFilters: run.searchFilters,
-    minimumScore: sourcingMinimumScore(run), detail: run.detail, channels: run.channels, position: run.position, requirements: run.requirements, supplement: run.supplement, candidateCount: sourcingQualifiedCount(run), autoGreet: run.autoGreet, greetings: run.greetings, scanned: run.scanned, skippedLowScore: run.skippedLowScore, skippedByFilters: run.skippedByFilters, skippedUnverified: run.skippedUnverified, events: run.events,
+    minimumScore: sourcingMinimumScore(run), detail: run.detail, channels: run.channels, position: run.position, requirements: run.requirements, supplement: run.supplement, candidateCount: sourcingQualifiedCount(run), autoGreet: run.autoGreet, greetings: run.greetings, scanned: run.scanned, evaluatedCount: run.evaluatedCount, listRejectedCount: run.listRejectedCount, skippedHardConditions: run.skippedHardConditions, skippedLowScore: run.skippedLowScore, skippedByFilters: run.skippedByFilters, skippedUnverified: run.skippedUnverified, events: run.events,
   } : undefined,
   candidates: visibleCandidates }
 }

@@ -22,7 +22,7 @@ export const sourcingSource = (position: SourcingPosition, supplement: string) =
   return [position.name, position.city, position.description, ...Object.entries(fixed).filter(([, value]) => value)
     .map(([field, value]) => `${({ city: '工作地点', experience: '工作经验', education: '学历要求' } as Record<string, string>)[field]}：${value}`), supplement].filter(Boolean).join('\n')
 }
-export const sourcingVersion = (position: SourcingPosition, supplement: string) => hash({ listScreeningVersion: 1, fixedFieldPriorityVersion: 1, rubricVersion: SOURCING_RUBRIC_VERSION, id: position.id, name: position.name, city: position.city, description: position.description, basicRequirements: position.basicRequirements, searchFields: position.searchFields, supplement })
+export const sourcingVersion = (position: SourcingPosition, supplement: string) => hash({ salaryPolicyVersion: 1, listScreeningVersion: 1, fixedFieldPriorityVersion: 1, rubricVersion: SOURCING_RUBRIC_VERSION, id: position.id, name: position.name, city: position.city, description: position.description, basicRequirements: position.basicRequirements, searchFields: position.searchFields, supplement })
 export function validateCriteria(criteria: SourcingCriterion[], source: string) {
   const tiered = criteria.some(row => row.tier !== undefined)
   if (criteria.length < 1 || criteria.length > (tiered ? SOURCING_MAX_CRITERIA : 8) || new Set(criteria.map(row => row.id)).size !== criteria.length) throw new Error('匹配维度须唯一且数量在允许范围内')

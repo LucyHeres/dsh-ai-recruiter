@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { PageOperation } from '../dist/lib/page-operation.js'
-import { modelPageObservation } from '../dist/lib/model-observation.js'
+import { PageOperation } from '../lib/lib/page-operation.js'
+import { modelPageObservation } from '../lib/lib/model-observation.js'
 const before = { snapshotId: 'before', items: [{ ref: 'button', name: '可执行操作' }] }
 test('all displayed observation sources may be cited independently of actionable DOM refs', () => {
   for (const page of [

@@ -6,10 +6,10 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { BrowserClient, unwrapToolResult } from '../dist/lib/browser-client.js'
-import { GreetingExecutor, createGreetingJob } from '../dist/lib/greeting-executor.js'
-import { Store } from '../dist/lib/store.js'
-import { DeveloperLog } from '../dist/lib/developer-log.js'
+import { BrowserClient, unwrapToolResult } from '../lib/lib/browser-client.js'
+import { GreetingExecutor, createGreetingJob } from '../lib/lib/greeting-executor.js'
+import { Store } from '../lib/lib/store.js'
+import { DeveloperLog } from '../lib/lib/developer-log.js'
 
 test('real MCP transport reproduces equal-deadline race; startup can receive plugin timeout and reach model without replay', { timeout: 15000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'recruit-wait-gateway-'))

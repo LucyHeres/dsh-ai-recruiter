@@ -4,10 +4,10 @@ import { readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Store } from '../dist/lib/store.js'
-import { SourcingAgent } from '../dist/lib/sourcing-agent.js'
-import { recruitmentPlatform } from '../dist/lib/platforms/registry.js'
-import { LiepinSourcingDriver } from '../dist/lib/platforms/liepin/sourcing-driver.js'
+import { Store } from '../lib/lib/store.js'
+import { SourcingAgent } from '../lib/lib/sourcing-agent.js'
+import { recruitmentPlatform } from '../lib/lib/platforms/registry.js'
+import { LiepinSourcingDriver } from '../lib/lib/platforms/liepin/sourcing-driver.js'
 
 const captured = JSON.parse(readFileSync(new URL('./fixtures/liepin-search-controls.json', import.meta.url)))
 const degrees = JSON.parse(readFileSync(new URL('./fixtures/liepin-education-selected.json', import.meta.url)))

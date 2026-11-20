@@ -4,9 +4,9 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { detectPlatformLogin, assertPlatformTaskLogin, isPlatformLoginRequired, platformPageNeedsLogin } from '../dist/lib/platform-login.js'
-import { SourcingAgent } from '../dist/lib/sourcing-agent.js'
-import { Store } from '../dist/lib/store.js'
+import { detectPlatformLogin, assertPlatformTaskLogin, isPlatformLoginRequired, platformPageNeedsLogin } from '../lib/lib/platform-login.js'
+import { SourcingAgent } from '../lib/lib/sourcing-agent.js'
+import { Store } from '../lib/lib/store.js'
 
 function fixture(options = {}) {
   const state = { loggedIn: false, tabs: [], ...options }, calls = []

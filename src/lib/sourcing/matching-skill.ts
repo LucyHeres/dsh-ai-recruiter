@@ -8,7 +8,7 @@ import { deriveSourcingSearchFilters } from '../sourcing-search.js'
 export const matchingInstructions = () => recruitmentMatchingSkill().content
 export const supplementParts = (supplement: string) => supplement.split(/[\n；;。]+/).map(part => part.trim()).filter(Boolean)
 export const requirementsGoal = (position: unknown, supplement: string, existingRequirements?: unknown) => ({
-  position, supplement, supplementParts: supplementParts(supplement), existingRequirements,
+  position, supplement, currentDate: new Date().toISOString().slice(0, 10), supplementParts: supplementParts(supplement), existingRequirements,
   requirementPriority: ['explicit_supplement', 'fixed_fields', 'jd'],
   ...(position && typeof position === 'object' ? { fixedFields: fixedSourcingFields(position as SourcingPosition),
     authoritativeBasicFilters: deriveSourcingSearchFilters(position as SourcingPosition, supplement) } : {}),

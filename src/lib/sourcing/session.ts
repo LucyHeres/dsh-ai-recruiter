@@ -31,6 +31,7 @@ import { sourcingMode, sourcingEntry, isSourcingDocument, assertRecommendationPa
 import { assessCandidateFilters, candidateFilterFailure } from './candidate-filters.js'
 import { withFixedListCriteria } from './requirement-policy.js'
 import { assessListCandidate, listAssessmentFailure, validateListCriteria } from './list-screening.js'
+import { resolveSalaryAssessment } from './salary.js'
 import { visualResumeReader } from './visual-resume.js'
 import { assertPlatformPageLogin, isPlatformLoginRequired } from '../platform-login.js'
 
@@ -265,7 +266,9 @@ export async function createSourcingSession(ctx: SessionOptions) {
     diagnose('info', 'search_prepared', { mode: input.mode, positionLevel, filters, tabId: input.tabId, snapshotId: input.snapshotId })
     searchReady = true; phase = 'reading'
     preparedSearch = { tabId: input.tabId, documentId: page.documentId }
-    await ctx.progress(job, 'reading', recommendation ? '推荐职位已确认，将按本轮要求逐项核验列表初筛条件' : `职位与搜索筛选已确认${filters.some(row => row.state === 'unsupported') ? '，部分平台限制条件将逐人核对' : ''}，正在识别候选人`)
+    const unapplied = recommendation ? Object.keys(expected).filter(field => !filters.some(row => row.field === field && row.state === 'applied')) : []
+    const labels: Record<string, string> = { city: '城市', experience: '经验', education: '学历' }
+    await ctx.progress(job, 'reading', recommendation ? `推荐职位已确认${unapplied.length ? `；页面未应用${unapplied.map(field => labels[field]).join('、')}筛选，将按候选人原文逐项初筛` : '，正在按本轮要求初筛'}` : `职位与搜索筛选已确认${filters.some(row => row.state === 'unsupported') ? '，部分平台限制条件将逐人核对' : ''}，正在识别候选人`)
     return status()
   }
   const collectResume = async (input: z.infer<typeof readResumeSpec>, toolSignal: AbortSignal) => {
@@ -351,6 +354,8 @@ export async function createSourcingSession(ctx: SessionOptions) {
       pending = undefined; return { duplicate: true, candidateKey: key,
         next: '此人已处理，无需调用skip；直接处理下一个当前可见候选人。当前屏都是旧人时，滚动候选列表或调用sourcing_collect继续。' }
     }
+    assessListCandidate(job.requirements.listCriteria, input.listAssessments, evidenceText)
+    input = { ...input, listAssessments: input.listAssessments.map(row => resolveSalaryAssessment(job.requirements!.listCriteria!.find(criterion => criterion.field === row.field)!, row, evidenceText)) }
     const preview = assessListCandidate(job.requirements.listCriteria, input.listAssessments, evidenceText)
     diagnose('info', 'candidate_preflight', { candidateKey: key, decision: preview.qualified ? 'qualified' : preview.mismatch ? 'skip_conditions' : 'skip_unverified',
       conditionStates: input.listAssessments.map(row => ({ field: row.field, state: row.state })),
@@ -358,6 +363,7 @@ export async function createSourcingSession(ctx: SessionOptions) {
       tabId: input.tabId, snapshotId: input.snapshotId })
     job.scanned = (job.scanned ?? 0) + 1
     if (!preview.qualified) {
+      job.listRejectedCount = (job.listRejectedCount ?? 0) + 1
       rejected.add(key)
       if (preview.mismatch) job.skippedByFilters = (job.skippedByFilters ?? 0) + 1
       else job.skippedUnverified = (job.skippedUnverified ?? 0) + 1
@@ -382,10 +388,13 @@ export async function createSourcingSession(ctx: SessionOptions) {
     const assessment = assessCandidate(job.requirements.criteria, input.assessments, resumeText)
     const eligibility = assessCandidateFilters(candidateFilters, input.filterAssessments, resumeText)
     toolSignal.throwIfAborted()
+    job.evaluatedCount = (job.evaluatedCount ?? 0) + 1
     if (!eligibility.matched) {
       diagnose('info', 'candidate_discarded', { candidateKey: pending.key, reason: eligibility.mismatch ? 'final_conditions_mismatch' : 'final_conditions_unknown',
         conditionStates: input.filterAssessments.map(row => ({ field: row.field, state: row.state })) })
-      rejected.add(pending.key); pending = undefined; job.skippedByFilters = (job.skippedByFilters ?? 0) + 1
+      rejected.add(pending.key); pending = undefined
+      if (eligibility.mismatch) job.skippedByFilters = (job.skippedByFilters ?? 0) + 1
+      else job.skippedUnverified = (job.skippedUnverified ?? 0) + 1
       await ctx.progress(job, 'reading', `${candidateLabel}：${candidateFilterFailure(candidateFilters, input.filterAssessments)}；未保存本次人选`)
       return { skipped: true, qualified: false, score: assessment.score }
     }
@@ -394,7 +403,8 @@ export async function createSourcingSession(ctx: SessionOptions) {
     if (hardConflict || insufficientEvidence || assessment.score < minimumScore) {
       diagnose('info', 'candidate_discarded', { candidateKey: pending.key, reason: hardConflict ? 'final_required_condition_mismatch' : insufficientEvidence ? 'final_evidence_insufficient' : 'final_score_below_minimum', score: assessment.score, coverage: assessment.coverage, minimumScore })
       rejected.add(pending.key); pending = undefined
-      if (insufficientEvidence) job.skippedUnverified = (job.skippedUnverified ?? 0) + 1
+      if (hardConflict) job.skippedHardConditions = (job.skippedHardConditions ?? 0) + 1
+      else if (insufficientEvidence) job.skippedUnverified = (job.skippedUnverified ?? 0) + 1
       else job.skippedLowScore = (job.skippedLowScore ?? 0) + 1
       await ctx.progress(job, 'reading', hardConflict ? `${candidateLabel}详细评估发现硬性条件明确不符，已跳过并继续寻聘` : insufficientEvidence ? `${candidateLabel}详细评估的硬性条件或核心能力证据不足，未达标，已跳过并继续寻聘` : `${candidateLabel}详细评估未达到${minimumScore}分，已丢弃本次采集信息并跳过`)
       return { skipped: true, qualified: false, score: assessment.score }

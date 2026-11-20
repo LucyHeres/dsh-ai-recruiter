@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { runBrowserAgent } from '../dist/lib/browser-agent.js'
-import { runSourcingWorkflow } from '../dist/lib/sourcing/fast-runner.js'
-import { SourcingHandoff } from '../dist/lib/sourcing/browser.js'
+import { runBrowserAgent } from '../lib/lib/browser-agent.js'
+import { runSourcingWorkflow } from '../lib/lib/sourcing/fast-runner.js'
+import { SourcingHandoff } from '../lib/lib/sourcing/browser.js'
 
 function fixture(options = {}) {
   let pending, captured, recorded = 0, prepared = false, overlay = true, preparations = 0, navigationCalls = 0, assessments = 0

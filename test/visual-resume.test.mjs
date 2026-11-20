@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { visualResumeReader } from '../dist/lib/sourcing/visual-resume.js'
+import { visualResumeReader } from '../lib/lib/sourcing/visual-resume.js'
 import { PNG } from 'pngjs'
 
 function fixture(options = {}) {

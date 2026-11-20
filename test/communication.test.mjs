@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { communicationLabels, communicationState, greetingDetail, greetingLabel, hasGreeted } from '../dist/shared/communication.js'
-import { greetingOutcome } from '../dist/lib/candidate-identity.js'
+import { communicationLabels, communicationState, greetingDetail, greetingLabel, hasGreeted } from '../lib/shared/communication.js'
+import { greetingOutcome } from '../lib/lib/candidate-identity.js'
 
 test('greeting business labels have exactly two states, including historical projections', () => {
   assert.deepEqual(Object.values(communicationLabels), ['已打招呼', '未打招呼'])
