@@ -16,7 +16,7 @@ import { safeError } from './task-error.js'
 import { logError, type DeveloperLog } from './developer-log.js'
 import { detectPlatformLogin, assertPlatformTaskLogin, isPlatformLoginRequired } from './platform-login.js'
 import { ExtensionInstallationDetector } from './extension-installation.js'
-import { EXTENSION_REQUIRED_CODE, EXTENSION_UPGRADE_CODE, EXTENSION_VERSION_UNKNOWN_CODE } from '../shared/connection-status.js'
+import { EXTENSION_REQUIRED_CODE, EXTENSION_DISABLED_CODE, EXTENSION_UPGRADE_CODE, EXTENSION_VERSION_UNKNOWN_CODE } from '../shared/connection-status.js'
 import type { ResumeImport } from './resume-import.js'
 import type { WorkbenchTaskExecutor } from './task-executor.js'
 import { candidateCommunication, communicationIndex, sourcingResults, taskHistoryPage } from './sourcing-review.js'
@@ -368,6 +368,7 @@ export class Workbench extends TypertRemoteService {
     signal?.throwIfAborted()
     if (this.disposed) throw new Error('插件已卸载')
     if (installation.status === 'not_installed') throw new Error(`${EXTENSION_REQUIRED_CODE}: 尚未安装薪招浏览器扩展，请先安装后再开始任务。`)
+    if (installation.status === 'disabled') throw new Error(`${EXTENSION_DISABLED_CODE}: ${installation.detail}`)
     if (installation.status === 'outdated') throw new Error(`${EXTENSION_UPGRADE_CODE}: ${installation.detail}`)
     if (installation.status === 'unknown' && (requireVersion || (connection.connected && connection.authenticated))) throw new Error(`${EXTENSION_VERSION_UNKNOWN_CODE}: ${installation.detail}`)
   }

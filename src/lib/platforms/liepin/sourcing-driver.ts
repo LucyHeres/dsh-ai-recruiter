@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises'
+import { randomInt } from 'node:crypto'
 import { belongsToResumeDialog } from '../../resume-detail-identity.js'
 import { platformIdentityKey } from '../../candidate-identity.js'
 import { liepinCandidateIdentity } from './candidate-identity.js'
@@ -16,6 +17,7 @@ import { sourcingMode, isSourcingEntry } from '../../sourcing/source.js'
 import { liepinDefinition } from './definition.js'
 import { recommendationFilterDialog, recommendationFilterLabel } from './recommendation-controls.js'
 import { dismissLiepinPromotion } from './promotion-overlay.js'
+import { assertPlatformPageLogin } from '../../platform-login.js'
 
 const readable = (item: any) => item.ref && !statesOf(item).some(s => ['hidden', 'invisible', 'blocked_by_dialog'].includes(s))
 const inViewport = (item: any, page: any) => {
@@ -50,6 +52,7 @@ export class LiepinSourcingDriver implements SourcingDriver {
   }
   private page() {
     const page = this.browser.page()
+    assertPlatformPageLogin(page, 'liepin')
     if (!isSourcingEntry(page.url, this.entry) || page.isLoginPage) throw new SourcingHandoff('unsupported_source_page')
     return page
   }
@@ -162,6 +165,7 @@ export class LiepinSourcingDriver implements SourcingDriver {
         const missing = wanted.find(c => !c.selected)
         const extra = controls.find(c => c.selected && !/不限/.test(c.name) && !wanted.some(w => w.ref === c.ref))
         if (!missing && !extra) break
+        await this.context.pacer?.beforeFilterClick(this.context.signal)
         await this.browser.click((extra ?? missing)!.ref)
         if (step === 9) throw new SourcingHandoff('filter_did_not_converge')
       }
@@ -169,6 +173,7 @@ export class LiepinSourcingDriver implements SourcingDriver {
     // Verify actual controls before submitting; do not search using guessed filters.
     await this.searchProof()
     const search = requireSingle((await this.controls()).filter(c => c.kind === 'search' && c.active), 'active_search_missing')
+    await this.context.pacer?.beforeFilterClick(this.context.signal)
     await this.browser.click(search.ref)
     const proof = await this.searchProof()
     this.listDocument = this.page().documentId
@@ -222,10 +227,12 @@ export class LiepinSourcingDriver implements SourcingDriver {
           if (!wanted.length) break // Unsupported page narrowing is checked per candidate instead.
           const change = options.find(c => c.selected && !/不限/.test(c.name) && !wanted.some(w => w.ref === c.ref)) ?? wanted.find(c => !c.selected)
           if (!change) break
+          await this.context.pacer?.beforeFilterClick(this.context.signal)
           await this.browser.click(change.ref)
           if (step === 9) throw new SourcingHandoff('recommendation_filter_no_progress')
         }
         const confirms = (await this.controls()).filter(c => c.kind === 'confirm' && c.active && this.page().items.find((item: any) => item.ref === c.ref)?.role === 'button')
+        await this.context.pacer?.beforeFilterClick(this.context.signal)
         await this.browser.click(requireSingle(confirms, 'recommendation_filter_confirmation_ambiguous').ref)
         if (this.page().dialogs?.length) throw new SourcingHandoff('recommendation_filter_commit_unconfirmed')
       }
@@ -382,6 +389,9 @@ export class LiepinSourcingDriver implements SourcingDriver {
   }
   private async confirmReturnedList() {
     if (!this.listDocument) return
+    // 同文档下关闭简历抽屉，列表筛选与职位上下文并未改变。直接留在当前滚动位置
+    // 继续浏览，避免每看完一份简历就瞬间滚回页面顶部触发反爬/行为风控。
+    if (this.page().documentId && this.page().documentId === this.listDocument) return
     // Opening/closing the SPA resume can renew the browser document identity.
     // Rebind only after independently re-reading position and active filters;
     // the session must also confirm this proof before reading the next card.
@@ -416,8 +426,9 @@ export class LiepinSourcingDriver implements SourcingDriver {
       const anchor = [...cards].reverse().map(card => page.items.find((item: any) => item.ref === card.openRef))
         .find(item => item && inViewport(item, page))
       if (!anchor) throw new SourcingHandoff('candidate_scroll_anchor_unverified')
+      const scrollRatio = this.stalledAdvances ? randomInt(72, 89) / 100 : randomInt(45, 66) / 100
       await this.browser.execute('browser_scroll', { ...this.browser.locator(anchor.ref),
-        deltaY: Math.min(900, Math.max(120, Math.floor(Number(page.viewport?.height ?? 600) * (this.stalledAdvances ? .8 : .5)))), purpose: 'navigation' })
+        deltaY: Math.min(900, Math.max(120, Math.floor(Number(page.viewport?.height ?? 600) * scrollRatio))), purpose: 'navigation' })
     }
     // A wheel receipt can precede smooth scrolling and infinite-list loading.
     // Re-observe before another wheel or a model handoff; refs, timers and raw

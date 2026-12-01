@@ -13,6 +13,7 @@ import { greetingLabels, completedGreetingLabels } from './recruitment-controls.
 import { dailyUsage, greetingPolicy, GREETING_CLICK_INTERVAL_MS, type GreetingPolicy } from './greeting-policy.js'
 import { greetingHistory, greetingRows } from './greeting-history.js'
 import { PageOperation } from './page-operation.js'
+import type { SourcingPacer } from './sourcing/safety-pacing.js'
 import { Store, hash } from './store.js'
 import { PLATFORMS, type GreetingJob, type Platform } from '../shared/workbench.js'
 import type { SourcingJob, SourcingCandidate } from '../shared/sourcing.js'
@@ -27,7 +28,8 @@ export class SourcingGreeting {
   private authorized?: { tabId: number; snapshotId: string; ref: string }
   private detailIdentity?: ReturnType<typeof bindResumeDetail>
   constructor(private store: Store, private job: SourcingJob, private broker: AgentBrowserTools, private platform: Platform,
-    private save: () => Promise<void>, private progress: (phase: string, message: string) => Promise<void>, private policy: Partial<GreetingPolicy> = {}) {}
+    private save: () => Promise<void>, private progress: (phase: string, message: string) => Promise<void>, private policy: Partial<GreetingPolicy> = {},
+    private pacer?: SourcingPacer) {}
   allows(call: AgentBrowserCall) { return call.name === 'browser_click' && call.purpose === 'business_write' && !!this.authorized
     && call.args.tabId === this.authorized.tabId && call.args.snapshotId === this.authorized.snapshotId && call.args.ref === this.authorized.ref }
   queue(candidate: SourcingCandidate, identity: string, page?: any, foregroundSource?: string) {
@@ -87,8 +89,12 @@ export class SourcingGreeting {
     if (!greetingLabels(this.platform).has(normalized(target.name))) throw new Error('TASK_GREETING_CONTROL_REQUIRED: 仅允许平台默认单人招呼按钮，不发送自定义消息或付费')
     if (dailyUsage(history)[this.platform] >= greetingPolicy(this.policy).dailyLimit) throw new Error('TASK_DAILY_LIMIT_REACHED: 今日沟通上限已达到')
     const latest = Math.max(0, ...greetingRows(history).map(other => Date.parse(other.clickedAt || other.attemptedAt || '') || 0))
-    const wait = latest + GREETING_CLICK_INTERVAL_MS - Date.now()
-    if (wait > 0) { await this.progress('greeting', '正在等待下一次招呼间隔'); await delay(wait, undefined, { signal }) }
+    if (this.pacer) {
+      await this.pacer.beforeGreeting(latest, GREETING_CLICK_INTERVAL_MS, signal, message => this.progress('greeting', message))
+    } else {
+      const wait = latest + GREETING_CLICK_INTERVAL_MS - Date.now()
+      if (wait > 0) { await this.progress('greeting', '正在等待下一次招呼间隔'); await delay(wait, undefined, { signal }) }
+    }
     signal.throwIfAborted()
     const click = this.broker.tools.find(tool => tool.name === 'browser_click')
     if (!click) throw new Error('TASK_GREETING_CONTROL_REQUIRED: 浏览器未提供点击能力')
@@ -100,6 +106,7 @@ export class SourcingGreeting {
         try { await click.execute({ tabId: input.tabId, snapshotId: input.snapshotId, ref: input.ref, purpose: 'business_write' }, signal) }
         finally { this.authorized = undefined }
       }, recoverablePageError)
+      this.pacer?.recordGreetingDispatched()
       row.stage = 'succeeded'; row.clickedAt = row.updatedAt = new Date().toISOString(); row.detail = '已点击平台默认招呼按钮，未确认消息送达'; this.awaiting = undefined
       await this.progress('reading', `已向 ${candidate.name} 点击打招呼`)
       return { clicked: true, delivered: 'unconfirmed' }

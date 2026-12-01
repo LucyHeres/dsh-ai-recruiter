@@ -10,7 +10,8 @@ import { browserFailureCode } from '../browser-errors.js'
 import { sourcingMode } from './source.js'
 import { LIST_REQUIREMENTS_PROMPT } from './list-screening.js'
 import { matchingInstructions, requirementsGoal } from './matching-skill.js'
-import { assertPlatformPageLogin, isPlatformLoginRequired } from '../platform-login.js'
+import { assertPlatformPageLogin, isPlatformLoginRequired, isPlatformRiskControl } from '../platform-login.js'
+import { isSourcingSafetyLimit, SourcingSafetyLimitError } from './safety-pacing.js'
 
 /** Platform code runs first. Navigation inference starts only at an unexpected
  * state and yields back to the same driver after recovery. Assessment models
@@ -60,7 +61,8 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
       inputRevision: context.broker.inputRevision,
       ...(context.broker.inputRevision === undefined ? { items: page?.items?.map((item: any) => [item.role, item.name, item.value, item.states]) } : {}) })
   }
-  const recoverable = (error: unknown) => !isPlatformLoginRequired(error) && !/OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE/.test(String(error))
+  const recoverable = (error: unknown) => !isPlatformLoginRequired(error) && !isPlatformRiskControl(error) && !isSourcingSafetyLimit(error)
+    && !/OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE/.test(String(error))
     && (error instanceof SourcingHandoff || recoverablePageError(error)
       || /^(?:SOURCING_|SEARCH_CONDITIONS_UNVERIFIED|SEMANTIC_DETAILS_UNAVAILABLE)/.test(error instanceof Error ? error.message : ''))
   const collection: BrowserAgentTool = {
@@ -135,6 +137,7 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
           if (operations.complete()) return
           const returned = await driver.returnToList()
           if (returned) await execute('sourcing_confirm_search', returned)
+          await context.pacer?.afterCloseResume(signal)
         }
         const finishSelected = async (name: string, candidateSource: string, locator: ResumeLocator) => {
           try { await execute('sourcing_read_resume', locator) }
@@ -222,6 +225,16 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
             // Duplicates may precede unseen cards on this same page; consume
             // those before advancing the browser or asking the model again.
             if (visible.some(c => !seen.has(c.sourceId))) continue
+            try {
+              await context.pacer?.beforeAdvance(signal, operations.progress)
+            } catch (error) {
+              if (error instanceof SourcingSafetyLimitError) {
+                log('safety_limit_reached', { kind: error.kind, limit: error.limit, stats: context.pacer?.stats() })
+                await execute('sourcing_finish', { status: 'stopped', reason: error.message.replace(/^SOURCING_SAFETY_LIMIT_REACHED:\s*/, '') })
+                break
+              }
+              throw error
+            }
             await operations.progress?.('当前可见人选已处理，正在滚动查找下一批候选人')
             const next = await driver.advance()
             if (next.exhaustion) {
@@ -260,6 +273,17 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
             if (!selected.duplicate) progressRevision++
             seen.add(card.sourceId)
             if (!selected.qualified) continue
+            try {
+              await context.pacer?.beforeOpenResume(signal, operations.progress)
+            } catch (error) {
+              if (error instanceof SourcingSafetyLimitError) {
+                log('safety_limit_reached', { kind: error.kind, limit: error.limit, stats: context.pacer?.stats() })
+                await execute('sourcing_skip_candidate', { reason: error.message.replace(/^SOURCING_SAFETY_LIMIT_REACHED:\s*/, '') })
+                await execute('sourcing_finish', { status: 'stopped', reason: error.message.replace(/^SOURCING_SAFETY_LIMIT_REACHED:\s*/, '') })
+                break
+              }
+              throw error
+            }
             const locator = await driver.open(card)
             await finishSelected(card.name, card.sourceId, locator)
           }

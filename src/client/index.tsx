@@ -108,7 +108,7 @@ function WorkbenchPage({ rpc, navigation }: PropsRuntime<'main'> & { rpc: Rpc; n
   const installation = state?.extensionInstallation
   const setup = useExtensionSetup(installation, rpc, value => setState(previous => previous ? { ...previous, extensionInstallation: value } : previous))
   const extensionInstalled = installation?.status === 'installed'
-  const installationLabel = extensionInstalled ? '已安装' : installation?.status === 'outdated' ? '需升级' : installation?.status === 'not_installed' ? '未安装' : installation ? '无法确认' : '待检测'
+  const installationLabel = extensionInstalled ? '已安装' : installation?.status === 'disabled' ? '已停用' : installation?.status === 'outdated' ? '需升级' : installation?.status === 'not_installed' ? '未安装' : installation ? '无法确认' : '待检测'
   const knownJobs = state?.jobs ?? []
   const featureJobs = [...knownJobs, ...(inspectedTask && !knownJobs.some(job => job.id === inspectedTask.id) ? [inspectedTask] : [])].filter(job => job.kind === selectedKind)
   const current = featureJobs.find(job => job.id === selected[selectedKind])
@@ -213,7 +213,7 @@ function WorkbenchPage({ rpc, navigation }: PropsRuntime<'main'> & { rpc: Rpc; n
                 <h2 id="air-connection-title">浏览器扩展</h2>
               </div>
               <div className="air-connection-actions">
-                {(setup.required || installation?.status === 'unknown') && <button type="button" className="air-button air-button-outline air-button-small" onClick={setup.show}>{installation?.status === 'outdated' ? '升级指引' : '安装指引'}</button>}
+                {(setup.required || installation?.status === 'unknown') && <button type="button" className="air-button air-button-outline air-button-small" onClick={setup.show}>{installation?.status === 'disabled' ? '启用指引' : installation?.status === 'outdated' ? '升级指引' : '安装指引'}</button>}
                 <button type="button" className="air-button air-button-outline air-button-small" disabled={locked || ready || !installation} onClick={() => {
                   if (setup.required) { setup.show(); return }
                   void act('连接中', async () => { await rpc('connect'); setState(await rpc('state')) })
@@ -225,7 +225,7 @@ function WorkbenchPage({ rpc, navigation }: PropsRuntime<'main'> & { rpc: Rpc; n
             {!state && connectionError ? <p className="air-connection-help">连接状态读取失败，请点击重试读取。</p> : !state ? <div className="air-connection-loading" aria-label="正在读取连接状态"><span className="air-skeleton" /><span className="air-skeleton" /><span className="air-skeleton" /></div> : <div className="air-connection-path">
               <Connection label="安装扩展" good={extensionInstalled} detail={installationLabel} showDetail tag />
               <ChevronRightIcon className="air-path-arrow" aria-hidden="true" />
-              <Connection label="连接浏览器" good={extensionInstalled && ready} pending={connecting && !ready} detail={setup.required ? installation?.status === 'outdated' ? '请先升级' : '请先安装' : ready ? '已连接' : '未连接'} />
+              <Connection label="连接浏览器" good={extensionInstalled && ready} pending={connecting && !ready} detail={setup.required ? installation?.status === 'disabled' ? '请先启用' : installation?.status === 'outdated' ? '请先升级' : '请先安装' : ready ? '已连接' : '未连接'} />
             </div>}
             {connecting && <p className="air-connection-help" role="status">正在连接浏览器…</p>}
             {setup.required && <p className="air-connection-help">{setup.message}</p>}

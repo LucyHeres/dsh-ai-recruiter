@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises'
+import { randomInt } from 'node:crypto'
 import type { AgentBrowserTools, AgentBrowserCall } from '../../agent-browser-tools.js'
 import { normalized, statesOf } from '../../page-actions.js'
 import { candidateContactKeys, saveCandidateContact } from '../../candidate-contact.js'
@@ -9,7 +10,7 @@ import type { Store } from '../../store.js'
 import type { SourcingCandidate } from '../../../shared/sourcing.js'
 import type { CommunicationSyncRow } from '../types.js'
 import { liepinDefinition } from './definition.js'
-import { assertPlatformPageLogin, isPlatformLoginRequired, platformPageNeedsLogin } from '../../platform-login.js'
+import { assertPlatformPageLogin, isPlatformLoginRequired, isPlatformRiskControl, platformPageNeedsLogin } from '../../platform-login.js'
 import { PLATFORMS } from '../../../shared/workbench.js'
 import { readCapturedFile, type CapturedFile } from '../../file-transfer.js'
 
@@ -242,6 +243,7 @@ export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: S
         const possible = targets.filter(t => group.some(c => t.platformIdentity!.id === c.resumeId) || normalized(t.name) === normalized(row.name))
         if (!possible.length) continue
         processedRows.add(row.contactRowKey)
+        if (processedRows.size > 1) await delay(randomInt(600, 1400), undefined, { signal })
         let contact = group[0]!
         try {
           page = await snapshot()
@@ -312,7 +314,7 @@ export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: S
             status: 'completed', detail: '已通过浏览器取得原始附件' }
           if (!await closePreview()) throw new Error('附件预览未能关闭，已停止继续读取')
         } catch (error) {
-          if (isPlatformLoginRequired(error) || /UNKNOWN/.test(String(error)) || signal.aborted) throw error
+          if (isPlatformLoginRequired(error) || isPlatformRiskControl(error) || /UNKNOWN/.test(String(error)) || signal.aborted) throw error
           if (options.capture) throw error
           if (await skipUnavailableContact(await snapshot(), contact)) {
             if (group.length === 1) visited.add(contact.imId)
@@ -331,7 +333,7 @@ export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: S
       if (screen === 19) markIncomplete('会话列表尚未全部读取，已达到本轮读取上限')
     }
   } catch (error) {
-    if (options.capture || isPlatformLoginRequired(error) || /UNKNOWN/.test(String(error)) || signal.aborted || !matched.size) throw error
+    if (options.capture || isPlatformLoginRequired(error) || isPlatformRiskControl(error) || /UNKNOWN/.test(String(error)) || signal.aborted || !matched.size) throw error
     incomplete = true; failure = safeError(error)
   }
   // Keep the final chat/filter state visible, including tabs opened by sync.

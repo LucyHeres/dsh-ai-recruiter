@@ -6,13 +6,14 @@ import type { PlatformCandidateIdentity } from '../../shared/workbench.js'
 import type { z } from 'zod'
 import type { sourcingSearchConfirmationSpec } from '../sourcing-search.js'
 import type { sourcingGreetingSpec } from '../sourcing-greeting.js'
+import type { SourcingPacer } from './safety-pacing.js'
 
 export type SearchConfirmation = z.infer<typeof sourcingSearchConfirmationSpec>
 export type ResumeLocator = { tabId: number; snapshotId: string; identityRef: string; resumeRefs: string[] }
 /** A source is immutable during assessment. Its key binds the model result to
  * one captured candidate, independently of changing browser refs. */
 export type SourcingCard = { sourceId: string; name: string; text: string; ref: string; openRef: string; evidenceRefs: string[]; profileRef?: string }
-export type SourcingDriverContext = { broker: AgentBrowserTools; job: SourcingJob; signal: AbortSignal; progress?: (message: string) => Promise<void> }
+export type SourcingDriverContext = { broker: AgentBrowserTools; job: SourcingJob; signal: AbortSignal; progress?: (message: string) => Promise<void>; pacer?: SourcingPacer }
 export interface SourcingDriver {
   recognizes(): Promise<boolean>
   prepareSearch(): Promise<SearchConfirmation>

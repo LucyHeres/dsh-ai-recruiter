@@ -33,7 +33,8 @@ import { withFixedListCriteria } from './requirement-policy.js'
 import { assessListCandidate, listAssessmentFailure, validateListCriteria } from './list-screening.js'
 import { resolveSalaryAssessment } from './salary.js'
 import { visualResumeReader } from './visual-resume.js'
-import { assertPlatformPageLogin, isPlatformLoginRequired } from '../platform-login.js'
+import { assertPlatformPageLogin, isPlatformLoginRequired, isPlatformRiskControl } from '../platform-login.js'
+import { SourcingPacer, isSourcingSafetyLimit } from './safety-pacing.js'
 
 
 const now = () => new Date().toISOString()
@@ -74,7 +75,8 @@ export async function createSourcingSession(ctx: SessionOptions) {
     observationFormat: platform.observationFormat ?? 'semantic', observationViewportOnly: true, logger: ctx.logger,
     allow: info => !/acquire_file|capture_content|close_tab|network/i.test(info._meta?.browserAgent?.capability ?? info.name) })
   const searchEvidence = platform.createSearchEvidence(broker)
-  const greeter = new SourcingGreeting(ctx.store, job, broker, channel.platform, () => ctx.save(job), (phase, message) => ctx.progress(job, phase, message), ctx.greetingPolicy)
+  const pacer = new SourcingPacer(channel.platform, quota)
+  const greeter = new SourcingGreeting(ctx.store, job, broker, channel.platform, () => ctx.save(job), (phase, message) => ctx.progress(job, phase, message), ctx.greetingPolicy, pacer)
   const readVisual = visualResumeReader(broker, ctx.call, agent, message => ctx.progress(job, 'reading', pending ? `候选人[${pending.name}]：${message}` : message))
   const selectedCandidate = () => {
     if (pending) return { candidateKey: pending.key, name: pending.name, platformIdentity: pending.platformIdentity,
@@ -556,7 +558,7 @@ export async function createSourcingSession(ctx: SessionOptions) {
   })
 
   return {
-    run: async () => runSourcingWorkflow(platform, { broker, job, signal }, { tools, recoveryTools,
+    run: async () => runSourcingWorkflow(platform, { broker, job, signal, pacer }, { tools, recoveryTools,
       preview: async (card, previewSignal) => {
         const page = broker.currentPage()
         const evidence = await readCard({ ...card, tabId: page.tabId, snapshotId: page.snapshotId }, previewSignal)
@@ -574,7 +576,7 @@ export async function createSourcingSession(ctx: SessionOptions) {
       initialToolResults: await bootstrapSourcing(broker, entryUrl, recommendation, signal, entryAliases, channel.platform), maxTurns: 24 + quota * 14, maxDurationMs: 20 * 60 * 1000,
       modelPurpose: 'navigation', maxOutputTokens: 2048,
       logger: ctx.logger, isComplete: () => done || !greeter.awaiting && qualifiedCount() - before >= quota,
-      isFatal: error => isPlatformLoginRequired(error) || /OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE/.test(String(error)),
+      isFatal: error => isPlatformLoginRequired(error) || isPlatformRiskControl(error) || isSourcingSafetyLimit(error) || /OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE/.test(String(error)),
       // Only host-verified milestones enter the persisted progress feed; rejected list identities stay transient.
       onProgress: async () => { signal.throwIfAborted() } }),
     complete: () => done || !greeter.awaiting && qualifiedCount() - before >= quota,

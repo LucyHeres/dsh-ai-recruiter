@@ -122,3 +122,24 @@ test('recommendation recovery instructions have no search-entry fallback; explic
   assert.doesNotMatch(sourcingSystem('recommend'), /然后从已有平台页的实际搜索入口进入人才搜索|只有页面没有职位选择器时才按关键词搜索/)
   assert.match(sourcingSystem('search'), /只有页面没有职位选择器时才按关键词搜索/)
 })
+
+test('slow entry navigation timeout recovers via read-only snapshot without replaying navigate', async () => {
+  let navCalls = 0, snapCalls = 0, page = { tabId: 1, url: 'https://lpt.liepin.com/search' }
+  const broker = {
+    bootstrap: async () => [{ name: 'browser_list_tabs', value: { tabs: [{ tabId: 1, url: 'https://lpt.liepin.com/search' }] } }],
+    currentPage: () => page,
+    tools: [
+      { name: 'browser_navigate', execute: async () => { navCalls++; throw new Error('BROWSER_WRITE_OUTCOME_UNKNOWN: TIMEOUT') } },
+      { name: 'browser_snapshot', execute: async () => {
+        snapCalls++
+        page = { tabId: 1, url: entry, readyState: 'complete', items: [] }
+        return page
+      } },
+    ],
+  }
+  const seeds = await bootstrapSourcing(broker, entry, true, signal, [], 'liepin')
+  assert.equal(navCalls, 1, 'must never replay browser_navigate on timeout')
+  assert.equal(snapCalls, 1)
+  assert.equal(seeds.at(-1).name, 'browser_navigate')
+  assert.equal(seeds.at(-1).value.recoveredFromTimeout, true)
+})

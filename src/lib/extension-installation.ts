@@ -31,6 +31,13 @@ function browserDirectories(): string[] {
 }
 
 const profileName = (name: unknown): name is string => typeof name === 'string' && name.length > 0 && name.length <= 80 && name.trim() === name && !/^\.+$/.test(name) && !/[/\\:\0]/.test(name)
+function isDisabledExtensionEntry(entry: Record<string, unknown>): boolean {
+  if (entry.state === 0) return true
+  const reasons = entry.disable_reasons
+  if (Array.isArray(reasons)) return reasons.length > 0
+  if (typeof reasons === 'number') return reasons !== 0
+  return false
+}
 async function readJson(file: string): Promise<{ value?: any; failed?: boolean; missing?: boolean }> {
   try { return { value: JSON.parse(await readFile(file, 'utf8')) } }
   catch (error) { const missing = (error as NodeJS.ErrnoException).code === 'ENOENT'; return { failed: !missing, missing } }
@@ -57,7 +64,6 @@ async function detect(directories: readonly string[]): Promise<ExtensionInstalla
         readable = true
         const entry = file.value.extensions?.settings?.[EXTENSION_ID]
         // Chrome 会为已卸载或尚未安装完成的扩展留下空记录（{}），空记录不是安装证据。
-        // 停用的扩展仍保留完整记录，因此停用不算未安装；连接与授权另行检查。
         if (!entry || typeof entry !== 'object' || Array.isArray(entry) || !Object.keys(entry).length) continue
         let version = entry.manifest?.version
         // 解压加载的扩展可能只在配置中保留路径，版本从该扩展的 manifest 读取。
@@ -70,8 +76,17 @@ async function detect(directories: readonly string[]): Promise<ExtensionInstalla
           if (manifest.failed) version = undefined
           else version ??= manifest.value?.version
         }
+        const disabled = isDisabledExtensionEntry(entry)
         const installation = versionResult(version, 'browser_profile')
         if (installation.status === 'installed') {
+          if (disabled) {
+            const disabledResult: ExtensionInstallation = {
+              ...result('disabled', `已检测到薪招扩展 v${installation.version}，但当前处于停用状态。请在 Chrome 打开 chrome://extensions 开启“薪招”开关，然后重新检测。`, 'browser_profile'),
+              version: installation.version,
+            }
+            if (!detected || detected.status !== 'disabled') detected = disabledResult
+            continue
+          }
           if (name !== profiles?.last_used) installation.detail += ' 请使用已安装该版本的浏览器配置连接。'
           return installation
         }

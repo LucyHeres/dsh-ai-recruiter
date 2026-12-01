@@ -1,10 +1,11 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import type { SourcingJob } from '../../shared/sourcing.js'
 import type { RecruitmentPlatform } from '../platforms/types.js'
 import type { AgentBrowserCall } from '../agent-browser-tools.js'
 import type { AgentBrowserTools } from '../agent-browser-tools.js'
 import type { BrowserAgentSeed } from '../browser-agent.js'
 import { normalized } from '../page-actions.js'
-import { assertPlatformPageLogin } from '../platform-login.js'
+import { assertPlatformPageLogin, isPlatformLoginRequired, isPlatformRiskControl } from '../platform-login.js'
 import type { Platform } from '../../shared/workbench.js'
 
 export const sourcingMode = (job: Pick<SourcingJob, 'sourceMode'>) => job.sourceMode ?? 'recommend'
@@ -50,7 +51,50 @@ export async function bootstrapSourcing(broker: AgentBrowserTools, entry: string
   }
   const tool = broker.tools.find(tool => tool.name === name)
   if (!tool) return seeds
-  const value: any = await tool.execute(args, signal)
+  let value: any
+  try {
+    value = await tool.execute(args, signal)
+  } catch (error) {
+    // 猎聘等重 SPA 入口冷加载经常超过扩展 20s 导航超时，但标签页本身仍在继续加载。
+    // 这里只做有界的只读快照观察，绝不重发导航；一旦到达目标入口即无缝继续。
+    const isTimeout = /TIMEOUT/i.test(String(error))
+    const snapshotTool = broker.tools.find(t => t.name === 'browser_snapshot')
+    const listTool = broker.tools.find(t => t.name === 'browser_list_tabs')
+    if (!isTimeout || !snapshotTool) throw error
+    const deadline = Date.now() + 30000
+    let targetTabId: number | undefined = typeof args.tabId === 'number' ? args.tabId : undefined
+    while (Date.now() < deadline) {
+      signal.throwIfAborted()
+      await delay(2000, undefined, { signal })
+      if (!targetTabId && listTool) {
+        try {
+          const listed: any = await listTool.execute({}, signal)
+          const tabs = Array.isArray(listed) ? listed : listed?.tabs ?? []
+          const match = tabs.find((t: any) => isSourcingEntry(t.url, entry))
+          if (match) targetTabId = match.tabId ?? match.id
+        } catch (listErr) {
+          signal.throwIfAborted()
+          if (isPlatformLoginRequired(listErr) || isPlatformRiskControl(listErr)) throw listErr
+        }
+      }
+      if (!targetTabId) continue
+      try {
+        const snap: any = await snapshotTool.execute({ tabId: targetTabId, viewportOnly: true }, signal)
+        const current = broker.currentPage()
+        assertPlatformPageLogin(current ?? snap, platform)
+        const url = current?.url ?? snap?.url
+        const ready = (current?.readyState ?? snap?.readyState) !== 'loading'
+        if (isSourcingEntry(url, entry) && ready) {
+          value = { tabId: targetTabId, snapshot: snap, recoveredFromTimeout: true }
+          break
+        }
+      } catch (snapErr) {
+        signal.throwIfAborted()
+        if (isPlatformLoginRequired(snapErr) || isPlatformRiskControl(snapErr)) throw snapErr
+      }
+    }
+    if (!value) throw error
+  }
   assertPlatformPageLogin(value?.output ?? value, platform)
   assertPlatformPageLogin(value?.snapshot ?? value?.output?.snapshot, platform)
   assertPlatformPageLogin(broker.currentPage(), platform)

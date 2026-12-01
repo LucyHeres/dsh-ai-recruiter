@@ -28,7 +28,9 @@ async function main() {
   const script = command === 'ensure' ? 'ensure.js' : ['status', 'begin', 'finish', 'call'].includes(command) ? 'cli.js' : null
   if (!script) throw new Error('用法：dsh-ai-recruiter-browser setup|doctor|ensure|status|begin|finish|call')
   const forwarded = script === 'cli.js' ? [command, ...args] : args
-  const result = spawnSync(process.execPath, [path.join(__dirname, script), ...forwarded], { stdio: 'inherit' })
+  const result = spawnSync(process.execPath, [path.join(__dirname, script), ...forwarded], {
+    stdio: 'inherit', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+  })
   if (result.error) throw new Error('无法启动网关命令')
   process.exitCode = result.status ?? 1
 }

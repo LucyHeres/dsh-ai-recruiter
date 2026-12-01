@@ -467,7 +467,10 @@ const ensureReady = (timeoutSeconds) =>
   new Promise((resolve) => {
     const args = [path.join(__dirname, 'ensure.js'), `--port=${PORT}`, '--quiet']
     if (timeoutSeconds) args.push(`--timeout=${timeoutSeconds}`)
-    const child = spawn(process.execPath, args, { stdio: ['ignore', 'ignore', 'pipe'] })
+    const child = spawn(process.execPath, args, {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+    })
     let diagnostic = ''
     child.stderr.on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-2000) })
     child.on('exit', code => resolve(code === 0 ? null : diagnostic.trim() || '网关启动失败'))

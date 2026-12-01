@@ -17,6 +17,53 @@ export class PlatformLoginRequiredError extends Error {
 export const isPlatformLoginRequired = (error: unknown) => error instanceof PlatformLoginRequiredError
   || (error as { code?: unknown })?.code === 'PLATFORM_LOGIN_REQUIRED'
 
+export class PlatformRiskControlError extends Error {
+  readonly code = 'PLATFORM_RISK_CONTROL'
+  constructor(platform?: Platform, reason = '检测到平台安全验证或频率限制') {
+    super(`${platform ? PLATFORMS[platform].label : '招聘平台'}触发风控保护（${reason}），已立即停止任务并保留当前页面与已有结果；请先在浏览器人工处理并稍后再试。`)
+    this.name = 'PlatformRiskControlError'
+  }
+}
+export const isPlatformRiskControl = (error: unknown) => error instanceof PlatformRiskControlError
+  || (error as { code?: unknown })?.code === 'PLATFORM_RISK_CONTROL'
+
+const RISK_URL_PATTERN = /\/(?:verify|verification|captcha|risk|security-check|antispam|forbidden|blocked)(?:[/.]|$)/i
+const RISK_DIALOG_PATTERN = /(?:滑动完成拼图|拖动下方滑块|向右滑动(?:完成)?验证|安全验证|人机验证|行为验证|图形验证码|点击图中|操作(?:过于)?频繁|访问(?:过于)?频繁|请求(?:过于)?频繁|请稍后再试|检测到异常(?:操作|访问)?|异常访问|账号(?:存在)?异常|账号(?:已被)?(?:限制|封禁|冻结|停用)|触发风控|安全校验)/
+const RISK_TOAST_PATTERN = /(?:滑动完成拼图|拖动下方滑块|安全验证|人机验证|行为验证|操作(?:过于)?频繁|访问(?:过于)?频繁|请求(?:过于)?频繁|账号(?:已被)?(?:限制|封禁|冻结|停用)|触发风控)/
+const RESUME_CONTENT_PATTERN = /工作经历|项目经历|项目经验/
+
+/**
+ * 识别页内风控/滑块/限流弹窗或提示。
+ * 只检查风控 URL、非简历正文的前景弹窗以及 alert/status 提示节点，
+ * 避免误把候选人简历里的“安全验证”“访问控制”等技术词汇当成风控。
+ */
+export function platformPageRiskReason(page: any): string | undefined {
+  if (!page || typeof page !== 'object') return undefined
+  for (const value of [page.url, page.frameUrl]) {
+    if (typeof value !== 'string') continue
+    try {
+      const url = new URL(value)
+      if (RISK_URL_PATTERN.test(url.pathname)) return '页面已跳转至安全验证或风控路径'
+    } catch { /* No observed URL. */ }
+  }
+  for (const dialog of Array.isArray(page.dialogs) ? page.dialogs : []) {
+    const text = String(dialog?.text ?? dialog?.name ?? '').replace(/\s+/g, ' ').trim()
+    if (!text || RESUME_CONTENT_PATTERN.test(text)) continue
+    const match = RISK_DIALOG_PATTERN.exec(text)
+    if (match) return `弹窗提示“${match[0]}”`
+  }
+  for (const item of Array.isArray(page.items) ? page.items : []) {
+    if (!['alert', 'alertdialog', 'status'].includes(String(item?.role ?? ''))) continue
+    const states = Array.isArray(item?.states) ? item.states : []
+    if (states.some((s: string) => ['hidden', 'invisible'].includes(s))) continue
+    const text = String(item?.name ?? '').replace(/\s+/g, ' ').trim()
+    if (!text || text.length > 200 || RESUME_CONTENT_PATTERN.test(text)) continue
+    const match = RISK_TOAST_PATTERN.exec(text)
+    if (match) return `页面提示“${match[0]}”`
+  }
+  return undefined
+}
+
 export function platformPageNeedsLogin(page: any): boolean {
   if (page?.isLoginPage) return true
   for (const value of [page?.url, page?.frameUrl]) try {
@@ -28,6 +75,8 @@ export function platformPageNeedsLogin(page: any): boolean {
 }
 export function assertPlatformPageLogin(page: any, platform?: Platform, action = '开始寻聘') {
   if (platformPageNeedsLogin(page)) throw new PlatformLoginRequiredError(platform, action)
+  const risk = platformPageRiskReason(page)
+  if (risk) throw new PlatformRiskControlError(platform, risk)
 }
 
 /** 扩展的 service worker 被 Chrome 挂起后，网关会返回 PLUGIN_TOOL_PIPELINE_ERROR。 */

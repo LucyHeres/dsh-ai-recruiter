@@ -32,7 +32,7 @@ export const MINIMUM_EXTENSION_VERSION = '3.2.42'
 // The extension's local probe may back off for 60s before starting its handshake.
 export const ENSURE_TIMEOUT_SECONDS = 90
 export interface ExtensionInstallation {
-  status: 'installed' | 'not_installed' | 'outdated' | 'unknown'
+  status: 'installed' | 'disabled' | 'not_installed' | 'outdated' | 'unknown'
   version?: string
   detail: string
   source: 'connection' | 'browser_profile'

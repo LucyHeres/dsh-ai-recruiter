@@ -81,7 +81,9 @@ export class BrowserClient {
     if (this.child) return this.child
     const child = spawn(this.options.command, this.options.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...this.options.env },
+      // Desktop hosts may clear this flag after boot. Reusing their executable
+      // must still start a Node script rather than another Electron app.
+      env: { ...process.env, ...this.options.env, ELECTRON_RUN_AS_NODE: '1' },
     })
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => this.consume(chunk))

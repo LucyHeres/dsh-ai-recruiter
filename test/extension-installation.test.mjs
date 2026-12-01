@@ -97,3 +97,37 @@ test('residual extension records whose manifest was removed are uninstalled, eve
     assert.equal((await detector.read(false, true)).status, 'unknown', 'an unreadable manifest is distinct from a removed one')
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+test('disabled extension (state === 0 or disable_reasons) is reported as disabled unless enabled in another profile', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'extension-disabled-'))
+  try {
+    await mkdir(join(root, 'Default'))
+    await mkdir(join(root, 'Profile 1'))
+    await writeFile(join(root, 'Local State'), JSON.stringify({ profile: { last_used: 'Default', info_cache: { 'Profile 1': {} } } }))
+    const detector = new ExtensionInstallationDetector([root])
+    for (const disabledEntry of [
+      { state: 0, manifest: { name: '薪招', version: '3.2.42' } },
+      { disable_reasons: [1], manifest: { name: '薪招', version: '3.2.42' } },
+      { disable_reasons: 1, manifest: { name: '薪招', version: '3.2.42' } },
+    ]) {
+      await writeFile(join(root, 'Default/Preferences'), JSON.stringify({ extensions: { settings: { [id]: disabledEntry } } }))
+      const disabled = await detector.read(false, true)
+      assert.equal(disabled.status, 'disabled')
+      assert.equal(disabled.version, '3.2.42')
+      assert.match(disabled.detail, /chrome:\/\/extensions/)
+    }
+
+    // Empty disable_reasons means enabled
+    await writeFile(join(root, 'Default/Preferences'), JSON.stringify({ extensions: { settings: { [id]: { disable_reasons: [], manifest: { name: '薪招', version: '3.2.42' } } } } }))
+    assert.equal((await detector.read(false, true)).status, 'installed')
+
+    // Outdated + disabled still prompts upgrade
+    await writeFile(join(root, 'Default/Preferences'), JSON.stringify({ extensions: { settings: { [id]: { disable_reasons: [1], manifest: { name: '薪招', version: '3.2.41' } } } } }))
+    assert.equal((await detector.read(false, true)).status, 'outdated')
+
+    // Disabled in Default, enabled in Profile 1 -> installed
+    await writeFile(join(root, 'Default/Preferences'), JSON.stringify({ extensions: { settings: { [id]: { disable_reasons: [1], manifest: { name: '薪招', version: '3.2.42' } } } } }))
+    await writeFile(join(root, 'Profile 1/Preferences'), JSON.stringify({ extensions: { settings: { [id]: { state: 1, manifest: { name: '薪招', version: '3.2.42' } } } } }))
+    assert.equal((await detector.read(false, true)).status, 'installed')
+  } finally { await rm(root, { recursive: true, force: true }) }
+})

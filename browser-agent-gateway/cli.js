@@ -19,7 +19,7 @@ const ensureGateway = () => {
   const result = spawnSync(
     process.execPath,
     [require('path').join(__dirname, 'ensure.js'), `--port=${PORT}`],
-    { stdio: 'inherit' }
+    { stdio: 'inherit', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }
   )
   if (result.status !== 0) fail('网关或扩展未就绪（ensure 失败）')
 }
