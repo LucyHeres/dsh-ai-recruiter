@@ -80,3 +80,40 @@ test('respects XINZHAO_DISABLE_AUTO_LAUNCH and missing browsers cleanly', () => 
     existsSync: () => false,
   }), { launched: false, reason: 'not_found' })
 })
+
+test('prefers Edge over Chrome when Xinzhao is installed in Edge on Windows', () => {
+  const calls = []
+  const winEnv = { PROGRAMFILES: 'C:\\Program Files', LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' }
+  const readFileSync = file => {
+    if (file.includes('Edge') && file.endsWith('Preferences')) {
+      return JSON.stringify({ extensions: { settings: { elbamdfkepfcainfggecfjhahpjjdmdg: { state: 1 } } } })
+    }
+    throw new Error('ENOENT')
+  }
+  // Chrome is running (no extension), Edge is NOT running (has extension) -> should launch Edge.
+  const result = ensureBrowserRunning({
+    platform: 'win32',
+    env: winEnv,
+    readFileSync,
+    spawnSync: (_cmd, args) => ({
+      status: 0,
+      stdout: args[1].includes('chrome.exe') ? 'chrome.exe 123 Console' : 'INFO: No tasks are running',
+    }),
+    existsSync: file => file.endsWith('chrome.exe') || file.endsWith('msedge.exe'),
+    spawn: (cmd, args, opts) => { calls.push({ cmd, args, opts }); return { unref() {}, on() {} } },
+  })
+  assert.deepEqual(result, { launched: true, browser: 'Microsoft Edge' })
+  assert.equal(calls.length, 1)
+  assert.ok(calls[0].cmd.endsWith('msedge.exe'))
+
+  // When Edge is already running, do not launch another window.
+  const already = ensureBrowserRunning({
+    platform: 'win32',
+    env: winEnv,
+    readFileSync,
+    spawnSync: () => ({ status: 0, stdout: 'msedge.exe 456 Console' }),
+    existsSync: file => file.endsWith('msedge.exe'),
+    spawn: () => { throw new Error('should not spawn when Edge is running') },
+  })
+  assert.deepEqual(already, { launched: false, reason: 'already_running' })
+})
