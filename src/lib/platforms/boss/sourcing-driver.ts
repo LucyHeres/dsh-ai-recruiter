@@ -4,6 +4,7 @@ import type { SourcingCard, SourcingDriver, SourcingDriverContext, ResumeLocator
 import { findPositionEvidence } from '../../position-evidence.js'
 import { positionBusinessIds, positionChoices, positionControl, positionNameMatches } from '../../position-controls.js'
 import { bossDocumentSelector, bossDocumentTitle, bossDocumentUrl, bossPositionMenu, bossPositionChoices, isBossRecommendationDocument, verifyBossDocumentPosition } from './search-evidence.js'
+import { sourcingEducationLevels, sourcingExperienceRange } from '../../sourcing-search.js'
 import { readCandidate } from '../../candidate-entry.js'
 import { assertCandidateQuote } from '../../candidate-evidence.js'
 import { frameUrl, normalized, statesOf } from '../../page-actions.js'
@@ -20,6 +21,10 @@ const visible = (item: any, page: any) => readable(item) && (!item.bounds || !pa
 const endLabel = /^(?:没有更多|暂无.*(?:人才|牛人|简历|结果)|没有符合|已.*最后一页)/
 const labels = new Set([...bossDefinition.greetingLabels, '继续沟通', '已沟通'])
 const positionTriggers = /^(?:切换职位|选择职位|全部职位|更多职位|招聘职位|职位)$/
+const BOSS_EDUCATION_OPTIONS = new Set(['初中及以下', '中专/中技', '高中', '大专', '本科', '硕士', '博士'])
+const BOSS_EXPERIENCE_OPTIONS = new Set(['在校/应届', '1年以内', '1-3年', '3-5年', '5-10年', '10年以上'])
+const shortCity = (city: string) => normalized(city.split(/[\/／]/).pop()!.replace(/^.*(?:省|自治区|自治州)/, '').replace(/市$/, ''))
+const clickable = (item: any, page: any) => visible(item, page) && !statesOf(item).includes('occluded')
 
 /** BOSS recommendation's fixed route: job tab/selector -> card name -> resume
  * dialog -> its own close -> next card. No model locates normal steps,
@@ -34,6 +39,8 @@ export class BossSourcingDriver implements SourcingDriver {
   private previous?: string
   private stalled = 0
   private readonly positionAttempts = new Set<string>()
+  private readonly uiAppliedFilters = new Set<'city' | 'education' | 'experience'>()
+  private filtersPrepared = false
   constructor(private readonly context: SourcingDriverContext) {
     this.browser = new SourcingBrowser(context.broker, context.signal)
     this.resumes = new BossResumeDriver(context)
@@ -130,6 +137,84 @@ export class BossSourcingDriver implements SourcingDriver {
     // Unsupported UI narrowing stays in the isolated candidate assessment.
     return { tabId: page.tabId, snapshotId: page.snapshotId, mode: 'position', ref: position.ref, quote: position.quote, filters: [] }
   }
+  appliedUiFilters(): readonly ('city' | 'education' | 'experience')[] {
+    return [...this.uiAppliedFilters]
+  }
+  private filterPanelControls(page: any) {
+    const items = (page.items ?? []).filter((item: any) => clickable(item, page))
+    const confirm = items.find((item: any) => normalized(item.name) === '确定' && (!item.bounds || item.bounds.y > 100))
+    const clear = items.find((item: any) => normalized(item.name) === '清除' && (!item.bounds || item.bounds.y > 100))
+    return confirm && clear ? { confirm, clear, items } : undefined
+  }
+  private async applyRecommendationFilters() {
+    const expected = this.context.job.searchFilters ?? {}
+    const page = this.page()
+    if (expected.city) {
+      const targetCity = shortCity(expected.city)
+      const headerCity = (page.items ?? []).find((item: any) => clickable(item, page)
+        && (!item.bounds || item.bounds.y <= 120)
+        && [targetCity, `${targetCity}市`].includes(normalized(item.name)))
+      if (headerCity) this.uiAppliedFilters.add('city')
+    }
+    const fields = (['education', 'experience'] as const).filter(field => !!expected[field])
+    if (this.filtersPrepared || !fields.length) return
+    let panel = this.filterPanelControls(page)
+    if (!panel) {
+      const trigger = (page.items ?? []).find((item: any) => clickable(item, page)
+        && (!item.bounds || item.bounds.y <= 120)
+        && /^筛选(?:\s*[·•\d]+)?$/.test(normalized(item.name)))
+      if (!trigger) return
+      await this.context.pacer?.beforeFilterClick(this.context.signal)
+      await this.browser.click(trigger.ref)
+      for (let wait = 0; wait < 4 && !panel; wait++) {
+        panel = this.filterPanelControls(this.page())
+        if (panel) break
+        await delay(300, undefined, { signal: this.context.signal })
+        await this.browser.snapshot('dom', true)
+      }
+      if (!panel) return
+    }
+    const appliedInPanel = new Set<'education' | 'experience'>()
+    for (const field of fields) {
+      const allowedNames = field === 'education' ? BOSS_EDUCATION_OPTIONS : BOSS_EXPERIENCE_OPTIONS
+      const levels = field === 'education' ? sourcingEducationLevels(expected.education!) : []
+      const range = field === 'experience' ? sourcingExperienceRange(expected.experience!) : undefined
+      for (let step = 0; step < 8; step++) {
+        const currentPanel = this.filterPanelControls(this.page())
+        if (!currentPanel) break
+        const options = currentPanel.items.filter((item: any) => allowedNames.has(normalized(item.name)))
+        if (!options.length) break
+        const wanted = options.filter((option: any) => {
+          const name = normalized(option.name)
+          if (field === 'education') return levels.includes(name)
+          const actual = sourcingExperienceRange(name)
+          return !!range && !!actual && (range[0] === range[1] ? actual[0] <= range[0] && actual[1] >= range[1] : actual[0] < range[1] && actual[1] > range[0])
+        })
+        if (!wanted.length) break
+        const extra = options.find((item: any) => statesOf(item).includes('selected') && !wanted.some((w: any) => w.ref === item.ref))
+        const missing = wanted.find((item: any) => !statesOf(item).includes('selected'))
+        if (!extra && !missing) { appliedInPanel.add(field); break }
+        await this.context.pacer?.beforeFilterClick(this.context.signal)
+        await this.browser.click((extra ?? missing).ref)
+      }
+    }
+    const finalPanel = this.filterPanelControls(this.page())
+    if (finalPanel) {
+      await this.context.pacer?.beforeFilterClick(this.context.signal)
+      await this.browser.click(finalPanel.confirm.ref)
+      for (let wait = 0; wait < 6; wait++) {
+        if (!this.filterPanelControls(this.page())) break
+        await delay(350, undefined, { signal: this.context.signal })
+        await this.browser.snapshot('dom', true)
+      }
+    }
+    if (!this.filterPanelControls(this.page())) {
+      for (const field of appliedInPanel) this.uiAppliedFilters.add(field)
+      this.filtersPrepared = true
+      this.view = undefined
+      await this.awaitRecommendationList()
+    }
+  }
   async prepareSearch() {
     if (this.page().dialogs?.length) throw new SourcingHandoff('boss_unexpected_startup_dialog')
     await this.prepareRecommendationList()
@@ -140,8 +225,10 @@ export class BossSourcingDriver implements SourcingDriver {
     if (this.page().dialogs?.length) throw new SourcingHandoff('boss_unexpected_startup_dialog')
     const targets = this.targets()
     for (let step = 0; step < 3; step++) {
-      if (this.documentProof()) return this.proof()
-      if (this.position()) return this.proof()
+      if (this.documentProof() || this.position()) {
+        await this.applyRecommendationFilters()
+        return this.proof()
+      }
       const page = this.page()
       const menu = bossPositionMenu(page)
       const menuChoices = bossPositionChoices(page, targets.map(target => target.name || ''))
@@ -162,6 +249,7 @@ export class BossSourcingDriver implements SourcingDriver {
         await this.browser.click(requireSingle<any>(triggers, 'boss_job_selector_missing').ref)
       }
     }
+    await this.applyRecommendationFilters()
     return this.proof()
   }
   /** 快照会把长卡片根节点的文本截断，按钮原文则完整；卡片根的原文仍是按钮原文

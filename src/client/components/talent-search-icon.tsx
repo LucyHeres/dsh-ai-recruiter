@@ -24,3 +24,20 @@ export function TalentSearchIcon({ size }: { size: number }) {
     <path d="m21 21-1.9-1.9" />
   </svg>
 }
+
+export function AiRecruiterLogo({ size = 24 }: { size?: number }) {
+  return <svg xmlns="http://www.w3.org/2000/svg" width={size} height={size} viewBox="0 0 28 28" fill="none" className="air-brand-logo" aria-hidden="true" focusable="false">
+    <defs>
+      <linearGradient id="air-logo-bg" x1="2" y1="2" x2="26" y2="26" gradientUnits="userSpaceOnUse">
+        <stop stopColor="#8B5CF6" />
+        <stop offset="1" stopColor="#6D28D9" />
+      </linearGradient>
+    </defs>
+    <rect width="28" height="28" rx="8" fill="url(#air-logo-bg)" />
+    <circle cx="12.5" cy="11.5" r="3.2" stroke="#fff" strokeWidth="1.8" />
+    <path d="M7.2 20.5c.8-2.8 2.8-4.2 5.3-4.2 1.2 0 2.3.3 3.2.9" stroke="#fff" strokeWidth="1.8" strokeLinecap="round" />
+    <path d="M20 6.5l.9 2.3 2.3.9-2.3.9-.9 2.3-.9-2.3-2.3-.9 2.3-.9.9-2.3Z" fill="#FDE68A" />
+    <circle cx="19" cy="18.5" r="2.6" stroke="#fff" strokeWidth="1.7" />
+    <path d="M21 20.5l1.8 1.8" stroke="#fff" strokeWidth="1.7" strokeLinecap="round" />
+  </svg>
+}

@@ -117,7 +117,38 @@ export function verifyBossDocumentPosition(page: any, job: Pick<GreetingJob, 'jo
     reason: platformJobId ? '推荐文档 URL jobid 与页面显示职位一致' : '推荐文档职位标题唯一；URL 未暴露可核对的业务 ID' } }
 }
 
+export const BOSS_EDUCATION_OPTIONS = new Set(['初中及以下', '中专/中技', '高中', '大专', '本科', '硕士', '博士'])
+export const BOSS_EXPERIENCE_OPTIONS = new Set(['在校/应届', '1年以内', '1-3年', '3-5年', '5-10年', '10年以上'])
+
+const bossFilterClickable = (item: any, page: any) => item?.ref
+  && !['hidden', 'invisible', 'blocked_by_dialog', 'occluded', 'disabled'].some(state => Array.isArray(item.states) && item.states.includes(state))
+  && (!item.bounds || !page?.viewport || item.bounds.width > 0 && item.bounds.height > 0 && item.bounds.y < page.viewport.height && item.bounds.y + item.bounds.height > 0)
+
+export function bossFilterPanel(page: any) {
+  const items = (page?.items ?? []).filter((item: any) => bossFilterClickable(item, page))
+  const confirm = items.find((item: any) => normalized(item.name) === '确定' && (!item.bounds || item.bounds.y > 100))
+  const clear = items.find((item: any) => normalized(item.name) === '清除' && (!item.bounds || item.bounds.y > 100))
+  return confirm && clear ? { confirm, clear, items } : undefined
+}
+
 export class BossSearchEvidence extends StandardSearchEvidence {
+  override control(page: any, ref: string) {
+    const item = page?.items?.find((row: any) => row.ref === ref)
+    if (item && bossFilterClickable(item, page)) {
+      const name = normalized(item.name)
+      const panel = bossFilterPanel(page)
+      if ((!item.bounds || item.bounds.y <= 120) && /^筛选(?:\s*[·•\d]+)?$/.test(name)) {
+        return { kind: 'filter_open' as const, active: true, selected: false, expanded: !!panel }
+      }
+      if (panel) {
+        if (item.ref === panel.confirm.ref) return { kind: 'confirm' as const, active: true, selected: false, expanded: false }
+        const selected = Array.isArray(item.states) && item.states.includes('selected')
+        if (BOSS_EDUCATION_OPTIONS.has(name)) return { kind: 'filter' as const, field: 'education' as const, active: true, selected, expanded: false }
+        if (BOSS_EXPERIENCE_OPTIONS.has(name)) return { kind: 'filter' as const, field: 'experience' as const, active: true, selected, expanded: false }
+      }
+    }
+    return super.control(page, ref)
+  }
   position(page: any, job: Pick<GreetingJob, 'jobId' | 'jobName' | 'platformJobs'>, proof: PositionEvidence) {
     return verifyBossDocumentPosition(page, job, proof)
   }

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { PLATFORMS, type JobOption, type Platform, type PublishedChannel } from '../shared/workbench.js'
+import { PLATFORMS, type JobOption, type Platform, type PositionListType, type PublishedChannel } from '../shared/workbench.js'
 import { sourcingPlatformsForChannels } from '../shared/published-channels.js'
 import type { XinClient } from './xin-client.js'
 
@@ -18,12 +18,12 @@ const pageSpec = z.object({
 })
 
 /** 只通过当前宿主授权查询系统职位，分页完成后才提供下拉选项。 */
-export async function readJobOptions(xin: XinClient | null, signal?: AbortSignal): Promise<JobOption[]> {
+export async function readJobOptions(xin: XinClient | null, signal?: AbortSignal, hireStatus: PositionListType = 0): Promise<JobOption[]> {
   if (!xin) throw new Error('请先在薪灵完成薪人薪事授权')
   const jobs = new Map<string, JobOption>()
-  const addJob = (row: { jobId: string; name: string; department?: string | null; workCity?: string | null; jobNo?: string | null; channelType?: unknown }) => {
+  const addJob = (row: { jobId: string; name: string; hireStatus: number; department?: string | null; workCity?: string | null; jobNo?: string | null; channelType?: unknown }) => {
     const publishedChannels = jobPublishedChannels(row.channelType)
-    jobs.set(row.jobId, { id: row.jobId, name: row.name,
+    jobs.set(row.jobId, { id: row.jobId, name: row.name, hireStatus: row.hireStatus,
       publishedChannels, platforms: sourcingPlatformsForChannels(publishedChannels),
       ...(row.department ? { department: row.department } : {}), ...(row.workCity ? { city: row.workCity } : {}), ...(row.jobNo ? { code: row.jobNo } : {}),
       label: [row.name, row.department, row.workCity, row.jobNo].filter(Boolean).join(' · ') })
@@ -32,14 +32,14 @@ export async function readJobOptions(xin: XinClient | null, signal?: AbortSignal
   let received = 0
   for (let p = 1; p <= 100; p++) {
     signal?.throwIfAborted()
-    const result = await xin.call('jobList', { p, pn: pageSize, hireStatus: 0 }, signal)
+    const result = await xin.call('jobList', { p, pn: pageSize, hireStatus }, signal)
     if (!result.ok) throw new Error(`职位列表读取失败：${result.failure.message}`)
     const parsed = pageSpec.safeParse(result.data)
     if (!parsed.success) throw new Error('职位列表格式不可识别，请刷新重试')
     const page = parsed.data
     if (page.count === 0 && p === 1 && page.data.length === 0) return []
     const before = jobs.size
-    const rows = page.data.filter(row => row.hireStatus === 0)
+    const rows = hireStatus === 0 || hireStatus === 1 ? page.data.filter(row => row.hireStatus === hireStatus) : page.data
     // 服务端分页行为可能有边界差异（末页为空、p 字段回显不一致、排序不稳定导致跨页重复），
     // 这里不做强校验抛错，而是防御式合并：去重、按 count/空页判定结束，保证列表可用。
     if (!rows.length || received >= page.count) {
@@ -47,8 +47,9 @@ export async function readJobOptions(xin: XinClient | null, signal?: AbortSignal
       return [...jobs.values()]
     }
     for (const row of rows) addJob(row)
-    received += jobs.size - before
-    if (received >= page.count) return [...jobs.values()]
+    const added = jobs.size - before
+    received += added
+    if (added === 0 || received >= page.count || page.data.length < pageSize) return [...jobs.values()]
   }
   throw new Error('职位数量过多，未能完整读取，请稍后重试')
 }

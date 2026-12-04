@@ -52,12 +52,17 @@ export class Bridge {
     this.signal.throwIfAborted()
     const name = publicName(this.server, raw)
     if (!this.ctx.tools.get(name, this.exec.agent)) throw new Error(`薪灵当前会话未开放 ${name}`)
-    const result = await this.ctx.tools.execute({ name, arguments: args, signal: this.signal,
-      callId: `${this.exec.callId}:${++this.sequence}:${raw}` as ToolRunContext['callId'], rootCallId: this.exec.rootCallId,
-      parent: this.exec.token, agent: this.exec.agent })
-    for (const context of result.additionalContexts ?? []) this.exec.deferContext(context)
+    const callId = `${this.exec.callId}:${++this.sequence}:${raw}` as ToolRunContext['callId']
+    const batch = await this.ctx.tools.execute({
+      calls: [{ type: 'tool-call', id: callId, name, arguments: JSON.stringify(args) }],
+      signal: this.signal,
+      agent: this.exec.agent,
+    })
+    for (const context of batch.additionalContexts ?? []) this.exec.deferContext(context)
+    const result = batch.results[0]?.result
+    if (!result) throw new Error(`${raw} 调用失败：未返回执行结果`)
     if (result.isError) throw new Error(`${raw} 调用失败：${result.error.message}`)
-    if (result.concludesTurn) { this.exec.concludeTurn(); throw new Error('宿主要求结束本次操作，请检查授权状态后继续') }
+    if (batch.concluded || result.concludesTurn) { this.exec.concludeTurn(); throw new Error('宿主要求结束本次操作，请检查授权状态后继续') }
     return unwrap(result.value)
   }
   read(raw: string, args: Record<string, unknown>) {

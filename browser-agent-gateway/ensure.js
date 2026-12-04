@@ -12,6 +12,7 @@
 // 退出码：0 = 已就绪（扩展已连上）；1 = 超时或失败。
 
 const { notifyExtension } = require('./connection-notification.cjs')
+const { ensureBrowserRunning } = require('./browser-launcher.cjs')
 const { configurationPath } = require('./config.cjs')
 const { readStatus: gatewayStatus, startGateway } = require('./gateway-process.cjs')
 
@@ -51,6 +52,9 @@ const main = async () => {
 
   const started = Date.now()
   let notified = status ? notifyExtension(configurationPath()) : false
+  let browserLaunchAttempted = false
+  let browserLaunchedAt = 0
+  let renotifiedAfterLaunch = false
   let lastNote = 0
   for (;;) {
     await sleep(Date.now() - started < 2000 ? 100 : 250)
@@ -62,6 +66,18 @@ const main = async () => {
     }
     if (current && !notified) notified = notifyExtension(configurationPath())
     const elapsed = Date.now() - started
+    if (!browserLaunchAttempted && elapsed >= 1000) {
+      browserLaunchAttempted = true
+      const launched = ensureBrowserRunning()
+      if (launched.launched) {
+        browserLaunchedAt = Date.now()
+        say(`未检测到运行中的浏览器，已自动启动 ${launched.browser}，等待扩展连接…`)
+      }
+    }
+    if (browserLaunchedAt && !renotifiedAfterLaunch && Date.now() - browserLaunchedAt >= 3000) {
+      renotifiedAfterLaunch = true
+      notifyExtension(configurationPath())
+    }
     if (elapsed > TIMEOUT_MS) {
       console.error(`等待扩展连接超时（${TIMEOUT_MS / 1000}s）。排查方向：`)
       console.error('  1) Chrome 是否开着，且 chrome://extensions 里「薪招」已启用')

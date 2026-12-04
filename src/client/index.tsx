@@ -26,7 +26,7 @@ import { startWasRejected, type SourcingStartObserver } from './sourcing-start.j
 import { browserConnectionStatus, isExtensionRequired } from '../shared/connection-status.js'
 import { useExtensionSetup } from './components/extension-setup.js'
 import { createWorkbenchNavigation, type WorkbenchNavigation } from './workbench-navigation.js'
-import { TalentSearchIcon } from './components/talent-search-icon.js'
+import { AiRecruiterLogo, TalentSearchIcon } from './components/talent-search-icon.js'
 import { renderPlatformTag } from './components/platform-tag.js'
 import { recruitmentPlatformForChannel, recruitmentPublishedChannels } from '../shared/published-channels.js'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
@@ -204,7 +204,7 @@ function WorkbenchPage({ rpc, navigation }: PropsRuntime<'main'> & { rpc: Rpc; n
     <style>{styles}</style>
     <header className="air-header">
       <div className="air-header-inner">
-        <div className="air-job-page-title">{position && <button type="button" className="air-sourcing-icon-button" aria-label="返回职位管理" onClick={() => { navigation?.clear(); setPosition(undefined); setInspectedTask(undefined) }}><ArrowLeftIcon aria-hidden="true" /></button>}<div><h1>{position?.name || '职位管理'}</h1>{position && <div className="air-job-page-meta"><p>{[position.department, position.city].filter(Boolean).join(' · ') || '职位招聘'}</p>{positionPlatforms.length > 0 && <span className="air-job-page-platforms" aria-label="关联招聘平台">{positionPlatforms.map(({ platform, title }) => renderPlatformTag(platform, { key: platform, title, className: 'air-position-platform-tag' }))}</span>}</div>}</div></div>
+        <div className="air-job-page-title">{position ? <button type="button" className="air-sourcing-icon-button" aria-label="返回AI寻聘" onClick={() => { navigation?.clear(); setPosition(undefined); setInspectedTask(undefined) }}><ArrowLeftIcon aria-hidden="true" /></button> : <AiRecruiterLogo size={28} />}<div><h1>{position?.name || 'AI寻聘'}</h1>{position && <div className="air-job-page-meta"><p>{[position.department, position.city].filter(Boolean).join(' · ') || '职位招聘'}</p>{positionPlatforms.length > 0 && <span className="air-job-page-platforms" aria-label="关联招聘平台">{positionPlatforms.map(({ platform, title }) => renderPlatformTag(platform, { key: platform, title, className: 'air-position-platform-tag' }))}</span>}</div>}</div></div>
         <div className="air-header-actions"><button type="button" className="air-text-button air-records-trigger" onClick={() => setDataOpen(true)}><DesktopIcon aria-hidden="true" />数据管理</button><button type="button" className="air-text-button air-records-trigger" onClick={() => setRecordsOpen(true)}><CounterClockwiseClockIcon aria-hidden="true" />任务记录</button><BrowserConnectionPopover status={connectionStatus}>
           <section id="air-browser-connection" className="air-connection-panel" aria-labelledby="air-connection-title" aria-busy={!state && !connectionError}>
             <div className="air-connection-top">

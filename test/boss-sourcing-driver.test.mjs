@@ -637,3 +637,127 @@ test('BOSS never uses a DOM ID to guess between two same-name position tabs', as
   assert.equal(f.assessments, 0)
   assert.deepEqual(f.inputs, [])
 })
+
+test('BOSS applies recommendation UI filters and skips redundant LLM screening for UI-enforced hard conditions', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'boss-filter-ui-'))
+  const store = new Store(dir, 'boss-filter-ui')
+  const cardText = '12-20K 张先生 27岁 2年经验 本科 SaaS销售 期望 深圳 SaaS销售经理 优势 2年B2B软件客户开发与签约。 2024.01 至今 某科技 SaaS销售经理 负责B2B软件客户开发与签约。 2019 2023 某大学 市场营销 本科'
+  const detailText = `${cardText} 工作经历：2024.01-至今 某科技 SaaS销售经理，负责B2B软件客户开发、需求调研、方案演示与商务谈判签约，连续多季度超额完成业绩目标。`
+  let panelOpen = false, detail = false, snapSeq = 0
+  const selectedOptions = new Set()
+  const clicks = []
+  const assessedModes = []
+  const detailCandidateFilterKeys = []
+
+  const page = () => {
+    const filterItems = panelOpen ? [
+      { ref: 'vip-opt', role: 'div', tagName: 'div', name: '1-3年', states: ['enabled', 'occluded'], bounds: { x: 742, y: 189, width: 56, height: 28 } },
+      ...['不限', '初中及以下', '中专/中技', '高中', '大专', '本科', '硕士', '博士'].map((label, idx) => ({
+        ref: `edu-${idx}`, role: 'div', tagName: 'div', name: label,
+        states: ['enabled', ...(selectedOptions.has(`edu-${idx}`) || (label === '不限' && ![...selectedOptions].some(k => k.startsWith('edu-'))) ? ['selected'] : [])],
+        bounds: { x: 742 + idx * 60, y: 423, width: 50, height: 28 },
+      })),
+      ...['不限', '在校/应届', '1年以内', '1-3年', '3-5年', '5-10年', '10年以上'].map((label, idx) => ({
+        ref: `exp-${idx}`, role: 'div', tagName: 'div', name: label,
+        states: ['enabled', ...(selectedOptions.has(`exp-${idx}`) || (label === '不限' && ![...selectedOptions].some(k => k.startsWith('exp-'))) ? ['selected'] : [])],
+        bounds: { x: 742 + idx * 60, y: 470, width: 56, height: 28 },
+      })),
+      { ref: 'filter-clear', role: 'div', tagName: 'div', name: '清除', states: ['enabled'], bounds: { x: 1301, y: 615, width: 62, height: 30 } },
+      { ref: 'filter-confirm', role: 'div', tagName: 'div', name: '确定', states: ['enabled'], bounds: { x: 1373, y: 615, width: 62, height: 30 } },
+    ] : []
+    const items = detail ? [
+      { ref: 'detail-dialog', role: 'dialog', tagName: 'div', name: detailText, states: ['enabled'], bounds: { x: 200, y: 80, width: 800, height: 700 } },
+      { ref: 'detail-name', role: 'heading', tagName: 'h3', name: '张先生', dialogRef: 'detail-dialog', parentRef: 'detail-dialog', states: ['enabled'], bounds: { x: 240, y: 100, width: 120, height: 28 } },
+      { ref: 'detail-body', role: 'region', tagName: 'div', name: detailText, dialogRef: 'detail-dialog', parentRef: 'detail-dialog', states: ['enabled'], bounds: { x: 240, y: 150, width: 700, height: 500 } },
+      { ref: 'detail-close', role: 'button', tagName: 'button', name: '关闭', dialogRef: 'detail-dialog', parentRef: 'detail-dialog', states: ['enabled'], bounds: { x: 950, y: 90, width: 32, height: 32 } },
+    ] : [
+      { ref: 'position', role: 'tab', tagName: 'div', name: 'saas销售经理', states: ['enabled', 'selected'], bounds: { x: 900, y: 13, width: 180, height: 34 } },
+      { ref: 'header-city', role: 'div', tagName: 'div', name: '深圳', states: ['enabled'], bounds: { x: 1330, y: 13, width: 28, height: 34 } },
+      { ref: 'filter-trigger', role: 'div', tagName: 'div', name: '筛选', states: ['enabled'], bounds: { x: 1396, y: 13, width: 46, height: 34 } },
+      ...filterItems,
+      { ref: 'card-root', role: 'article', tagName: 'div', name: cardText, states: ['enabled'], bounds: { x: 100, y: 140, width: 900, height: 140 } },
+      { ref: 'card', role: 'link', tagName: 'a', name: '张先生', href: 'https://www.zhipin.com/web/geek/resume?geekId=boss123', parentRef: 'card-root', context: { text: cardText }, states: ['enabled'], bounds: { x: 120, y: 160, width: 80, height: 24 } },
+      { ref: 'greet', role: 'button', tagName: 'button', name: '打招呼', parentRef: 'card-root', context: { text: cardText }, states: ['enabled'], bounds: { x: 880, y: 180, width: 80, height: 32 } },
+    ]
+    return {
+      tabId: 1, snapshotId: `s-${++snapSeq}`, documentId: 'boss-doc', url: 'https://www.zhipin.com/web/chat/recommend',
+      format: 'dom', viewport: { width: 1440, height: 900 },
+      dialogs: detail ? [{ ref: 'detail-dialog', name: '简历详情', text: detailText }] : [],
+      items, text: items.map(i => i.name).join('\n'),
+    }
+  }
+
+  const call = async (name, args = {}) => {
+    if (name === 'browser_list_tabs') return { tabs: [{ tabId: 1, url: 'https://www.zhipin.com/web/chat/recommend', active: true }] }
+    if (name === 'browser_list_frames') return { frames: [] }
+    if (name === 'browser_snapshot') return page()
+    if (name === 'browser_inspect_element') return { element: { visible: true, css: { pointerEvents: 'auto' }, attributes: {} }, ancestors: [] }
+    if (name === 'browser_click') {
+      clicks.push(args.ref)
+      if (args.ref === 'filter-trigger') panelOpen = true
+      else if (args.ref.startsWith('edu-') || args.ref.startsWith('exp-')) {
+        if (selectedOptions.has(args.ref)) selectedOptions.delete(args.ref)
+        else selectedOptions.add(args.ref)
+      } else if (args.ref === 'filter-confirm') panelOpen = false
+      else if (args.ref === 'card') detail = true
+      else if (args.ref === 'detail-close') detail = false
+      return { dispatched: true, snapshot: page() }
+    }
+    throw new Error(`Unexpected call: ${name}`)
+  }
+
+  const job = {
+    kind: 'talent_sourcing', id: 'boss-filter-ui', jobId: 'job-1', jobName: 'saas销售经理',
+    platform: 'boss', platforms: ['boss'], supplement: '', sourceMode: 'recommend', limit: 1, limitScope: 'per_platform', minimumScore: 80, autoGreet: false,
+    position: { id: 'job-1', name: 'saas销售经理', city: '广东省/深圳市', description: '负责SaaS软件销售，大专及以上，1-3年经验', platforms: ['boss'],
+      searchFields: { city: '广东省/深圳市', education: '大专', experience: '1–3年' } },
+    searchFilters: { city: '广东省/深圳市', education: '大专', experience: '1–3年' },
+    requirements: {
+      keyword: 'SaaS销售', rubricVersion: 2,
+      basicFilters: { city: '广东省/深圳市', education: '大专', experience: '1–3年' },
+      listCriteria: [
+        { field: 'city', requirement: '广东省/深圳市', quote: '广东省/深圳市' },
+        { field: 'education', requirement: '大专', quote: '大专' },
+        { field: 'experience', requirement: '1–3年', quote: '1–3年' },
+      ],
+      criteria: [{ id: 'saas', label: 'SaaS销售经验', weight: 100, required: true, quote: '负责SaaS软件销售' }],
+      supplementCoverage: [],
+    },
+    channels: [{ platform: 'boss', status: 'running', detail: '', candidateCount: 0, limit: 1 }],
+    candidates: [], greetings: [], results: [], events: [], status: 'running', detail: '', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+  }
+
+  const agent = async opts => {
+    assessedModes.push(opts.goal.mode)
+    if (opts.goal.mode === 'detail') {
+      detailCandidateFilterKeys.push(Object.keys(opts.goal.candidateFilters ?? {}))
+      await opts.tools[0].execute({
+        candidates: opts.goal.candidates.map(c => ({
+          sourceId: c.sourceId,
+          assessments: [{ criterionId: 'saas', state: 'match', evidenceKind: 'direct', confidence: 'high', evidenceId: 0, reason: '具备SaaS销售经验' }],
+          fields: [],
+        })),
+      }, opts.signal)
+    }
+    return { status: 'completed', message: 'assessed', turns: 1, modelMs: 0, toolMs: 0 }
+  }
+
+  try {
+    const session = await createSourcingSession({
+      job, channel: job.channels[0], quota: 1, before: 0, previous: new Set(), store,
+      signal: new AbortController().signal, agent, call, listTools: async () => infos,
+      save: async () => {}, progress: async () => {},
+    })
+    const result = await session.run()
+    assert.equal(result.status, 'completed', result.message)
+    assert.equal(job.candidates.length, 1, JSON.stringify({ clicks, selected: [...selectedOptions], assessedModes, events: job.events.map(e => e.message), result }))
+    assert.ok(clicks.includes('filter-trigger'), 'should open BOSS filter panel')
+    assert.ok(clicks.includes('filter-confirm'), 'should confirm BOSS filter panel')
+    assert.ok(!clicks.includes('vip-opt'), 'must ignore occluded VIP options')
+    assert.deepEqual([...selectedOptions].sort(), ['edu-4', 'edu-5', 'edu-6', 'edu-7', 'exp-3'], 'should select 大专/本科/硕士/博士 and 1-3年')
+    assert.deepEqual(assessedModes, ['detail'], 'should skip LLM preview screening completely when all list criteria are enforced by UI filters')
+    assert.deepEqual(detailCandidateFilterKeys, [[]], 'should not re-check UI-enforced hard filters during detail evaluation')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

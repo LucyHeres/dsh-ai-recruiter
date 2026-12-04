@@ -166,9 +166,13 @@ export function apply(ctx: Context, config: Config) {
     logger,
   })
 
-  const workbench = new Workbench(ctx, browser, store, () => ({ registered: nativeConnection.registered, error: nativeConnection.error }), new ResumeImport(browser, store, xinOf, engineOf, hostBrowserAgent(ctx, logger, config), logger), signal => readJobOptions(xinOf(), signal), (jobId, platform, signal) => readPlatformJobs(xinOf(), jobId, platform, signal), logger, { dailyLimit: config.greetingDailyLimit, intervalMinSeconds: config.greetingIntervalMinSeconds, intervalMaxSeconds: config.greetingIntervalMaxSeconds, batchMin: config.greetingBatchMin, batchMax: config.greetingBatchMax, batchPauseSeconds: config.greetingBatchPauseSeconds }, config)
+  const workbench = new Workbench(ctx, browser, store, () => ({ registered: nativeConnection.registered, error: nativeConnection.error }), new ResumeImport(browser, store, xinOf, engineOf, hostBrowserAgent(ctx, logger, config), logger), (signal, hireStatus) => readJobOptions(xinOf(), signal, hireStatus), (jobId, platform, signal) => readPlatformJobs(xinOf(), jobId, platform, signal), logger, { dailyLimit: config.greetingDailyLimit, intervalMinSeconds: config.greetingIntervalMinSeconds, intervalMaxSeconds: config.greetingIntervalMaxSeconds, batchMin: config.greetingBatchMin, batchMax: config.greetingBatchMax, batchPauseSeconds: config.greetingBatchPauseSeconds }, config)
 
-  workbench.registerSourcing(async (jobId, signal) => readSourcingPosition(xinOf(), jobId, await readJobOptions(xinOf(), signal), signal), hostBrowserAgent(ctx, logger, config))
+  workbench.registerSourcing(async (jobId, signal) => {
+    const activeJobs = await readJobOptions(xinOf(), signal, 0)
+    const jobs = activeJobs.some(job => job.id === jobId) ? activeJobs : await readJobOptions(xinOf(), signal, 4)
+    return readSourcingPosition(xinOf(), jobId, jobs, signal)
+  }, hostBrowserAgent(ctx, logger, config))
 
   ctx.systemPrompt.section({
     name: 'plugin:ai-recruiter',

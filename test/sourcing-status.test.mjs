@@ -16,3 +16,24 @@ test('browser recovery stops explain what failed without presenting an internal 
   assert.match(notice, /已初筛 66 人.*候选列表连续滚动后未出现新人.*已有结果已保留/)
   assert.doesNotMatch(notice, /BROWSER_AGENT|list_no_progress|推理轮数/)
 })
+
+test('model timeout, truncation and failure stops explain the model cause in readable Chinese', () => {
+  const timeout = sourcingRunNotice({ detail: '本轮已初筛 1 人；BOSS 直聘：SOURCING_ASSESSMENT_INCOMPLETE: BROWSER_AGENT_MODEL_TURN_TIMEOUT: model=hy4flash-free；停止环节：匹配分析与保存', channels: [] })
+  assert.match(timeout, /当前模型（hy4flash-free）响应超时.*更换更快的模型.*匹配分析与保存/)
+  assert.doesNotMatch(timeout, /BROWSER_AGENT|SOURCING_ASSESSMENT_INCOMPLETE/)
+
+  const truncated = sourcingRunNotice({ detail: '本轮已初筛 0 人；BOSS 直聘：BROWSER_AGENT_MODEL_INCOMPLETE: max-tokens model=hy4flash-free；停止环节：提炼职位要求', channels: [] })
+  assert.match(truncated, /当前模型（hy4flash-free）输出超过长度上限被截断.*更换模型.*提炼职位要求/)
+  assert.doesNotMatch(truncated, /BROWSER_AGENT_MODEL_INCOMPLETE/)
+
+  const generic = sourcingRunNotice({ detail: 'BOSS 直聘：BROWSER_AGENT_MODEL_INCOMPLETE: model=demo；停止环节：提炼职位要求', channels: [] })
+  assert.match(generic, /当前模型（demo）响应未完整结束.*提炼职位要求/)
+  assert.doesNotMatch(generic, /BROWSER_AGENT_MODEL_INCOMPLETE/)
+
+  const failed = sourcingRunNotice({ detail: 'BOSS 直聘：BROWSER_AGENT_MODEL_FAILED: model=hy4flash-free HTTP 503；停止环节：匹配分析与保存', channels: [] })
+  assert.match(failed, /当前模型（hy4flash-free）调用异常.*更换模型/)
+  assert.doesNotMatch(failed, /BROWSER_AGENT_MODEL_FAILED/)
+
+  assert.equal(sourcingRunNotice({ detail: 'This operation was aborted', channels: [] }), '已手动停止本轮寻聘，已有结果已保留')
+  assert.match(sourcingRunNotice({ detail: 'No current window\nNo current window: No current window', channels: [] }), /Chrome 当前没有打开的浏览器窗口/)
+})

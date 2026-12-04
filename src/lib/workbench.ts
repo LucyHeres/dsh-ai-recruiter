@@ -31,9 +31,10 @@ import { ReceivedResumeDownloads } from './received-resume-download.js'
 import { dataStorage, clearData } from './data-management.js'
 import type { BrowserAgentRunner } from './host-browser-agent.js'
 import type { CommunicationSyncResult, SourcingCandidate, SourcingJob, SourcingPosition } from '../shared/sourcing.js'
-import { ENSURE_TIMEOUT_SECONDS, PLATFORMS, PLATFORM_KEYS, TASK_FEATURES, type Platform, type TaskKind, type ConnectionState, type GreetingJob, type JobOption, type WorkbenchJob, type WorkbenchState } from '../shared/workbench.js'
+import { ENSURE_TIMEOUT_SECONDS, PLATFORMS, PLATFORM_KEYS, TASK_FEATURES, type Platform, type PositionListType, type TaskKind, type ConnectionState, type GreetingJob, type JobOption, type WorkbenchJob, type WorkbenchState } from '../shared/workbench.js'
 
 const platformSpec = z.enum(PLATFORM_KEYS)
+const positionListTypeSpec = z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3), z.literal(4)])
 const idSpec = z.string().uuid()
 const date = () => new Date().toISOString()
 declare module '@deepseek-ai/cordis' { interface Context { aiRecruitWorkbench: Workbench } }
@@ -54,7 +55,7 @@ export class Workbench extends TypertRemoteService {
   private sourcing?: SourcingAgent
   constructor(ctx: Context, private readonly browser: BrowserClient, private readonly store: Store,
     private readonly native: () => { registered: boolean; error: string }, private readonly resume: ResumeImport,
-    private readonly loadJobOptions: (signal?: AbortSignal) => Promise<JobOption[]>,
+    private readonly loadJobOptions: (signal?: AbortSignal, hireStatus?: PositionListType) => Promise<JobOption[]>,
     private readonly loadPlatformJobs: (jobId: string, platform: Platform, signal?: AbortSignal) => Promise<{ id: string; name: string }[]>,
     private readonly logger?: DeveloperLog, greetingConfig: Partial<GreetingPolicy> = {}, browserAgentConfig: BrowserAgentModelConfig = {}) {
     super(ctx, 'aiRecruitWorkbench', { namespace: 'aiRecruitWorkbench' })
@@ -159,9 +160,11 @@ export class Workbench extends TypertRemoteService {
     return saveSourcingSettings(this.store, jobId, settings)
   }
   @Remote
-  async positionOverview() {
+  async positionOverview(request?: unknown, signal?: AbortSignal) {
+    const { hireStatus } = request === undefined ? { hireStatus: 0 as PositionListType }
+      : z.object({ hireStatus: positionListTypeSpec.default(0) }).strict().parse(request)
     await this.initialize()
-    const [options, tasks, contacts, resumes] = await Promise.all([this.loadJobOptions(), this.listJobs(true), readCandidateContacts(this.store), receivedResumes(this.store)])
+    const [options, tasks, contacts, resumes] = await Promise.all([this.loadJobOptions(signal, hireStatus), this.listJobs(true), readCandidateContacts(this.store), receivedResumes(this.store)])
     return positionOverview(options, tasks, this.active?.id, contacts, resumes)
   }
   @Remote

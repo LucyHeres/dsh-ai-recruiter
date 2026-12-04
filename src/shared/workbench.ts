@@ -152,7 +152,17 @@ export interface DeveloperLogs {
 export interface BrowserTab { tabId: number; title: string; url: string }
 
 export interface PublishedChannel { id: string; name: string }
-export interface JobOption { id: string; name: string; label: string; department?: string; city?: string; code?: string; platforms?: Platform[]; publishedChannels?: PublishedChannel[] }
+/** 主系统职位管理列表类型枚举，顺序与取值与主系统 HireStatusType 一致。 */
+export const POSITION_LIST_TYPES = [
+  { value: 2, label: '我的职位' },
+  { value: 3, label: '紧急职位' },
+  { value: 0, label: '进行中' },
+  { value: 1, label: '已关闭' },
+  { value: 4, label: '全部' },
+] as const
+export type PositionListType = (typeof POSITION_LIST_TYPES)[number]['value']
+export const DEFAULT_POSITION_LIST_TYPE: PositionListType = 2
+export interface JobOption { id: string; name: string; label: string; department?: string; city?: string; code?: string; hireStatus?: number; platforms?: Platform[]; publishedChannels?: PublishedChannel[] }
 
 /** 上传位置的「大库」取值；与 resumeLibraryStatus 组合后唯一确定入库位置。 */
 export const RESUME_LIBRARIES = { newResume: 1, talentBank: 4 } as const

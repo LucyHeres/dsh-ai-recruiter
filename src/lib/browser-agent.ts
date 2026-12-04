@@ -41,6 +41,9 @@ export type BrowserAgentOptions = {
   modelPurpose?: 'navigation' | 'assessment'
   initialToolResults?: BrowserAgentSeed[]
   beforeTurn?: (signal: AbortSignal) => Promise<BrowserAgentSeed[]>
+  /** Host-verified warning when a model turn is unusually slow or retries after max-tokens. */
+  onSlowModel?: (info: { model: string; elapsedSeconds: number; reason: 'slow' | 'max-tokens-retry' }) => Promise<void> | void
+  slowModelThresholdMs?: number
   logger?: DeveloperLog
   isFatal?: (error: unknown) => boolean
   isComplete?: () => boolean
@@ -220,7 +223,11 @@ export async function runBrowserAgent(llm: Llm, route: Route, options: BrowserAg
         finished = false; firstChunkMs = undefined; firstContentMs = undefined; chunks = 0
         assembler = new BlockAssembler()
         const attemptStarted = Date.now()
-        const modelTimer = setTimeout(() => modelDeadline.abort(failure('BROWSER_AGENT_MODEL_TURN_TIMEOUT')), modelTurnTimeoutMs)
+        const modelTimer = setTimeout(() => modelDeadline.abort(failure(`BROWSER_AGENT_MODEL_TURN_TIMEOUT: model=${route.model}`)), modelTurnTimeoutMs)
+        const slowThresholdMs = options.slowModelThresholdMs ?? 15_000
+        const slowTimer = options.onSlowModel && slowThresholdMs > 0 && slowThresholdMs < modelTurnTimeoutMs
+          ? setTimeout(() => { void Promise.resolve(options.onSlowModel?.({ model: route.model, elapsedSeconds: Math.round(slowThresholdMs / 1000), reason: 'slow' })).catch(() => undefined) }, slowThresholdMs)
+          : undefined
         try {
           await cancellable((async () => {
             for await (const chunk of llm.stream({ ...route, system, messages, tools, maxTokens: maxOutputTokens, signal: modelSignal })) {
@@ -235,7 +242,7 @@ export async function runBrowserAgent(llm: Llm, route: Route, options: BrowserAg
         } catch (error) {
           log('warn', 'model_failed', { turn: turns, attempt: attempt + 1, durationMs: Date.now() - attemptStarted, firstChunkMs, firstContentMs, chunks, errorCode: errorCode(error) })
           throw error
-        } finally { clearTimeout(modelTimer); modelMs += Date.now() - attemptStarted }
+        } finally { clearTimeout(modelTimer); clearTimeout(slowTimer); modelMs += Date.now() - attemptStarted }
         signal.throwIfAborted()
         if (finished && ['stop', 'tool-calls'].includes(assembler.finish.kind)) break
         // 适配层会把抛出的失败规范成 kind=error/aborted 的终止 finish 块，并带上
@@ -251,8 +258,11 @@ export async function runBrowserAgent(llm: Llm, route: Route, options: BrowserAg
         // 用户/宿主取消不重试；提供方失败与空流在同一轮内有界重试一次。
         if (aborted || attempt === 1) {
           throw failure(detail
-            ? `BROWSER_AGENT_MODEL_FAILED: ${detail.code ?? reason.kind}${detail.status ? ` HTTP ${detail.status}` : ''} ${String(detail.message ?? '').slice(0, 200)}`
-            : 'BROWSER_AGENT_MODEL_INCOMPLETE')
+            ? `BROWSER_AGENT_MODEL_FAILED: model=${route.model} ${detail.code ?? reason.kind}${detail.status ? ` HTTP ${detail.status}` : ''} ${String(detail.message ?? '').slice(0, 200)}`
+            : reason.kind === 'max-tokens' ? `BROWSER_AGENT_MODEL_INCOMPLETE: max-tokens model=${route.model}` : `BROWSER_AGENT_MODEL_INCOMPLETE: model=${route.model}`)
+        }
+        if (reason.kind === 'max-tokens' && options.onSlowModel) {
+          void Promise.resolve(options.onSlowModel({ model: route.model, elapsedSeconds: Math.max(1, Math.round((Date.now() - attemptStarted) / 1000)), reason: 'max-tokens-retry' })).catch(() => undefined)
         }
       }
       const blocks = assembler.blocks(), calls = blocks.filter((block): block is ToolCallBlock => block.type === 'tool-call')

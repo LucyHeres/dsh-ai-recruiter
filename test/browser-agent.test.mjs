@@ -450,3 +450,24 @@ test('reasoning returned by the model is passed back on the next request', async
   assert.ok(second?.content.some(block => block.type === 'reasoning' && block.text === 'thinking-about-the-page'),
     '思考内容必须原样回传，否则思考模式的请求会被拒绝')
 })
+
+test('onSlowModel reports slow model turns and max-tokens retries with the active model name', async () => {
+  const notices = []
+  let attempt = 0
+  const llm = {
+    async *stream() {
+      attempt++
+      await new Promise(resolve => setTimeout(resolve, 25))
+      if (attempt === 1) { yield { type: 'finish', reason: { kind: 'max-tokens' } }; return }
+      yield { type: 'block-start', index: 0, block: { type: 'text', text: 'done' } }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'done' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  await runBrowserAgent(llm, { provider: 'p', model: 'hy4flash-free' }, options([], {
+    slowModelThresholdMs: 10,
+    onSlowModel: info => { notices.push(info) },
+  }))
+  assert.ok(notices.some(n => n.model === 'hy4flash-free' && n.reason === 'slow'))
+  assert.ok(notices.some(n => n.model === 'hy4flash-free' && n.reason === 'max-tokens-retry'))
+})

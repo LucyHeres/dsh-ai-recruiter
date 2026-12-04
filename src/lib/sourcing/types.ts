@@ -17,6 +17,8 @@ export type SourcingDriverContext = { broker: AgentBrowserTools; job: SourcingJo
 export interface SourcingDriver {
   recognizes(): Promise<boolean>
   prepareSearch(): Promise<SearchConfirmation>
+  /** Hard filter fields already enforced by the platform's own UI controls. */
+  appliedUiFilters?(): readonly ('city' | 'education' | 'experience')[]
   cards(options?: { refresh?: boolean }): Promise<SourcingCard[]>
   open(card: SourcingCard): Promise<ResumeLocator>
   resume(name: string): Promise<ResumeLocator>
@@ -30,6 +32,7 @@ export type SourcingOperations = {
   tools: BrowserAgentTool[]
   recoveryTools(agent: BrowserAgentRunner): BrowserAgentTool[]
   preview(card: SourcingCard, signal: AbortSignal): Promise<{ text: string; duplicate: boolean; candidateKey?: string }>
+  setAppliedUiFilters?(fields: readonly ('city' | 'education' | 'experience')[]): void
   complete(): boolean
   remaining(): number
   progress?(message: string): Promise<void>

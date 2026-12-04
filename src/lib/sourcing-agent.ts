@@ -120,7 +120,11 @@ export class SourcingAgent {
         const blocked = job.channels.filter(row => ['stopped', 'failed'].includes(row.status))
         const shortages = job.channels.filter(row => row.status === 'completed' && (row.candidateCount ?? 0) < (row.limit ?? job.limit))
         job.detail = `本轮已初筛 ${job.scanned ?? 0} 人，详情评估 ${job.evaluatedCount ?? 0} 人，已保存 ${job.candidates.length} 人（达标 ${sourcingQualifiedCount(job)} 人）${[...blocked, ...shortages].length ? `；${[...blocked, ...shortages].map(row => `${PLATFORMS[row.platform].label}：${sourcingChannelReason(row.detail)}`).join('；')}` : ''}`
-      } catch (error) { job.status = /OUTCOME_UNKNOWN|RESULT_UNKNOWN/.test(String(error)) ? 'unknown' : signal.aborted ? 'stopped' : 'failed'; job.detail = interruption || safeError(error) }
+      } catch (error) {
+        const unknown = /OUTCOME_UNKNOWN|RESULT_UNKNOWN/.test(String(error))
+        job.status = unknown ? 'unknown' : signal.aborted ? 'stopped' : 'failed'
+        job.detail = interruption || (!unknown && signal.aborted ? '已手动停止本轮寻聘，已有结果已保留' : safeError(error))
+      }
       finally {
         for (const row of job.greetings ?? []) if (row.stage === 'sending') { row.stage = row.attemptedAt ? 'unknown' : 'skipped'; row.detail = row.attemptedAt ? '招呼结果未知，禁止重发' : '任务结束前未执行招呼'; row.updatedAt = now() }
         if (job.greetings?.some(row => row.stage === 'unknown')) job.status = 'unknown'

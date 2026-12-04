@@ -34,3 +34,17 @@ test('invalid or unrelated channel metadata never grants sourcing access', () =>
   for (const channels of [undefined, null, {}, [4, 11], [{ 4: null }], [{ 34: '猎头' }, { 20: '内部推荐' }]]) assert.deepEqual(jobSourcingPlatforms(channels), [])
   assert.deepEqual(jobSourcingPlatforms([{ 11: 'BOSS直聘' }, null, '4', { 4: '猎聘' }]), ['liepin', 'boss'])
 })
+
+test('readJobOptions forwards main-system list types and retains closed positions when requested', async () => {
+  const calls = []
+  const rows = [
+    { jobId: 'open', name: '前端工程师', hireStatus: 0 },
+    { jobId: 'closed', name: '视觉设计师', hireStatus: 1 },
+  ]
+  const xin = { call: async (...args) => { calls.push(args); return { ok: true, data: { p: 1, count: rows.length, data: rows } } } }
+  const closed = await readJobOptions(xin, undefined, 1)
+  assert.deepEqual(closed.map(job => [job.id, job.hireStatus]), [['closed', 1]])
+  const all = await readJobOptions(xin, undefined, 4)
+  assert.deepEqual(all.map(job => [job.id, job.hireStatus]), [['open', 0], ['closed', 1]])
+  assert.deepEqual(calls.map(entry => entry[1].hireStatus), [1, 4])
+})

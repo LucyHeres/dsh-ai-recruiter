@@ -31,40 +31,46 @@ test('position cards show only the five recruitment platforms, all inline withou
  assert.ok(!nodes(tree).includes('在线简历'))
 })
 
-test('position homepage uses the real RPC envelope with empty args for its no-argument Remote endpoint', async () => {
-  const state = [], effects = []; let index = 0, registration, received
+test('position homepage sends the selected hireStatus filter through the RPC request envelope', async () => {
+  const state = [], effects = []; let index = 0, registration, received, receivedHireStatus
   const react = {...require('react'),useEffect:effect=>effects.push(effect),useState:initial=>{
     const i=index++;state[i]=initial;return [state[i],value=>{state[i]=typeof value==='function'?value(state[i]):value}]
   }}
   const service=Object.create(Workbench.prototype)
   service.initialize=async()=>{}
-  service.loadJobOptions=async()=>[{id:'job',name:'Java 工程师',platforms:['liepin'],publishedChannels:[{id:'4',name:'猎聘'},{id:'34',name:'猎头'}]}]
+  service.loadJobOptions=async(_signal,hireStatus)=>{receivedHireStatus=hireStatus;return [{id:'job',name:'Java 工程师',hireStatus:0,platforms:['liepin'],publishedChannels:[{id:'4',name:'猎聘'},{id:'34',name:'猎头'}]}]}
   service.listJobs=async()=>[]
   service.store={find:async()=>null}
-  assert.equal(Workbench.prototype.positionOverview.length,0)
   const client=moduleOf('src/client/index.tsx',react)
   client.apply({effect:()=>{},get:()=>({rpc:{call:async(path,endpoint,payload,signal)=>{
     received={path,endpoint,payload,signal}
     assert.equal(path,'/api');assert.equal(endpoint,'aiRecruitWorkbench/positionOverview')
-    // Typert rejects extra named arguments before invoking a no-argument method.
-    assert.deepEqual(Object.keys(payload),['args'])
-    assert.deepEqual(Object.keys(payload.args),[])
-    return {ok:true,value:await service.positionOverview()}
+    assert.deepEqual([...Object.keys(payload)],['args'])
+    assert.deepEqual([...Object.keys(payload.args)],['request'])
+    assert.equal(payload.args.request.hireStatus,2)
+    return {ok:true,value:await service.positionOverview({hireStatus:payload.args.request.hireStatus},signal)}
   }}}),slots:{inject:(_name,install)=>install(),register:(definition)=>{
     if(definition.name==='main')registration=definition
     return ()=>{}
   }},sidebarRightTabs:{register:()=>()=>{}},sidebarRight:{openTabIn:()=>{}}})
   const {rpc}=registration.inject()
   const {PositionHome}=moduleOf('src/client/features/position-home.tsx',react)
-  PositionHome({rpc,onRecruit:()=>{}})
+  const tree=PositionHome({rpc,onRecruit:()=>{}})
+  const nodes=item=>Array.isArray(item)?item.flatMap(nodes):item&&typeof item==='object'?[item,...nodes(item.props?.children)]:[]
+  const filterMenu=nodes(tree).find(node=>node?.props?.id==='air-position-list-type')
+  assert.ok(filterMenu,'renders list type filter menu')
+  assert.deepEqual([...filterMenu.props.options.map(option=>option.label)],['我的职位','紧急职位','进行中','已关闭','全部'])
   const cleanup=effects[0]()
   try {
     await new Promise(resolve=>setImmediate(resolve))
     assert.ok(received)
+    assert.equal(receivedHireStatus,2)
     assert.equal(state[0][0].id,'job');assert.equal(state[0][0].candidateCount,0)
     assert.deepEqual(state[0][0].publishedChannels,[{id:'4',name:'猎聘'},{id:'34',name:'猎头'}])
     assert.equal(state[1],false);assert.equal(state[2],'')
     assert.equal(received.signal.aborted,false)
+    await service.positionOverview({hireStatus:0})
+    assert.equal(receivedHireStatus,0)
   } finally { cleanup() }
   assert.equal(received.signal.aborted,true)
 })

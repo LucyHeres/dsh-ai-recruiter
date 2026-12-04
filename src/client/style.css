@@ -910,13 +910,14 @@ details.air-sourcing-analysis[open] > summary { margin-bottom: 10px; }
 .air-header .air-button, .air-sourcing-context-actions .air-button { min-height: 30px; padding: 4px 10px; }
 .air-browser-trigger { background: var(--air-soft); padding: 6px 9px; border-radius: 6px; }
 .air-browser-trigger:hover { background: var(--air-hover); }
-.air-job-page-title { display: flex; gap: 8px; align-items: center; min-width: 0; }
+.air-job-page-title { display: flex; gap: 10px; align-items: center; min-width: 0; }
 .air-job-page-title > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 14px; min-width: 0; }
+.air-workbench .air-brand-logo { display: block; width: 28px; height: 28px; flex-shrink: 0; }
 .air-job-page-title h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .air-job-page-title p { margin: 0; color: var(--air-muted); font-size: 11px; white-space: nowrap; }
 .air-job-page-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
 .air-job-page-platforms { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 5px; }
-.air-header-actions { flex-shrink: 0; gap: 12px; }
+.air-header-actions { flex-shrink: 0; gap: 18px; }
 .air-workbench button:focus-visible, .air-workbench input:focus-visible { outline-offset: 2px; }
 
 /* Position records share a column grid; each full-width record remains one unit. */
@@ -925,12 +926,23 @@ details.air-sourcing-analysis[open] > summary { margin-bottom: 10px; }
 .air-position-toolbar h2 { font-size: 14px; font-weight: 600; }
 .air-position-count { margin-left: 6px; color: var(--air-muted); font: 12px var(--air-number-font); }
 .air-position-tools { display: flex; gap: 8px; align-items: center; }
-.air-position-search { display: flex; align-items: center; gap: 8px; width: 238px; height: 32px; padding: 0 10px; border: 1px solid var(--air-border); border-radius: 6px; background: var(--air-surface); color: var(--air-muted); }
-.air-position-search svg { width: 14px; height: 14px; }
+.air-position-filter-search { display: inline-flex; align-items: center; height: 32px; border: 1px solid var(--air-border); border-radius: 6px; background: var(--air-surface); }
+.air-position-filter-search:focus-within, .air-position-filter-search:has(.air-select-menu.is-open) { border-color: var(--air-accent); outline: 2px solid color-mix(in srgb, var(--air-accent) 18%, transparent); outline-offset: 0; }
+.air-position-type-select { flex: none; }
+.air-position-type-select .air-select-trigger { display: inline-flex; align-items: center; gap: 6px; width: auto; height: 30px; min-height: 30px; padding: 0 9px 0 10px; border: 0; border-right: 1px solid var(--air-divider); border-radius: 5px 0 0 5px; background: var(--air-soft); color: var(--air-ink); line-height: 1; }
+.air-position-type-select .air-select-trigger:hover:not(:disabled), .air-position-type-select.is-open > .air-select-trigger { border-color: var(--air-divider); background: var(--air-hover); }
+.air-position-type-select .air-select-trigger:focus-visible { outline: 0; }
+.air-position-type-select .air-select-trigger > span { display: inline-flex; align-items: center; height: 20px; }
+.air-position-type-select .air-select-value { font-size: 12px; font-weight: 500; line-height: 20px; }
+/* Radix ChevronDownIcon 在 15x15 视口内视觉中心偏下约 1px，上移 1px 与中文字形对齐。 */
+.air-position-type-select .air-select-trigger > svg { align-self: center; width: 13px; height: 13px; color: var(--air-muted); transform: translateY(-1px); }
+.air-position-type-select .air-select-popover { width: max(100%, 144px); }
+.air-position-search { display: flex; align-items: center; gap: 7px; width: 224px; height: 30px; padding: 0 10px; border: 0; border-radius: 0 5px 5px 0; background: transparent; color: var(--air-muted); }
+.air-position-search svg { width: 14px; height: 14px; flex-shrink: 0; }
 .air-position-search input { width: 100%; min-width: 0; padding: 0; border: 0; background: transparent; color: var(--air-ink); font-size: 12px; }
 .air-position-search input::placeholder { color: var(--air-muted); opacity: 1; }
-.air-position-search:focus-within { outline: 2px solid var(--air-accent); outline-offset: 1px; }
 .air-position-search input:focus-visible { outline: 0; }
+.air-position-closed { display: inline-flex; align-items: center; padding: 1px 6px; border: 1px solid var(--air-divider); border-radius: 3px; background: var(--air-soft); color: var(--air-muted); font-size: 10px; line-height: 16px; font-weight: 400; white-space: nowrap; }
 .air-position-columns { display: grid; grid-template-columns: var(--air-position-columns); align-items: center; min-height: 34px; padding: 0 16px; border-top: 1px solid var(--air-divider); border-bottom: 1px solid var(--air-divider); color: var(--air-muted); font-size: 11px; }
 .air-position-columns > span:not(:first-child) { text-align: center; }
 .air-position-list { background: var(--air-surface); }
@@ -1226,9 +1238,10 @@ details.air-sourcing-analysis[open] > summary { margin-bottom: 10px; }
 @container recruiter (max-width: 640px) {
   .air-page { padding: 12px; }
   .air-header-inner { padding: 8px 12px; gap: 8px; }
-  .air-header-actions { gap: 10px; }
+  .air-header-actions { gap: 14px; }
   .air-position-toolbar { flex-wrap: wrap; gap: 10px; }
   .air-position-tools { flex: 1 1 100%; }
+  .air-position-filter-search { flex: 1; min-width: 0; }
   .air-position-search { flex: 1; min-width: 0; width: auto; }
   .air-position-identity h3 { font-size: 13px; }
   .air-position-identity p > span + span { padding-left: 7px; margin-left: 7px; }

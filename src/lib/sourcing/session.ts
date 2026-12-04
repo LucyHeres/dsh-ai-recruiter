@@ -65,6 +65,9 @@ export async function createSourcingSession(ctx: SessionOptions) {
   const entryAliases = platform.sourcingEntryAliases ?? []
   const recommendation = sourceMode === 'recommend'
   const candidateFilters = recommendation ? job.searchFilters ?? {} : {}
+  let appliedUiFilters = new Set<'city' | 'education' | 'experience'>()
+  const activeCandidateFilters = () => Object.fromEntries(Object.entries(candidateFilters).filter(([field]) => !appliedUiFilters.has(field as 'city' | 'education' | 'experience'))) as typeof candidateFilters
+  const activeListCriteria = () => (job.requirements?.listCriteria ?? []).filter(criterion => !appliedUiFilters.has(criterion.field as 'city' | 'education' | 'experience'))
   const positionRoute = platform.createPositionRoute((platformPositions?.length ? platformPositions.map(row => row.name) : [job.position?.name || job.jobName || '']).map(normalized), sourceMode)
   let pending: { name: string; key: string; identityAliases: string[]; profileUrl: string; platformIdentity?: PlatformCandidateIdentity; selectionSnapshot: string; selectionPage: { tabId: number; url: string; documentId?: string }; listText: string; listAssessments: SourcingListAssessment[]; parts: string[]; detailSeen: boolean; identity: string; refs: string[] } | undefined
   const diagnose = (level: 'info' | 'warn', event: string, fields: Record<string, unknown>) => {
@@ -268,9 +271,10 @@ export async function createSourcingSession(ctx: SessionOptions) {
     diagnose('info', 'search_prepared', { mode: input.mode, positionLevel, filters, tabId: input.tabId, snapshotId: input.snapshotId })
     searchReady = true; phase = 'reading'
     preparedSearch = { tabId: input.tabId, documentId: page.documentId }
-    const unapplied = recommendation ? Object.keys(expected).filter(field => !filters.some(row => row.field === field && row.state === 'applied')) : []
+    const unapplied = recommendation ? Object.keys(expected).filter(field => !appliedUiFilters.has(field as 'city' | 'education' | 'experience') && !filters.some(row => row.field === field && row.state === 'applied')) : []
+    const appliedLabels = recommendation ? [...appliedUiFilters].filter(field => Object.hasOwn(expected, field)) : []
     const labels: Record<string, string> = { city: '城市', experience: '经验', education: '学历' }
-    await ctx.progress(job, 'reading', recommendation ? `推荐职位已确认${unapplied.length ? `；页面未应用${unapplied.map(field => labels[field]).join('、')}筛选，将按候选人原文逐项初筛` : '，正在按本轮要求初筛'}` : `职位与搜索筛选已确认${filters.some(row => row.state === 'unsupported') ? '，部分平台限制条件将逐人核对' : ''}，正在识别候选人`)
+    await ctx.progress(job, 'reading', recommendation ? `推荐职位已确认${appliedLabels.length ? `（页面已筛选${appliedLabels.map(field => labels[field]).join('、')}）` : ''}${unapplied.length ? `；页面未应用${unapplied.map(field => labels[field]).join('、')}筛选，将按候选人原文逐项初筛` : '，正在按本轮要求初筛'}` : `职位与搜索筛选已确认${filters.some(row => row.state === 'unsupported') ? '，部分平台限制条件将逐人核对' : ''}，正在识别候选人`)
     return status()
   }
   const collectResume = async (input: z.infer<typeof readResumeSpec>, toolSignal: AbortSignal) => {
@@ -356,9 +360,10 @@ export async function createSourcingSession(ctx: SessionOptions) {
       pending = undefined; return { duplicate: true, candidateKey: key,
         next: '此人已处理，无需调用skip；直接处理下一个当前可见候选人。当前屏都是旧人时，滚动候选列表或调用sourcing_collect继续。' }
     }
-    assessListCandidate(job.requirements.listCriteria, input.listAssessments, evidenceText)
-    input = { ...input, listAssessments: input.listAssessments.map(row => resolveSalaryAssessment(job.requirements!.listCriteria!.find(criterion => criterion.field === row.field)!, row, evidenceText)) }
-    const preview = assessListCandidate(job.requirements.listCriteria, input.listAssessments, evidenceText)
+    const currentListCriteria = activeListCriteria()
+    assessListCandidate(currentListCriteria, input.listAssessments, evidenceText)
+    input = { ...input, listAssessments: input.listAssessments.map(row => resolveSalaryAssessment(currentListCriteria.find(criterion => criterion.field === row.field)!, row, evidenceText)) }
+    const preview = assessListCandidate(currentListCriteria, input.listAssessments, evidenceText)
     diagnose('info', 'candidate_preflight', { candidateKey: key, decision: preview.qualified ? 'qualified' : preview.mismatch ? 'skip_conditions' : 'skip_unverified',
       conditionStates: input.listAssessments.map(row => ({ field: row.field, state: row.state })),
       score: preview.score, matchedCount: preview.matchedCount, requiredCount: preview.requiredCount, evidenceCharacters: evidenceText.length,
@@ -369,7 +374,7 @@ export async function createSourcingSession(ctx: SessionOptions) {
       rejected.add(key)
       if (preview.mismatch) job.skippedByFilters = (job.skippedByFilters ?? 0) + 1
       else job.skippedUnverified = (job.skippedUnverified ?? 0) + 1
-      await ctx.progress(job, 'reading', `候选人[${input.name}]列表初筛 ${preview.matchedCount}/${preview.requiredCount} 项符合；${listAssessmentFailure(job.requirements.listCriteria!, input.listAssessments)}；已跳过并继续寻聘`)
+      await ctx.progress(job, 'reading', `候选人[${input.name}]列表初筛 ${preview.matchedCount}/${preview.requiredCount} 项符合；${listAssessmentFailure(currentListCriteria, input.listAssessments)}；已跳过并继续寻聘`)
       return { skipped: true, qualified: false, score: preview.score, matchedCount: preview.matchedCount, requiredCount: preview.requiredCount, next: '列表初筛要求必须全部符合，不打开详情' }
     }
     pending = { refs: [input.ref, ...input.evidenceRefs], identity: quote, name: input.name, key, identityAliases, profileUrl: profile.url, platformIdentity, selectionSnapshot: input.snapshotId,
@@ -388,7 +393,8 @@ export async function createSourcingSession(ctx: SessionOptions) {
     assertResumeContent(resumeText)
     for (const field of input.fields) if (!normalized(resumeText).includes(normalized(field.value))) throw new Error(`SOURCING_FIELD_EVIDENCE_MISSING: ${field.label}无法在已读原文定位，请逐字摘录；原文没有则省略该字段`)
     const assessment = assessCandidate(job.requirements.criteria, input.assessments, resumeText)
-    const eligibility = assessCandidateFilters(candidateFilters, input.filterAssessments, resumeText)
+    const currentCandidateFilters = activeCandidateFilters()
+    const eligibility = assessCandidateFilters(currentCandidateFilters, input.filterAssessments, resumeText)
     toolSignal.throwIfAborted()
     job.evaluatedCount = (job.evaluatedCount ?? 0) + 1
     if (!eligibility.matched) {
@@ -397,7 +403,7 @@ export async function createSourcingSession(ctx: SessionOptions) {
       rejected.add(pending.key); pending = undefined
       if (eligibility.mismatch) job.skippedByFilters = (job.skippedByFilters ?? 0) + 1
       else job.skippedUnverified = (job.skippedUnverified ?? 0) + 1
-      await ctx.progress(job, 'reading', `${candidateLabel}：${candidateFilterFailure(candidateFilters, input.filterAssessments)}；未保存本次人选`)
+      await ctx.progress(job, 'reading', `${candidateLabel}：${candidateFilterFailure(currentCandidateFilters, input.filterAssessments)}；未保存本次人选`)
       return { skipped: true, qualified: false, score: assessment.score }
     }
     const hardConflict = !!assessment.scoring && assessment.verdict === 'unqualified'
@@ -540,7 +546,7 @@ export async function createSourcingSession(ctx: SessionOptions) {
         const evidence = await readCard(input, s)
         if (pending) return selectCandidate({ ...input, listAssessments: [] }, s, evidence)
         if (evidence.duplicate) return selectCandidate({ ...input, listAssessments: [] }, s, evidence)
-        const [row] = await evaluateSources(evaluator, job.requirements, [{ sourceId: evidence.key, name: input.name, text: evidence.evidenceText }], s, ctx.logger, 'preview', candidateFilters)
+        const [row] = await evaluateSources(evaluator, { ...job.requirements, listCriteria: activeListCriteria() }, [{ sourceId: evidence.key, name: input.name, text: evidence.evidenceText }], s, ctx.logger, 'preview', activeCandidateFilters())
         return selectCandidate({ ...input, listAssessments: row!.listAssessments }, s, evidence)
       })
     if (tool.name === 'sourcing_record_candidate') return hook(tool.name,
@@ -551,7 +557,7 @@ export async function createSourcingSession(ctx: SessionOptions) {
         const captured = await collectResume(input, s)
         if (!captured.resumeText) throw new Error('未读取到可归属当前候选人的简历')
         assertResumeContent(captured.resumeText)
-        const [row] = await evaluateSources(evaluator, job.requirements, [{ sourceId: hash({ candidate: pending.key, text: captured.resumeText }), name: pending.name, text: captured.resumeText }], s, ctx.logger, 'detail', candidateFilters)
+        const [row] = await evaluateSources(evaluator, job.requirements, [{ sourceId: hash({ candidate: pending.key, text: captured.resumeText }), name: pending.name, text: captured.resumeText }], s, ctx.logger, 'detail', activeCandidateFilters())
         return recordCandidate({ ...input, fields: row!.fields, assessments: row!.assessments, filterAssessments: row!.filterAssessments, analysis: judgementAnalysis(row!, job.requirements) }, s, captured)
       })
     return tool
@@ -564,6 +570,7 @@ export async function createSourcingSession(ctx: SessionOptions) {
         const evidence = await readCard({ ...card, tabId: page.tabId, snapshotId: page.snapshotId }, previewSignal)
         return { text: evidence.evidenceText, duplicate: evidence.duplicate, candidateKey: evidence.key }
       },
+      setAppliedUiFilters: fields => { appliedUiFilters = new Set(fields) },
       complete: () => done || !greeter.awaiting && qualifiedCount() - before >= quota,
       remaining: () => Math.max(0, quota - (qualifiedCount() - before)),
       progress: message => ctx.progress(job, 'reading', message),
@@ -574,7 +581,10 @@ export async function createSourcingSession(ctx: SessionOptions) {
       position: job.position && { id: job.position.id, name: job.position.name, city: job.position.city, department: job.position.department, description: job.position.description }, supplement: job.supplement, supplementParts: supplementParts(job.supplement), requirements: job.requirements, autoGreet: !!job.autoGreet, minimumScore, platformJobs: job.platformJobs?.[channel.platform],
       searchFilters: job.searchFilters, searchOrder: ['select_platform_position', 'apply_city_experience_education', 'confirm_search', 'read_and_score_candidates'], channelLimit: quota, totalLimit: totalTarget, limitScope: job.limitScope, previousCount: previous.size }, tools, signal,
       initialToolResults: await bootstrapSourcing(broker, entryUrl, recommendation, signal, entryAliases, channel.platform), maxTurns: 24 + quota * 14, maxDurationMs: 20 * 60 * 1000,
-      modelPurpose: 'navigation', maxOutputTokens: 2048,
+      modelPurpose: 'navigation', maxOutputTokens: 4096,
+      onSlowModel: info => ctx.progress(job, phase, info.reason === 'max-tokens-retry'
+        ? `当前模型（${info.model}）输出超长被截断，正在重试一次；若持续较慢建议在薪灵切换更快的模型`
+        : `当前模型（${info.model}）响应较慢（已等待 ${info.elapsedSeconds} 秒），建议在薪灵切换更快的模型提升寻聘速度`),
       logger: ctx.logger, isComplete: () => done || !greeter.awaiting && qualifiedCount() - before >= quota,
       isFatal: error => isPlatformLoginRequired(error) || isPlatformRiskControl(error) || isSourcingSafetyLimit(error) || /OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE/.test(String(error)),
       // Only host-verified milestones enter the persisted progress feed; rejected list identities stay transient.

@@ -21,7 +21,24 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
   const started = Date.now(), budget = fallback.maxDurationMs ?? 20 * 60 * 1000
   const deadline = new AbortController(), timer = setTimeout(() => deadline.abort(new Error('SOURCING_DURATION_BUDGET')), budget)
   const signal = AbortSignal.any([context.signal, deadline.signal])
-  const candidateFilters = sourcingMode(context.job) === 'recommend' ? context.job.searchFilters : undefined
+  const onSlowModel = (info: { model: string; elapsedSeconds: number; reason: 'slow' | 'max-tokens-retry' }) => operations.progress?.(
+    info.reason === 'max-tokens-retry'
+      ? `当前模型（${info.model}）输出超长被截断，正在重试一次；若持续较慢建议在薪灵切换更快的模型`
+      : `当前模型（${info.model}）响应较慢（已等待 ${info.elapsedSeconds} 秒），建议在薪灵切换更快的模型提升寻聘速度`,
+  )
+  const baseCandidateFilters = sourcingMode(context.job) === 'recommend' ? context.job.searchFilters : undefined
+  const activeUiFilters = () => new Set(driver?.appliedUiFilters?.() ?? [])
+  const activeCandidateFilters = () => {
+    if (!baseCandidateFilters) return undefined
+    const applied = activeUiFilters()
+    return Object.fromEntries(Object.entries(baseCandidateFilters).filter(([field]) => !applied.has(field as 'city' | 'education' | 'experience')))
+  }
+  const activeListRequirements = () => {
+    const req = context.job.requirements!
+    const applied = activeUiFilters()
+    if (!applied.size || !req.listCriteria?.length) return req
+    return { ...req, listCriteria: req.listCriteria.filter(c => !applied.has(c.field as 'city' | 'education' | 'experience')) }
+  }
   let modelMs = 0, turns = 0
   let progressRevision = 0
   let failedState: string | undefined
@@ -62,7 +79,7 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
       ...(context.broker.inputRevision === undefined ? { items: page?.items?.map((item: any) => [item.role, item.name, item.value, item.states]) } : {}) })
   }
   const recoverable = (error: unknown) => !isPlatformLoginRequired(error) && !isPlatformRiskControl(error) && !isSourcingSafetyLimit(error)
-    && !/OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE/.test(String(error))
+    && !/OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE|SOURCING_ASSESSMENT_INCOMPLETE|BROWSER_AGENT_MODEL_(?:TURN_TIMEOUT|INCOMPLETE|FAILED)/.test(String(error))
     && (error instanceof SourcingHandoff || recoverablePageError(error)
       || /^(?:SOURCING_|SEARCH_CONDITIONS_UNVERIFIED|SEMANTIC_DETAILS_UNAVAILABLE)/.test(error instanceof Error ? error.message : ''))
   const collection: BrowserAgentTool = {
@@ -127,11 +144,14 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
         if (!context.job.requirements?.listCriteria) {
           let defined = false
           const define = operations.tools.find(t => t.name === 'sourcing_define_requirements')!
-          await scopedAgent({ system: matchingInstructions() + '\n当前阶段：提炼要求。quote逐字引用职位或补充原文，关键词出自职位名或要求。已有criteria时原样保留。' + LIST_REQUIREMENTS_PROMPT + '只调用 sourcing_define_requirements 一次。',
+          const defineResult = await scopedAgent({ system: matchingInstructions() + '\n当前阶段：提炼要求。quote逐字引用职位或补充原文，关键词出自职位名或要求。已有criteria时原样保留。' + LIST_REQUIREMENTS_PROMPT + '只调用 sourcing_define_requirements 一次。',
             goal: requirementsGoal(context.job.position, context.job.supplement ?? '', context.job.requirements), signal, tools: [{ ...define, execute: async (args, s) => {
               const result = await define.execute(args, s); defined = true; return result
-            } }], maxTurns: 2, modelPurpose: 'assessment', isComplete: () => defined, logger: fallback.logger })
-          if (!defined) throw new SourcingHandoff('requirements_incomplete')
+            } }], maxTurns: 2, modelPurpose: 'assessment', maxOutputTokens: 8192, onSlowModel, isComplete: () => defined, logger: fallback.logger })
+          if (!defined) {
+            if (/BROWSER_AGENT_MODEL_(?:TURN_TIMEOUT|INCOMPLETE|FAILED)/.test(defineResult.message)) throw new Error(defineResult.message)
+            throw new SourcingHandoff('requirements_incomplete')
+          }
         }
         const returnToList = async () => {
           if (operations.complete()) return
@@ -157,7 +177,7 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
           const captured = operations.captured()
           if (!captured?.text || captured.scope !== 'online') throw new SourcingHandoff('resume_detail_incomplete')
           const sourceId = hash({ candidate: operations.state().selectedCandidate?.candidateKey ?? candidateSource, text: captured.text })
-          const [full] = await evaluateSources(scopedAgent, context.job.requirements!, [{ sourceId, name, text: captured.text }], signal, fallback.logger, 'detail', candidateFilters)
+          const [full] = await evaluateSources(scopedAgent, context.job.requirements!, [{ sourceId, name, text: captured.text }], signal, fallback.logger, 'detail', activeCandidateFilters(), onSlowModel)
           const fresh = await driver.resume(name)
           const recorded = await execute('sourcing_record_candidate', { ...fresh, scope: captured.scope, fields: full!.fields,
             assessments: full!.assessments, filterAssessments: full!.filterAssessments, analysis: judgementAnalysis(full!, context.job.requirements!) })
@@ -204,9 +224,11 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
         }
         if (!prepared || !operations.state().searchReady) {
           if (operations.state().pending || operations.state().needsGreeting) throw new SourcingHandoff('unfinished_candidate')
-          await execute('sourcing_confirm_search', await driver.prepareSearch())
+          const confirmation = await driver.prepareSearch()
+          operations.setAppliedUiFilters?.(driver.appliedUiFilters?.() ?? [])
+          await execute('sourcing_confirm_search', confirmation)
           prepared = true
-          log('search_ready', { durationMs: Date.now() - started })
+          log('search_ready', { durationMs: Date.now() - started, appliedUiFilters: [...activeUiFilters()] })
         }
         for (let step = 0; step < 150 && !operations.complete(); step++) {
           signal.throwIfAborted()
@@ -243,9 +265,10 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
             }
             continue
           }
-          await operations.progress?.(`正在对当前可见的 ${cards.length} 位候选人进行列表初筛：${cards.map(card => `候选人[${card.name}]`).join('、')}`)
-          log('preview_batch', { count: cards.length, remaining: operations.remaining() })
-          const assessments = await evaluateSources(scopedAgent, context.job.requirements!, cards, signal, fallback.logger, 'preview', candidateFilters)
+          const listReq = activeListRequirements()
+          if (listReq.listCriteria?.length) await operations.progress?.(`正在对当前可见的 ${cards.length} 位候选人进行列表初筛：${cards.map(card => `候选人[${card.name}]`).join('、')}`)
+          log('preview_batch', { count: cards.length, remaining: operations.remaining(), skippedByUiFilters: !listReq.listCriteria?.length })
+          const assessments = await evaluateSources(scopedAgent, listReq, cards, signal, fallback.logger, 'preview', activeCandidateFilters(), onSlowModel)
           for (const capturedCard of cards) {
             if (operations.complete()) break
             let card: SourcingCard | undefined, ready = false, assessedText = capturedCard.text
@@ -262,7 +285,7 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
               // browser navigation model. Renew refs again after that call.
               if (refresh === 2) break
               assessedText = preview.text
-              judgement = (await evaluateSources(scopedAgent, context.job.requirements!, [{ ...card, text: assessedText }], signal, fallback.logger, 'preview', candidateFilters))[0]!
+              judgement = (await evaluateSources(scopedAgent, activeListRequirements(), [{ ...card, text: assessedText }], signal, fallback.logger, 'preview', activeCandidateFilters(), onSlowModel))[0]!
               log('preview_reassessed', { refresh: refresh + 1, reason: 'source_text_changed' })
             }
             if (!card) continue

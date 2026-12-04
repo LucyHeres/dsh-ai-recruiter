@@ -6,6 +6,7 @@ import { readCapturedFile } from '../file-transfer.js'
 import { normalized } from '../page-actions.js'
 import { mergeSourcingResumeParts } from '../sourcing-policy.js'
 import { resumeImageOnWhite, visualResumeName } from './resume-image.js'
+import { localOcrPlatformSupported, recognizeResumeImagesLocally } from './local-ocr.js'
 
 export type VisualResume = { text: string; imageHashes: string[]; pages: number }
 type Cached = VisualResume & { lastY: number; lastHash: string }
@@ -88,6 +89,20 @@ export function visualResumeReader(broker: AgentBrowserTools, call: Call, agent:
     }
     if (!complete) throw new Error('RESUME_IMAGE_INCOMPLETE: 简历图片尚未读到末尾，本轮不计入达标人数')
     await progress(`已取得 ${images.length} 段简历详情图片，正在识别正文`)
+    if (localOcrPlatformSupported()) {
+      const local = await recognizeResumeImagesLocally(images.map(image => image.data), signal)
+      if (local) {
+        const expected = visualResumeName(normalized(name))
+        const firstText = visualResumeName(normalized(local.texts[0] ?? ''))
+        const joined = joinTranscriptions(local.texts)
+        if (firstText.includes(expected) && joined.length >= 80 && joined.length <= 30000
+          && /工作经历|工作经验|工作履历|项目经历|项目经验/.test(joined)) {
+          const accepted = { text: joined, imageHashes: images.map(image => image.hash), pages: images.length }
+          cache.set(key, { ...accepted, lastY, lastHash: images.at(-1)!.hash })
+          return accepted
+        }
+      }
+    }
     const spec = z.object({ candidateName: z.string().min(1).max(80), text: z.string().min(1).max(30000), complete: z.boolean() }).strict()
     const parts: string[] = []
     for (let start = 0, batch = 1; start < images.length; batch++) {
