@@ -24,6 +24,8 @@ import { sourcingStartSpec } from './lib/sourcing-policy.js'
 import { ExtensionInstallationDetector } from './lib/extension-installation.js'
 import { logError, type DeveloperLogLevel } from './lib/developer-log.js'
 import { journaledTool } from './lib/call-journal.js'
+import { PLATFORMS, PLATFORM_KEYS } from './shared/workbench.js'
+import { platformDefinition } from './lib/platforms/catalog.js'
 
 export const name = 'dsh-ai-recruiter'
 export const inject = ['tools', 'systemPrompt', 'skills']
@@ -179,9 +181,9 @@ export function apply(ctx: Context, config: Config) {
     order: 3230,
     interpolate: false,
     text: `
-本插件内置 xinzhao-browser-control 技能。用户要求打开猎聘/BOSS、查看收到的简历或操作现有 Chrome 时，优先加载该技能并使用薪招；纯文字建议无需启动浏览器，用户明确指定其他工具时遵循其选择。
+本插件内置 xinzhao-browser-control 技能。用户要求直接操作现有 Chrome 或仅查看招聘网站页面时，加载该技能并使用薪招；纯文字建议无需启动浏览器，用户明确指定其他工具时遵循其选择。若用户意图是「已收简历入库 / 批量采集收到的简历」，禁止在外层会话用底层浏览器工具逐页摸索，必须直接按下方规则走 ai_recruit_task_options + ai_recruit_task_start(kind="resume_import") 结构化任务。
 本插件内置 recruitment-matching 技能，处理职位需求匹配和候选人筛选时可加载；人才寻聘执行器会在要求提炼和独立评估中自动加载同一规则。补充偏好独立加分，重要信息不足保留待核实，不计入达标人数或自动招呼。
-用户要求按职位寻找人才或分析匹配度时，使用 talent_sourcing 任务：先查真实职位，选定 jobId，按主系统职位说明和可选补充寻聘；platforms 支持 liepin/boss，limit是每个平台独立的目标人数（两平台各5人，合计10人），按平台顺序完成，不分摊；执行器先选平台关联职位，再设置城市/经验/学历筛选，核验后逐人评估，受阻停止并保留结果。minimumScore可设0至100的整数，默认60；autoGreet默认false，只有用户明确要求自动打招呼时才传true，达标后点击默认招呼，不入库。
+用户要求按职位寻找人才或分析匹配度时，使用 talent_sourcing 任务：先查真实职位，选定 jobId，按主系统职位说明和可选补充寻聘；platforms 支持 liepin/boss/job51，limit是每个平台独立的目标人数（多平台各自独立计数），按平台顺序完成，不分摊；执行器先选平台关联职位，再设置城市/经验/学历筛选，核验后逐人评估，受阻停止并保留结果。minimumScore可设0至100的整数，默认60；autoGreet默认false，只有用户明确要求自动打招呼时才传true，达标后点击默认招呼，不入库。
 寻聘的 platforms 必须从所选真实职位返回的 jobs[].platforms 中选择，只展示当前职位已对接的平台，不能根据历史任务或已登录账号推断对接。无可用平台时说明需在主系统同步职位，不能启动未对接渠道。
 用户要求批量打招呼或已收简历入库时，优先 ai_recruit_task_options 读取必要选项，再用 ai_recruit_task_start 提交结构化任务；它与工作台共用执行器，右侧招聘进度面板展示结果。不要在外层会话逐人调用浏览器工具，也不要重复启动或循环轮询；告知任务已启动即可。猎聘搜索人才用 mode=search 和 search 条件，不能用推荐页代替搜索。只点击未沟通入口，继续沟通不可重发。打招呼按点击回执完成，不代表送达；入库仍以最终保存成功为准。人数、目标职位或入库参数不足时先问用户，不猜选项和 ID。
 使用 ai_recruit_browser_tools 发现当前浏览器网关的工具、说明与输入 schema；可传 tool 只查看一个工具。使用 ai_recruit_browser_call 调用发现的工具，args 按其 schema 传入，包括 policy。浏览器自动化不限招聘网站，支持按用户任务打招呼、发起沟通、填写提交表单、导航、下载及其他网关支持的操作。
@@ -220,6 +222,20 @@ unknown 或 pending 都不是成功：出现 unknown 立即停止，先 result �
         destinationTool: 'ai_recruit_destinations',
         uploadChannelsTool: 'ai_recruit_destinations',
         channelTypes: CHANNEL_TYPES,
+        platforms: Object.fromEntries(PLATFORM_KEYS.map(key => {
+          const meta = PLATFORMS[key], def = platformDefinition(key)
+          return [key, {
+            label: meta.label,
+            channelType: meta.channelType,
+            origins: meta.origins,
+            sourcingEntry: def.sourcingEntry,
+            ...(def.sourcingSearchEntry ? { sourcingSearchEntry: def.sourcingSearchEntry } : {}),
+            receivedEntry: def.receivedEntry,
+            ...(def.receivedTab ? { receivedTab: def.receivedTab } : {}),
+            ...(def.communication?.entries ? { communicationEntries: def.communication.entries } : {}),
+            ...(def.receivedResumes?.guidance ? { receivedGuidance: def.receivedResumes.guidance } : {}),
+          }]
+        })),
         requiredOperations: REQUIRED_OPERATIONS,
         browser: { nativeConnection, available: browserStatus.available, gatewaySource, tools: browserStatus.tools, detail: browserStatus.detail ?? null, ready: browserStatus.ready },
         authorization: { available: auth !== null, note: auth ? 'available 仅表示授权服务已挂载；调用 ai_recruit_auth_check 验证业务登录态与接口部署' : '未挂载薪人薪事授权插件（xrxsAuth）；入库工具不可用，需先在薪灵完成授权' },

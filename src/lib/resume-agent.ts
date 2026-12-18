@@ -18,16 +18,23 @@ export interface ResumeAgentDependencies {
   broker: AgentBrowserTools
   goal?: Record<string, unknown>
   priorJobs: WorkbenchJob[]
+  /** 本机持久化已入库账本（方案 A 前置去重），即使清空历史记录也保留。 */
+  importedKeys?: readonly { key: string; name: string }[]
+  /** 自动匹配职位模式下的解析函数：返回匹配到的薪人薪事在招职位，或 null 表示跳过。 */
+  resolveJob?: (appliedJobName?: string) => { jobId: string; jobName: string } | null
+  /** 多渠道任务时当前渠道的处理上限，缺省为 job.limit。 */
+  channelLimit?: number
   signal: AbortSignal
   logger?: DeveloperLog
   /** The caller persists the complete job before resolving progress. */
   progress(phase: string, message: string, source?: 'model' | 'host'): Promise<void>
   /** Existing attachment-integrity and upload pipeline; updates result.stage. */
-  ingest(ref: string, page: any, result: TaskResult, signal?: AbortSignal): Promise<void>
+  ingest(ref: string, page: any, result: TaskResult, signal?: AbortSignal, resolvedJobId?: string): Promise<void>
 }
 
 const pageIdentity = { tabId: z.number().int().positive(), snapshotId: z.string().min(1) }
 const selection = z.object({ ...pageIdentity, ref: z.string().min(1), name: z.string().min(1).max(60),
+  appliedJobName: z.string().trim().min(1).max(200).optional(),
   evidenceRefs: z.array(z.string().min(1)).max(6).default([]) }).strict()
 const attachment = z.object({ ...pageIdentity, ref: z.string().min(1), evidenceRefs: z.array(z.string().min(1)).max(6).default([]) }).strict()
 const reason = z.object({ reason: z.string().min(1).max(400) }).strict()
@@ -41,6 +48,7 @@ export const resumeAgentSystem = (platform: Platform) => `你是持续执行简�
 授权范围：读取用户指定平台已收到的简历，将单人真实附件通过 task_import_attachment 上传到已经配置的薪人薪事位置。禁止发送消息、发起沟通、购买权益、修改招聘平台业务数据或代替用户认证。浏览与恢复操作使用 purpose=navigation，所有业务入库仅走宿主工具。
 task_select_candidate 只建立当前候选人的持久记录，不点击页面。实际打开、返回、切换标签页、搜索和查找附件均由你用真实 browser 工具完成。一次仅处理一位候选人，引用必须来自当前标签页最新快照；不能猜测身份。附件入口需要与当前候选人关联的页面证据。
 ${platformDefinition(platform).receivedResumes?.guidance ?? DEFAULT_RECEIVED_GUIDANCE}
+以上为当前已知的优先最佳路径；如果平台改版导致入口地址、菜单或筛选文案变化，找不到预设入口时不要停滞，请根据当前页面实际结构自主寻找已收简历/附件入口并继续完成采集。
 如果当前快照已给出候选人和其详情入口，可在同一轮按顺序调用 task_select_candidate 和导航点击；不要另花一轮检查已经明确的姓名。导航、滚动等返回的 snapshot 可直接用于下一步。coverage 有遗漏时用 browser_read_observation 在本地缓存中检索/续读，而非反复抓取同一页。
 task_import_attachment 调用已有文件完整性校验和上传流程；不要用普通点击先触发同一个附件下载，也不要自行抓取文件或改用页面文字入库。普通工具错误会作为观察交回，重新观察后选择有依据的操作。结果未知必须停止，不得换引用或重试绕过保护。历史 succeeded/sending/unknown 不得重复入库。
 task_skip_candidate 只记录当前候选人无法采集的原因，不自动返回页面。完成目标或确定无法继续时调用 task_finish。达到本次人数上限后不再处理新候选人；无需每步解释，只在有进展或需要用户处理时简述。`
@@ -50,18 +58,23 @@ export async function runResumeAgent(d: ResumeAgentDependencies) {
   const { job, broker, signal } = d
   // 收到简历列表的平台差异（入口路径、必选 tab、职位筛选元素）由 definition 声明。
   const receivedList = platformDefinition(job.platform).receivedResumes
-  const prior = d.priorJobs.filter(other => other.platform === job.platform && other.id !== job.id)
-    .flatMap(other => other.results).filter(result => ['succeeded', 'sending', 'unknown'].includes(result.stage))
-  let current: TaskResult | undefined, finished = false
+  const prior = [
+    ...d.priorJobs.filter(other => other.platform === job.platform && other.id !== job.id)
+      .flatMap(other => other.results).filter(result => ['succeeded', 'sending', 'unknown'].includes(result.stage)),
+    ...(d.importedKeys ?? []).map(({ key, name }) => ({ key, name, stage: 'succeeded' as const })),
+  ]
+  const startCount = job.results.length
+  const maxForChannel = d.channelLimit ?? job.limit
+  let current: TaskResult | undefined, currentResolvedJobId: string | undefined, finished = false
   const sourceReady = () => {
     const page = broker.currentPage()
     if (job.platformJobName) return !!selectedResumePosition(page, job.platformJobName)
     if (receivedList?.allPositionsElementId && page?.items?.some((item: any) => item.elementId === receivedList.allPositionsElementId)) return !!selectedResumePosition(page, '全部职位')
     return true
   }
-  const status = () => ({ limit: job.limit, currentCandidate: current ? { name: current.name, key: current.key, stage: current.stage } : null,
+  const status = () => ({ limit: maxForChannel, currentCandidate: current ? { name: current.name, key: current.key, stage: current.stage } : null,
     results: job.results.map(({ key, name, stage, detail }) => ({ key, name, stage, detail })) })
-  const limitReached = () => job.results.length >= job.limit && !current
+  const limitReached = () => (job.results.length - startCount) >= maxForChannel && !current
   const persist = async (phase: string, message: string, source?: 'model' | 'host') => {
     job.phase = phase; job.detail = safeError(message); job.updatedAt = now()
     await d.progress(phase, job.detail, source)
@@ -107,9 +120,9 @@ export async function runResumeAgent(d: ResumeAgentDependencies) {
     { name: 'task_status', description: '读取当前候选人、处理上限和已持久化的业务结果，不操作网页。',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false }, readOnly: true,
       execute: async input => { z.object({}).strict().parse(input); return status() } },
-    hook('task_select_candidate', '根据最新页面证据建立当前候选人记录，不点击页面；引用参数已知时可紧接导航工具，同轮顺序执行。', selection, async (input, toolSignal) => {
+    hook('task_select_candidate', '根据最新页面证据建立当前候选人记录，不点击页面；若处于自动匹配职位模式，请同时传入候选人投递的职位名称 appliedJobName；引用参数已知时可紧接导航工具，同轮顺序执行。', selection, async (input, toolSignal) => {
       if (current) throw new Error('RESUME_CURRENT_CANDIDATE_UNFINISHED')
-      if (job.results.length >= job.limit) throw new Error('TASK_LIMIT_REACHED')
+      if ((job.results.length - startCount) >= maxForChannel) throw new Error('TASK_LIMIT_REACHED')
       const page = broker.getPage(input.tabId, input.snapshotId)
       if (!sourceReady()) throw new Error('RESUME_SOURCE_POSITION_UNVERIFIED: 先设置并核对平台职位筛选')
       const tab = receivedList?.requiredTab
@@ -148,20 +161,49 @@ export async function runResumeAgent(d: ResumeAgentDependencies) {
       const key = createHash('sha256').update(`${job.platform}:${identity}`).digest('hex').slice(0, 32)
       if (job.results.some(result => result.key === key) || prior.some(result => result.key === key
         || (normalized(result.name) === name && ['sending', 'unknown'].includes(result.stage)))) throw new Error('RESUME_CANDIDATE_ALREADY_PROCESSED')
-      current = { key, name, stage: 'sending', detail: '已选择候选人，尚未提交入库', updatedAt: now() }
+      let matchedJob: { jobId: string; jobName: string } | null = null
+      if (d.resolveJob) {
+        matchedJob = d.resolveJob(input.appliedJobName)
+        if (!matchedJob) {
+          const skipDetail = input.appliedJobName
+            ? `未匹配到在招职位（投递职位：${input.appliedJobName}）`
+            : '未识别到候选人投递职位，已跳过'
+          job.tabId = page.tabId
+          job.results.push({
+            key, name, stage: 'skipped', detail: skipDetail, updatedAt: now(),
+            platform: job.platform, appliedJobName: input.appliedJobName,
+          })
+          await persist('reading', `${name}：${skipDetail}`)
+          return { selected: false, skipped: true, reason: skipDetail, ...status() }
+        }
+      }
+      currentResolvedJobId = matchedJob?.jobId
+      current = {
+        key, name, stage: 'sending',
+        detail: matchedJob ? `已匹配职位「${matchedJob.jobName}」，正在查找简历附件` : '已选择候选人，尚未提交入库',
+        updatedAt: now(),
+        ...(job.platforms?.length ? { platform: job.platform } : {}),
+        ...(input.appliedJobName ? { appliedJobName: input.appliedJobName } : {}),
+        ...(matchedJob ? { matchedJobName: matchedJob.jobName } : {}),
+      }
       job.tabId = page.tabId; job.results.push(current)
       await persist('capturing', `正在查找 ${name} 的简历附件`)
-      return { selected: true, clicked: false, ...status() }
+      return { selected: true, clicked: false, ...(matchedJob ? { matchedJobName: matchedJob.jobName } : {}), ...status() }
     }),
     hook('task_import_attachment', 'ref 必须指向附件下实际下载按钮或链接，不能是附件区块、预览区或简历容器。采集当前候选人真实附件并通过现有完整性校验和入库流程提交，不能重复未知入库。', attachment, async (input, toolSignal) => {
       if (!current) throw new Error('RESUME_SELECT_CANDIDATE_FIRST')
       if (current.stage === 'unknown') throw new Error('RESUME_IMPORT_OUTCOME_UNKNOWN: 不得重放未知入库')
+      if (input.snapshotId.startsWith('semantic_')) {
+        throw new Error('RESUME_DOM_SNAPSHOT_REQUIRED: 附件采集需要 DOM 快照引用（ref_xxx），请先调用 browser_snapshot(format="dom") 获取下载按钮 ref 再调用 task_import_attachment')
+      }
       const page = broker.getPage(input.tabId, input.snapshotId)
       const refs = [input.ref, ...input.evidenceRefs]
       await broker.inspectRefs(page, refs, toolSignal)
       broker.candidateContext(page, refs, current.name)
       const control = snapshotRef(page, input.ref)
-      if (!['button', 'link'].includes(control.role) && !['a', 'button'].includes(String(control.tagName).toLowerCase())) {
+      const isActionButton = ['button', 'link'].includes(control.role) || ['a', 'button'].includes(String(control.tagName).toLowerCase())
+      const isNamedDownload = ['div', 'span'].includes(control.role) && /^(?:下载(?:附件)?简历|下载附件|附件下载|下载原始?简历|下载|导出简历)$/.test(normalized(control.name))
+      if (!isActionButton && !isNamedDownload) {
         throw new Error('RESUME_ATTACHMENT_CONTROL_REQUIRED: 请选择附件下实际下载按钮或链接，不要传附件区块、预览区或简历容器')
       }
       const target = observedRef(page, input.ref)
@@ -172,7 +214,7 @@ export async function runResumeAgent(d: ResumeAgentDependencies) {
       result.attemptedAt ??= now(); result.updatedAt = now()
       await persist('capturing', `正在采集 ${result.name} 的简历附件`)
       try {
-        await d.ingest(input.ref, page, result, toolSignal)
+        await d.ingest(input.ref, page, result, toolSignal, currentResolvedJobId)
       } catch (error) {
         // An import-stage failure may have reached the service. Never hand it
         // back as a retryable page error, even when the thrown text is generic.
@@ -186,18 +228,18 @@ export async function runResumeAgent(d: ResumeAgentDependencies) {
         await markUnknown(result.detail || '入库结果未知，已停止且不会自动重试')
         throw new Error('RESUME_IMPORT_OUTCOME_UNKNOWN')
       }
-      if (!['succeeded', 'failed'].includes(result.stage)) {
+      if (!['succeeded', 'failed', 'skipped'].includes(result.stage)) {
         await markUnknown('入库流程未返回明确结果，已停止且不会自动重试')
         throw new Error('RESUME_IMPORT_OUTCOME_UNKNOWN: 缺少明确入库回执')
       }
-      current = undefined
+      current = undefined; currentResolvedJobId = undefined
       await persist('reading', `${result.name}：${result.detail}`)
       return { stage: result.stage, detail: result.detail, ...status() }
     }),
     hook('task_skip_candidate', '记录当前候选人无法采集的原因，不点击或导航；未知入库不可跳过。', reason, async input => {
       if (!current) throw new Error('RESUME_SELECT_CANDIDATE_FIRST')
       if (current.stage === 'unknown') throw new Error('RESUME_IMPORT_OUTCOME_UNKNOWN')
-      current.stage = 'skipped'; current.detail = safeError(input.reason); current.updatedAt = now(); current = undefined
+      current.stage = 'skipped'; current.detail = safeError(input.reason); current.updatedAt = now(); current = undefined; currentResolvedJobId = undefined
       await persist('reading', `已记录跳过原因：${safeError(input.reason)}`)
       return status()
     }),

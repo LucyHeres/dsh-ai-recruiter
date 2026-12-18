@@ -7,6 +7,7 @@ import { candidateContactKeys, saveCandidateContact } from './candidate-contact.
 import { PLATFORMS, type Platform } from '../shared/workbench.js'
 import type { SourcingCandidate, CommunicationSyncResult } from '../shared/sourcing.js'
 import { assertPlatformPageLogin, isPlatformLoginRequired, platformPageNeedsLogin } from './platform-login.js'
+import { assistSyncPageNavigation, type SyncPageAssistant } from './sync-page-assistant.js'
 
 const receivedText = /^(?:已收到(?:对方)?简历|已接收简历|已交换简历|对方已(?:发送|发来)简历|收到(?:了)?(?:对方的)?简历)$/
 const greetedText = /^(?:已打招呼|已沟通|继续沟通)$/
@@ -15,10 +16,17 @@ const readable = (item: any) => item?.ref && !unreadable(item)
 const emptyText = /暂无(?:数据|简历|沟通|联系人)|没有(?:收到的简历|更多|符合)|暂时没有|已经到底|已到底|全部加载完/
 const profilePath = /\/(?:resume|geek|candidate|profile)(?:[/.]|$)/i
 const fields = new Map([
-  ['resumeid', 'resume'], ['resid', 'resume'], ['resumeno', 'resume'],
-  ['geekid', 'geek'], ['encryptgeekid', 'geek'], ['encgeekid', 'geek'],
+  ['resumeid', 'resume'], ['resid', 'resume'], ['resumeno', 'resume'], ['encoderesid', 'resume'],
+  ['userid', 'resume'], ['cuserid', 'resume'], ['candidateid', 'resume'],
+  ['geekid', 'geek'], ['encryptgeekid', 'geek'], ['encgeekid', 'geek'], ['encryptuid', 'geek'],
 ])
-const fieldKey = (key: string) => fields.get(key.replace(/[_-]/g, '').toLowerCase())
+const urlFields = new Map([
+  ['resumeid', 'resume'], ['resid', 'resume'], ['resumeno', 'resume'],
+  ['geekid', 'geek'], ['encryptgeekid', 'geek'], ['encgeekid', 'geek'], ['encryptuid', 'geek'],
+])
+const fieldKey = (key: string) => urlFields.get(key.replace(/[_-]/g, '').toLowerCase())
+const networkFieldKey = (key: string) => fields.get(key.replace(/[_-]/g, '').toLowerCase())
+const recordSignalKey = /(?:name|resume|chat|im|msg|age|work|degree|school|company|deliver|apply|job|time|active|expect|salary)/i
 const validId = (value: string) => /^[A-Za-z0-9_~-]{4,180}$/.test(value)
 const personRow = (item: any) => ['article', 'listitem', 'row', 'li'].includes(item.role)
 const recordText = (item: any) => normalized(item.context?.text || item.name)
@@ -27,7 +35,7 @@ const recordText = (item: any) => normalized(item.context?.text || item.name)
  * URL. A DOM widget ID and a display name never identify a platform person. */
 export function communicationIdentityTokens(platform: Platform, value: { href?: string; platformIdentity?: SourcingCandidate['platformIdentity'] }, pageUrl: string) {
   const tokens: string[] = []
-  if (value.platformIdentity) tokens.push(`resume:${value.platformIdentity.id}`)
+  if (value.platformIdentity) tokens.push(`${value.platformIdentity.kind}:${value.platformIdentity.id}`)
   if (value.href) try {
     const url = new URL(value.href, pageUrl)
     if (!(PLATFORMS[platform].origins as readonly string[]).includes(url.origin)) return tokens
@@ -122,19 +130,87 @@ export async function readCommunicationObservations(platform: Platform, page: an
   return result
 }
 
+/** 从当前标签页的通用 JSON 响应中提取候选人列表 ID，不依赖固定接口路径。 */
+export function extractNetworkCandidateObservations(
+  payload: unknown,
+  source: 'chat' | 'received_list',
+  listEvidence?: 'greeted' | 'resume_received',
+): { observations: CommunicationObservation[]; hasMore: boolean } {
+  const observations: CommunicationObservation[] = []
+  const seenKeys = new Set<string>()
+  let hasMore = false
+  let visited = 0
+
+  const collectRecordTokens = (record: Record<string, unknown>, depth = 0): { tokens: string[]; hasSignal: boolean } => {
+    const tokens: string[] = []
+    let hasSignal = false
+    for (const [key, raw] of Object.entries(record)) {
+      if (recordSignalKey.test(key)) hasSignal = true
+      if (typeof raw === 'string' || typeof raw === 'number') {
+        const value = String(raw).trim()
+        const kind = networkFieldKey(key)
+        if (kind && validId(value)) tokens.push(`${kind}:${value}`)
+      } else if (depth < 2 && raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const nested = collectRecordTokens(raw as Record<string, unknown>, depth + 1)
+        if (nested.hasSignal) hasSignal = true
+        tokens.push(...nested.tokens)
+      }
+    }
+    return { tokens: [...new Set(tokens)], hasSignal }
+  }
+
+  const walk = (node: unknown, depth: number) => {
+    if (!node || typeof node !== 'object' || depth > 6 || visited > 600) return
+    visited++
+    if (Array.isArray(node)) {
+      for (const entry of node) {
+        if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+          const { tokens, hasSignal } = collectRecordTokens(entry as Record<string, unknown>)
+          if (tokens.length && hasSignal) {
+            const signature = tokens.slice().sort().join('|')
+            if (!seenKeys.has(signature)) {
+              seenKeys.add(signature)
+              observations.push({
+                identityTokens: tokens,
+                source,
+                ref: 'network',
+                greeted: listEvidence === 'greeted',
+                resumeReceived: source === 'received_list' || listEvidence === 'resume_received',
+              })
+            }
+          }
+          walk(entry, depth + 1)
+        }
+      }
+      return
+    }
+    const obj = node as Record<string, unknown>
+    if (obj.hasMore === true || obj.has_more === true || obj.hasNext === true || obj.has_next === true) hasMore = true
+    for (const value of Object.values(obj)) {
+      if (value && typeof value === 'object') walk(value, depth + 1)
+    }
+  }
+
+  walk(payload, 0)
+  return { observations, hasMore }
+}
+
 /** Input allowlist for a status read: no messages, greetings, requests, file
  * downloads or platform business mutations can pass through this broker. */
-export function assertCommunicationRead(call: AgentBrowserCall, page: any) {
-  if (call.readOnly && ['browser_snapshot', 'browser_list_tabs', 'browser_inspect_element', 'browser_read_observation'].includes(call.name)) return
+export function assertCommunicationRead(call: AgentBrowserCall, page: any, grant?: { snapshotId: string; ref: string }) {
+  if (call.readOnly && ['browser_snapshot', 'browser_list_tabs', 'browser_inspect_element', 'browser_read_observation', 'browser_network_requests', 'browser_network_response'].includes(call.name)) return
   if (call.readOnly && call.name === 'browser_wait' && call.args.condition?.type === 'dom_quiet') return
   if (['browser_navigate', 'browser_scroll', 'browser_open_tab', 'browser_close_tab'].includes(call.name) && call.purpose !== 'business_write') return
   if (call.name === 'browser_click' && call.purpose !== 'business_write') {
+    if (grant && call.args.snapshotId === grant.snapshotId && call.args.ref === grant.ref) return
     const item = page?.items?.find((item: any) => item.ref === call.args.ref)
     const platform = (Object.keys(PLATFORMS) as Platform[]).find(key => {
       try { return (PLATFORMS[key].origins as readonly string[]).includes(new URL(page?.url).origin) } catch { return false }
     })
-    const filters = platform && platformDefinition(platform).communication?.filters
+    const communication = platform && platformDefinition(platform).communication
+    const filters = communication?.filters
     if (item && readable(item) && (/^(?:全部|全部沟通|我发起的|我发起|有简历|已收简历|收到简历|下一页)$/.test(normalized(item.name))
+      || communication?.filterTriggers?.includes(normalized(item.name))
       || Object.values(filters || {}).some(names => names?.includes(normalized(item.name))))) return
   }
   throw new Error('COMMUNICATION_SYNC_READ_ONLY: 状态同步只能读取和切换列表，不能发送或索要简历')
@@ -148,13 +224,17 @@ async function selectedFilter(broker: AgentBrowserTools, page: any, item: any, s
 }
 
 export async function syncPlatformCommunication(broker: AgentBrowserTools, platform: Platform, candidates: SourcingCandidate[],
-  store: Store, signal: AbortSignal): Promise<CommunicationSyncResult['platforms'][number] & { updated: number }> {
+  store: Store, signal: AbortSignal, assist?: SyncPageAssistant): Promise<CommunicationSyncResult['platforms'][number] & { updated: number }> {
   const targets = candidates.filter(candidate => candidate.platform === platform)
-  const targetTokens = new Map<SourcingCandidate, Set<string>>(targets.map(target => [target,
-    new Set(communicationIdentityTokens(platform, { href: target.profileUrl, platformIdentity: target.platformIdentity }, PLATFORMS[platform].url))]))
-  const unidentified = [...targetTokens.values()].filter(tokens => !tokens.size).length
+  const targetTokens = new Map<SourcingCandidate, Set<string>>(targets.map(target => {
+    const tokens = communicationIdentityTokens(platform, { href: target.profileUrl, platformIdentity: target.platformIdentity }, PLATFORMS[platform].url)
+    if (!tokens.length && target.sourceUrl) tokens.push(...communicationIdentityTokens(platform, { href: target.sourceUrl }, PLATFORMS[platform].url))
+    return [target, new Set(tokens)]
+  }))
+  const unidentifiedTargets = targets.filter(target => !(targetTokens.get(target)?.size))
+  const unidentified = unidentifiedTargets.length
   const facts = new Map(targets.map(target => [candidateContactKeys(target)[0]!, { greeted: target.communication === 'recorded', resumeReceived: !!target.resumeReceived }]))
-  const matched = new Set<string>(), updated = new Set<string>(), scanned = new Set<string>(); let sourceCount = 0, partial = false
+  const matched = new Set<string>(), updated = new Set<string>(), scanned = new Set<string>(); let sourceCount = 0, partial = false, aiMatchedUnidentified = false
   // A sync click must observe the platform even when all saved facts are true.
   const complete = () => sourceCount > 0 && [...facts.values()].every(row => row.resumeReceived)
   const communication = platformDefinition(platform).communication
@@ -166,11 +246,138 @@ export async function syncPlatformCommunication(broker: AgentBrowserTools, platf
   if (existing.length > 1 && existing.filter((tab: any) => tab.active).length !== 1) throw new Error('COMMUNICATION_SYNC_TAB_AMBIGUOUS: 请保留一个目标平台页面或切到需要同步的页面')
   let tab = existing.find((tab: any) => tab.active) ?? existing[0], created = false
   const restoreUrl = tab?.url
-  let navigationUnknown = false, restoreFailed = false, loginRequired = false
+  let navigationUnknown = false, restoreFailed = false, loginRequired = false, humanNotice = ''
+  let grant: { snapshotId: string; ref: string } | undefined
+  if (assist) broker.setBeforeCall(async call => { assertCommunicationRead(call, broker.currentPage(), grant) })
   const execute = async (name: string, args: Record<string, unknown>) => broker.tools.find(tool => tool.name === name)!.execute(args, signal)
+  const hasNetworkTools = broker.tools.some(tool => tool.name === 'browser_network_requests')
+    && broker.tools.some(tool => tool.name === 'browser_network_response')
+  const allowedOrigins = new Set<string>([...PLATFORMS[platform].origins, ...(communication.apiOrigins ?? [])])
+  const settleDom = async () => {
+    if (broker.tools.some(tool => tool.name === 'browser_wait')) {
+      await execute('browser_wait', { tabId: tab.tabId, condition: { type: 'dom_quiet', quietMs: 500, timeoutMs: 3000 } })
+    }
+  }
+  const listNetworkRequests = async (): Promise<any[]> => {
+    if (!hasNetworkTools) return []
+    try { return ((await execute('browser_network_requests', { tabId: tab.tabId })) as any)?.requests ?? [] }
+    catch (error) { signal.throwIfAborted(); return [] }
+  }
+  const readNetworkObservations = async (
+    source: 'chat' | 'received_list',
+    listEvidence: 'greeted' | 'resume_received' | undefined,
+    beforeRefs?: Set<string>,
+  ): Promise<{ observations: CommunicationObservation[]; hasMore: boolean; confirmedList: boolean }> => {
+    if (!hasNetworkTools) return { observations: [], hasMore: false, confirmedList: false }
+    const isAllowedJson = (row: any) => {
+      try { return allowedOrigins.has(new URL(String(row?.url ?? '')).origin) } catch { return false }
+    }
+    const deadline = Date.now() + 2500
+    let requests = await listNetworkRequests()
+    while (Date.now() < deadline) {
+      const relevant = requests.filter(r => isAllowedJson(r) && (!beforeRefs?.size || !beforeRefs.has(r.responseRef)))
+      if (relevant.some(r => r.finished === false)) {
+        await delay(200, undefined, { signal })
+        requests = await listNetworkRequests()
+        continue
+      }
+      if (relevant.some(r => r.status === 200 && r.finished && !r.failed && /json/i.test(String(r.mimeType ?? '')))) break
+      if (!beforeRefs?.size) break
+      await delay(200, undefined, { signal })
+      requests = await listNetworkRequests()
+    }
+    const finishedJson = requests.filter(r => isAllowedJson(r) && r.status === 200 && r.finished && !r.failed && /json/i.test(String(r.mimeType ?? '')))
+    const fresh = beforeRefs?.size ? finishedJson.filter(r => !beforeRefs.has(r.responseRef)) : finishedJson
+    const merged: CommunicationObservation[] = []
+    const seen = new Set<string>()
+    let hasMore = false, confirmedList = false
+    const readRows = async (rows: any[]) => {
+      for (const row of rows) {
+        try {
+          const res: any = await execute('browser_network_response', { tabId: tab.tabId, responseRef: row.responseRef, maxBytes: 1048576 })
+          const custom = communication.extractNetwork?.(String(row.url ?? ''), res?.data)
+          if (custom) {
+            confirmedList = true
+            if (custom.hasMore) hasMore = true
+            for (const entry of custom.items) {
+              const key = entry.identityTokens.slice().sort().join('|')
+              if (!key || seen.has(key)) continue
+              seen.add(key)
+              merged.push({
+                identityTokens: entry.identityTokens,
+                source,
+                ref: 'network',
+                greeted: listEvidence === 'greeted',
+                resumeReceived: source === 'received_list' || listEvidence === 'resume_received',
+              })
+            }
+            continue
+          }
+          const extracted = extractNetworkCandidateObservations(res?.data, source, listEvidence)
+          if (extracted.hasMore) hasMore = true
+          for (const obs of extracted.observations) {
+            const key = obs.identityTokens.slice().sort().join('|')
+            if (!seen.has(key)) { seen.add(key); merged.push(obs) }
+          }
+        } catch (error) { signal.throwIfAborted() }
+      }
+    }
+    await readRows(fresh.slice(-8).reverse())
+    return { observations: merged, hasMore, confirmedList }
+  }
+  const recordVerifiedTarget = async (
+    target: SourcingCandidate,
+    receipt: { greeted: boolean; resumeReceived: boolean; source: 'chat' | 'received_list' },
+  ) => {
+    if (!receipt.greeted && !receipt.resumeReceived) return
+    if (await saveCandidateContact(store, target, receipt)) updated.add(candidateContactKeys(target)[0]!)
+    const key = candidateContactKeys(target)[0]!
+    matched.add(key)
+    const state = facts.get(key)!
+    state.greeted ||= receipt.greeted; state.resumeReceived ||= receipt.resumeReceived
+  }
+  const applyObservations = async (observations: CommunicationObservation[]) => {
+    for (const observation of observations) {
+      for (const token of observation.identityTokens) if (!token.startsWith('url:')) scanned.add(token)
+      const matches = targets.filter(target => observation.identityTokens.some(token => targetTokens.get(target)!.has(token)))
+      // An observation exposing conflicting IDs is ambiguous, even when
+      // two candidates have the same display name or profile text.
+      const identities = new Set(matches.map(target => [...targetTokens.get(target)!].sort().join('|')))
+      if (!matches.length || identities.size !== 1 || !observation.greeted && !observation.resumeReceived) continue
+      for (const target of matches) await recordVerifiedTarget(target, observation)
+    }
+  }
+  const snapshotDom = async () => {
+    await execute('browser_snapshot', { tabId: tab.tabId, format: 'dom', viewportOnly: true })
+    const current = broker.currentPage()
+    assertPlatformPageLogin(current, platform, '同步平台简历')
+    return current
+  }
+  const runAssist = async (goal: string, expectedFilters?: readonly string[], isReady?: (p: any) => Promise<boolean> | boolean) => {
+    if (!assist) return { status: 'unresolved' as const, reason: '', page: broker.currentPage() }
+    return assistSyncPageNavigation({
+      assistant: assist,
+      platformLabel: PLATFORMS[platform].label,
+      goal,
+      expectedFilters,
+      guidance: platformDefinition(platform).receivedResumes?.guidance,
+      snapshot: snapshotDom,
+      click: async (p, ref) => {
+        grant = { snapshotId: p.snapshotId, ref }
+        try {
+          await execute('browser_click', { tabId: p.tabId, snapshotId: p.snapshotId, ref, purpose: 'navigation' })
+          await settleDom()
+        }
+        finally { grant = undefined }
+      },
+      isReady,
+      signal,
+    })
+  }
   try {
     if (tab && platformPageNeedsLogin(tab)) assertPlatformPageLogin(tab, platform, '同步平台简历')
     if (!tab) { const opened: any = await execute('browser_open_tab', { url: entries[0] }); tab = { tabId: opened.tabId }; created = true }
+    if (hasNetworkTools) await listNetworkRequests()
     for (const entry of entries) {
       if (complete()) break
       await execute('browser_navigate', { tabId: tab.tabId, url: entry })
@@ -186,7 +393,20 @@ export async function syncPlatformCommunication(broker: AgentBrowserTools, platf
         if (communicationScope(page, platform) && (hasRecords || filtersSettled && emptyText.test(page.text ?? ''))) { listReady = true; break }
         if (attempt < 19) await delay(200, undefined, { signal })
       }
-      const source = communicationScope(page, platform)
+      let source = communicationScope(page, platform)
+      if ((!source || !listReady) && assist) {
+        const assisted = await runAssist(
+          `关闭遮挡${PLATFORMS[platform].label}页面的广告、推广、引导或通知浮窗，使沟通/已收简历列表可读`,
+          undefined,
+          p => !!communicationScope(p, platform),
+        )
+        if (assisted.status === 'need_human') { humanNotice = assisted.reason; partial = true; break }
+        if (assisted.status === 'ready') {
+          page = assisted.page
+          source = communicationScope(page, platform)
+          listReady = !!source
+        }
+      }
       if (!source || !listReady) { partial = true; continue }
       sourceCount++
       // This action synchronizes received resumes: select the platform's
@@ -197,11 +417,36 @@ export async function syncPlatformCommunication(broker: AgentBrowserTools, platf
         const filterNames = communication.filters?.[view]
           ?? (view === 'resume_received' ? ['有简历', '已收简历', '收到简历'] : [])
         if (view !== 'all' && !filterNames.length) continue
+        const beforeNetwork = hasNetworkTools ? new Set((await listNetworkRequests()).map((r: any) => r.responseRef)) : undefined
+        let filterClicked = false
         if (filterNames.length) {
-          const filters = page.items.filter((item: any) => readable(item) && filterNames.includes(normalized(item.name))
-            && !page.items.some((parent: any) => parent !== item && readable(parent) && normalized(parent.name) === normalized(item.name) && within(page, item, parent)))
-          if (filters.length !== 1) { partial = true; if (view !== 'all') continue }
-          else {
+          const findFilters = (snapshot: any) => snapshot.items.filter((item: any) => readable(item) && filterNames.includes(normalized(item.name))
+            && !snapshot.items.some((parent: any) => parent !== item && readable(parent) && normalized(parent.name) === normalized(item.name) && within(snapshot, item, parent)))
+          let filters = findFilters(page)
+          if (filters.length !== 1 && communication.filterTriggers?.length) {
+            const triggers = page.items.filter((item: any) => readable(item) && communication.filterTriggers!.includes(normalized(item.name))
+              && !page.items.some((parent: any) => parent !== item && readable(parent) && normalized(parent.name) === normalized(item.name) && within(page, item, parent)))
+            if (triggers.length === 1) {
+              await execute('browser_click', { tabId: page.tabId, snapshotId: page.snapshotId, ref: triggers[0].ref, purpose: 'navigation' })
+              await execute('browser_snapshot', { tabId: page.tabId, format: 'dom', viewportOnly: true })
+              page = broker.currentPage()
+              filters = findFilters(page)
+            }
+          }
+          if (filters.length !== 1) {
+            if (view !== 'all' && assist) {
+              const assisted = await runAssist(
+                `关闭遮挡页面的干扰浮窗，并切换到${PLATFORMS[platform].label}的已收简历筛选视图（如「${filterNames.join(' / ')}」或同义标签）`,
+                filterNames,
+              )
+              if (assisted.status === 'need_human') { humanNotice = assisted.reason; partial = true; break }
+              if (assisted.status !== 'ready') { partial = true; continue }
+              if (assisted.steps > 0) filterClicked = true
+              page = assisted.page
+            } else {
+              partial = true; if (view !== 'all') continue
+            }
+          } else {
             let control = filters[0]
             if (!await selectedFilter(broker, page, control, signal)) {
               // During Liepin's initial layout the filter is above its final
@@ -218,6 +463,7 @@ export async function syncPlatformCommunication(broker: AgentBrowserTools, platf
               }
               if (statesOf(control).includes('occluded')) { partial = true; continue }
               if (!statesOf(control).some(state => ['selected', 'checked', 'current'].includes(state))) {
+                filterClicked = true
                 try { await execute('browser_click', { tabId: page.tabId, snapshotId: page.snapshotId, ref: control.ref, purpose: 'navigation' }) }
                 catch (error) {
                   if (!/^(?:Error: )?(?:McpError: )?(?:PAGE_CHANGED|SNAPSHOT_EXPIRED|ELEMENT_NOT_FOUND)\b/.test(String(error))) throw error
@@ -234,17 +480,41 @@ export async function syncPlatformCommunication(broker: AgentBrowserTools, platf
                   }
                 }
               }
+              await settleDom()
               await execute('browser_snapshot', { tabId: page.tabId, format: 'dom', viewportOnly: true })
             }
             page = broker.currentPage()
             const fresh = page.items.filter((item: any) => readable(item) && normalized(item.name) === normalized(filters[0].name))
             let selected = false
             for (const item of fresh) if (await selectedFilter(broker, page, item, signal)) { selected = true; break }
-            if (view !== 'all' && !selected) { partial = true; continue }
+            if (view !== 'all' && !selected) {
+              if (assist) {
+                const assisted = await runAssist(
+                  `确认并切换到${PLATFORMS[platform].label}的已收简历筛选视图（如「${filterNames.join(' / ')}」），若有干扰弹窗请先关闭`,
+                  filterNames,
+                )
+                if (assisted.status === 'need_human') { humanNotice = assisted.reason; partial = true; break }
+                if (assisted.status !== 'ready') { partial = true; continue }
+                if (assisted.steps > 0) filterClicked = true
+                page = assisted.page
+              } else {
+                partial = true; continue
+              }
+            }
+          }
+        }
+        let networkRead = false, networkHasMore = false
+        if (hasNetworkTools) {
+          const networkResult = await readNetworkObservations(source, view === 'all' ? undefined : view, filterClicked ? beforeNetwork : undefined)
+          if (networkResult.observations.length || networkResult.confirmedList) {
+            networkRead = true
+            networkHasMore = networkResult.hasMore
+            if (networkResult.observations.length) await applyObservations(networkResult.observations)
+            if (networkResult.hasMore && !complete()) partial = true
           }
         }
         let previous = '', repeats = 0
-        for (let screen = 0; screen < 12; screen++) {
+        for (let screen = 0; !(networkRead && !networkHasMore && (!unidentified || !assist?.matchCandidates) && complete()) && screen < 12; screen++) {
           page = broker.currentPage()
           assertPlatformPageLogin(page, platform, '同步平台简历')
           if (!communicationScope(page, platform)) { partial = true; break }
@@ -256,22 +526,57 @@ export async function syncPlatformCommunication(broker: AgentBrowserTools, platf
             page = broker.currentPage()
             observations = await readCommunicationObservations(platform, page, broker, targets, signal, view === 'all' ? undefined : view)
           }
-          for (const observation of observations) {
-            for (const token of observation.identityTokens) if (!token.startsWith('url:')) scanned.add(token)
-            const matches = targets.filter(target => observation.identityTokens.some(token => targetTokens.get(target)!.has(token)))
-            // An observation exposing conflicting IDs is ambiguous, even when
-            // two candidates have the same display name or profile text.
-            const identities = new Set(matches.map(target => [...targetTokens.get(target)!].sort().join('|')))
-            if (!matches.length || identities.size !== 1 || !observation.greeted && !observation.resumeReceived) continue
-            for (const target of matches) {
-              if (await saveCandidateContact(store, target, observation)) updated.add(candidateContactKeys(target)[0]!)
-              const key = candidateContactKeys(target)[0]!
-              matched.add(key)
-              const state = facts.get(key)!
-              state.greeted ||= observation.greeted; state.resumeReceived ||= observation.resumeReceived
+          await applyObservations(observations)
+          const fullAiFallback = !observations.length && !networkRead
+          const aiCandidates = fullAiFallback
+            ? targets
+            : unidentifiedTargets.filter(target => !facts.get(candidateContactKeys(target)[0]!)?.resumeReceived)
+          if (screen === 0 && assist?.matchCandidates && aiCandidates.length) {
+            const nameCounts = new Map<string, number>()
+            for (const t of targets) {
+              const key = normalized(t.name)
+              nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1)
+            }
+            const aiMatch = await assist.matchCandidates({
+              platformLabel: PLATFORMS[platform].label,
+              view: view === 'all' ? 'received_list' : view,
+              page,
+              candidates: aiCandidates.map((t, index) => ({
+                index,
+                name: t.name,
+                summary: [t.listProfile?.work, t.listProfile?.education, t.listProfile?.expectation].filter(Boolean).join(' | ').slice(0, 200),
+              })),
+            }, signal)
+            const pageCorpus = normalized([page.text ?? '', ...(page.items ?? []).map((item: any) => [item.name, item.context?.text].filter(Boolean).join(' '))].join(' '))
+            const maskedName = /(?:先生|女士|同学)$/
+            for (const row of aiMatch.matches) {
+              const target = aiCandidates[row.candidateIndex]
+              if (!target) continue
+              const evidence = normalized(row.evidence)
+              const targetName = normalized(target.name)
+              if (!evidence || !pageCorpus.includes(evidence) || !evidence.includes(targetName)) continue
+              const profileParts = [
+                target.listProfile?.work,
+                target.listProfile?.education,
+                target.listProfile?.expectation,
+                ...(target.fields ?? []).map(f => f.value),
+              ].filter(Boolean).join(' ').split(/[\s|·•,，/]+/).filter(p => p.length >= 2)
+              if ((nameCounts.get(targetName) ?? 0) > 1 || maskedName.test(targetName) && profileParts.length > 0) {
+                if (!profileParts.some(part => evidence.includes(normalized(part)))) continue
+              }
+              await recordVerifiedTarget(target, {
+                source,
+                greeted: view !== 'all' && (view as string) === 'greeted',
+                resumeReceived: source === 'received_list' || view === 'resume_received',
+              })
+            }
+            aiMatchedUnidentified = true
+            if (fullAiFallback) {
+              for (let i = 0; i < aiMatch.visibleCount && scanned.size < aiMatch.visibleCount; i++) scanned.add(`page_row:${i}`)
+              break
             }
           }
-          if (complete() || !observations.length && emptyText.test(page.text ?? '')) break
+          if (complete() || networkRead && !networkHasMore || !observations.length && (networkRead || emptyText.test(page.text ?? ''))) break
           const signature = hash(observations.map(row => row.identityTokens.slice().sort()).sort())
           repeats = signature === previous ? repeats + 1 : 0; previous = signature
           if (repeats >= 1 || !observations.length) { partial = true; break }
@@ -299,12 +604,14 @@ export async function syncPlatformCommunication(broker: AgentBrowserTools, platf
       } catch { restoreFailed = true }
     }
   }
+  const remainingUnidentified = aiMatchedUnidentified ? 0 : unidentified
   const incomplete = partial && !complete()
-  const detail = !sourceCount ? '未能读取平台沟通或已收简历列表，请确认已登录后重试'
+  const detail = humanNotice ? `${humanNotice}；完成后请手动再次点击“同步平台简历”`
+    : !sourceCount ? '未能读取平台沟通或已收简历列表，请确认已登录后重试'
     : loginRequired ? '平台需要登录或验证，页面已保留；完成后请手动再次点击“同步平台简历”'
-    : unidentified ? `已读取平台列表，${unidentified} 位历史候选人的身份信息不完整，暂时无法可靠关联，已有状态保留`
+    : remainingUnidentified ? `已读取平台列表，${remainingUnidentified} 位历史候选人的身份信息不完整，暂时无法可靠关联，已有状态保留`
     : incomplete ? '已同步可匹配记录；列表尚未读取完整，未匹配人选保持原状态' : '已同步平台可匹配记录'
-  return { platform, matched: matched.size, updated: updated.size, scanned: scanned.size, unidentified,
-    status: !sourceCount ? 'failed' : incomplete || unidentified || restoreFailed || loginRequired ? 'partial' : 'completed',
+  return { platform, matched: matched.size, updated: updated.size, scanned: scanned.size, unidentified: remainingUnidentified,
+    status: !sourceCount && !humanNotice ? 'failed' : humanNotice || incomplete || remainingUnidentified || restoreFailed || loginRequired ? 'partial' : 'completed',
     detail: detail + (restoreFailed ? '；页面未能自动恢复，请手动返回' : '') }
 }

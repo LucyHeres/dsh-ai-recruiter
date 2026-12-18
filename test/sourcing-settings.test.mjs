@@ -21,8 +21,8 @@ const settings = { supplement: '有软件销售经验优先', jobDescription: '�
 const round = (id, jobId, createdAt, extra = {}) => ({ id, jobId, createdAt, kind: 'talent_sourcing',
   ...settings, autoGreet: false, candidates: [], results: [], status: 'completed', ...extra })
 
-test('new settings default to 80 points while historical executions retain their original threshold', () => {
-  assert.equal(defaultSourcingSettings().minimumScore, 80)
+test('new settings default to 4.0 stars (74 points) while historical executions retain their original threshold', () => {
+  assert.equal(defaultSourcingSettings().minimumScore, 74)
   assert.equal(defaultSourcingSettings().autoGreet, true)
   assert.equal(sourcingMinimumScore({}), 60)
   assert.equal(sourcingMinimumScore({ minimumScore: 60 }), 60)
@@ -78,13 +78,13 @@ test('rapid patches serialize and a concurrent read waits for all earlier edits'
   assert.deepEqual(await read, { ...defaultSourcingSettings(), limit: 3, minimumScore: 0, supplement: '最后一版', autoGreet: true })
 }))
 
-test('per-platform targets save up to 100 and invalid edits preserve the last saved settings', async () => fixture(async store => {
-  for (const limit of [1, 51, 100]) {
+test('per-platform targets save up to 200 and invalid edits preserve the last saved settings', async () => fixture(async store => {
+  for (const limit of [1, 51, 100, 200]) {
     await saveSourcingSettings(store, 'sales', { limit })
     assert.equal((await readSourcingSettings(store, 'sales')).limit, limit)
   }
   await saveSourcingSettings(store, 'sales', settings)
-  for (const invalid of [{ limit: 0 }, { limit: 101 }, { limit: 1.5 }, { minimumScore: -1 }, { minimumScore: 101 },
+  for (const invalid of [{ limit: 0 }, { limit: 201 }, { limit: 1.5 }, { minimumScore: -1 }, { minimumScore: 101 },
     { minimumScore: NaN }, { minimumScore: 6.5 }, { autoGreet: 'false' }, { platforms: ['unknown'] },
     { supplement: 'a'.repeat(4001) }, { jobDescription: 'a'.repeat(20001) }, { jobDescription: null }, { candidates: [] }]) {
     await assert.rejects(saveSourcingSettings(store, 'sales', invalid))

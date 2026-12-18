@@ -63,7 +63,7 @@ export function sourcingResults(jobs: SourcingJob[], jobId: string, roundId: str
     seen.add(candidate.key); return true
   }).map(candidate => ({
     minimumScore: sourcingMinimumScore(job), key: candidate.key, resultKey: `${job.id}:${candidate.key}`, roundId: job.id, roundNumber: roundNumbers.get(job.id)!, roundCreatedAt: job.createdAt,
-    name: candidate.name, platform: candidate.platform, fields: candidate.fields,
+    name: candidate.name, platform: candidate.platform, ...(candidate.sourceTab ? { sourceTab: candidate.sourceTab } : {}), fields: candidate.fields,
     listProfile: displayListProfile(candidate),
     score: candidate.score, coverage: candidate.coverage, ...(candidate.scoring ? { scoring: candidate.scoring } : {}),
     collectedAt: candidate.collectedAt, communication: candidateCommunication(candidate, communications), ...candidateResumeReceipt(candidate, contacts), resumeAttachments: candidateAttachments(candidate, jobId, attachments),

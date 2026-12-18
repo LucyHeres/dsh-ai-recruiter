@@ -51,3 +51,12 @@ test('BOSS full-card text identity excludes trailing contact state and retains e
  assert.notEqual(bossCandidateTextIdentity(body.replace('1年经验','3年经验')+' 打招呼').canonical,before.canonical)
  assert.equal(bossCandidateTextIdentity(body+' 负责打招呼和继续沟通模块开发').canonical,body+' 负责打招呼和继续沟通模块开发')
 })
+
+test('readCandidate strips BOSS activity badges such as 今日活跃 without eating real names or 在线教育', async () => {
+ const { readCandidate } = await import('../lib/lib/candidate-entry.js')
+ for (const badge of ['今日活跃', '3日内活跃', '本月活跃', '24小时内活跃', '昨日活跃', '在线', '2周内活跃', '3个月内活跃', '刚才活跃']) {
+  const res = readCandidate(`张凌 ${badge} 28岁 5年经验 本科 期望 北京 产品经理 在线教育`, 'button')
+  assert.equal(res.candidate?.name, '张凌', `badge=${badge}`)
+  assert.match(res.candidate?.identity ?? '', /在线教育/, `badge=${badge}`)
+ }
+})

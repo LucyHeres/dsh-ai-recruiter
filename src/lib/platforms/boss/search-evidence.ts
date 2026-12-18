@@ -5,15 +5,13 @@ import type { GreetingJob } from '../../../shared/workbench.js'
 import { StandardSearchEvidence } from '../types.js'
 
 const documentPath = '/web/frame/recommend'
-/** 推荐文档顶部只显示一行「职位名 _ 城市 薪资」，不是可选择的控件。
- *  候选人卡片的期望职位同样可能出现职位名，因此只接受以职位名开头且
- *  带标题分隔符的短文本。 */
-const titleSeparator = /^(?:$|[\s_·|｜/\\-—–])/
 const candidateText = /\d{2}\s*岁|期望|优势|打招呼|工作经历|项目经历|最近关注/
-const matchesTitle = (title: unknown, name: unknown) => {
-  const value = normalized(title), target = normalized(name)
-  if (!target || value.split(/\s_\s/).length > 2 || !value.startsWith(target) || !titleSeparator.test(value.slice(target.length)) || candidateText.test(value)) return false
-  return true
+// 只拆分 BOSS 的「职位名 _ 城市 薪资」。斜杠、空格等可能属于职位名本身。
+function positionTitleName(value: unknown): string | undefined {
+  const title = normalized(value)
+  if (title.length > 140 || candidateText.test(title)) return undefined
+  const parts = title.split(' _ ')
+  return parts.length === 2 && parts[1] ? parts[0] : undefined
 }
 /** 职位 tab/按钮走通用选中核验，不能当作推荐文档顶部的静态标题。 */
 const controlRoles = new Set(['tab', 'option', 'menuitem', 'menuitemradio', 'menuitemcheckbox', 'radio', 'checkbox', 'treeitem', 'switch', 'button', 'combobox', 'listbox', 'link', 'textbox', 'searchbox', 'slider', 'spinbutton'])
@@ -45,23 +43,29 @@ export function isBossRecommendationDocument(page: any): boolean {
   try { return new URL(bossDocumentUrl(page)).pathname.replace(/\/$/, '') === documentPath } catch { return false }
 }
 
-/** 文档级职位标题的唯一可读节点；嵌套的重复文本只保留最外层。 */
-export function bossDocumentTitle(page: any, names: readonly string[]): any | undefined {
-  const items = (page?.items ?? []).filter((item: any) => item?.ref && textNode(item) && !inMenu(page, item) && readableTitle(page, item) && positionControl(page, item)
-    && (!item.bounds || item.bounds.width > 0 && item.bounds.height > 0)
-    && names.some(name => matchesTitle(item.name, name)))
-  const distinct = distinctPositionControls(page, items)
-  return distinct.length === 1 ? distinct[0] : undefined
+// 下拉入口、初筛和发送前核验共用同一组顶部标题。候选人卡片可能是普通 div，
+// 仅靠角色无法排除其中的同名文本。无坐标的快照仍须有完整的职位标题格式。
+function documentTitles(page: any): any[] {
+  const items = (page?.items ?? []).filter((item: any) => {
+    if (!item?.ref || !textNode(item) || !positionTitleName(item.name)) return false
+    if (item.bounds) {
+      const { width, height, y } = item.bounds
+      if (width <= 0 || height <= 0 || height > 80 || y > 120 || y + height <= 0) return false
+    }
+    return !inMenu(page, item) && readableTitle(page, item) && positionControl(page, item)
+  })
+  return distinctPositionControls(page, items)
 }
 
-/** 当前职位可能与目标职位不同。只把唯一的顶部职位标题作为下拉入口；
- *  发送职位证明仍必须使用 bossDocumentTitle 的目标名称与 jobid 双重核验。 */
+export function bossDocumentTitle(page: any, names: readonly string[]): any | undefined {
+  const title = bossDocumentSelector(page)
+  return title && names.some(name => normalized(name) === positionTitleName(title.name)) ? title : undefined
+}
+
+/** 当前职位可能与目标职位不同。只把唯一的顶部职位标题作为下拉入口。 */
 export function bossDocumentSelector(page: any): any | undefined {
-  const names = (page.items ?? []).filter((item: any) => {
-    const name = normalized(item.name)
-    return name.length <= 140 && /\s_\s/.test(name) && !candidateText.test(name)
-  }).map((item: any) => normalized(item.name).split(/\s_\s/)[0])
-  return bossDocumentTitle(page, names)
+  const titles = documentTitles(page)
+  return titles.length === 1 ? titles[0] : undefined
 }
 
 /** Real BOSS dropdowns use ul/li with "职位 _ 城市 薪资", without ARIA expanded/option.
@@ -76,12 +80,12 @@ export function bossPositionMenu(page: any): { selector: any; options: any[] } |
   if (lists.length !== 1) return undefined
   const options = (page.items ?? []).filter((item: any) => ['li', 'listitem', 'option', 'menuitem'].includes(item.role)
     && item.parentRef === lists[0].ref && readableTitle(page, item) && positionControl(page, item)
-    && normalized(item.name).split(/\s_\s/).length === 2 && !candidateText.test(normalized(item.name)))
+    && positionTitleName(item.name))
   return { selector, options }
 }
 
 export function bossPositionChoices(page: any, names: readonly string[]): any[] {
-  return (bossPositionMenu(page)?.options ?? []).filter(item => names.filter(name => normalized(name) === normalized(item.name).split(/\s_\s/)[0]).length === 1)
+  return (bossPositionMenu(page)?.options ?? []).filter(item => names.filter(name => normalized(name) === positionTitleName(item.name)).length === 1)
 }
 
 /** BOSS 推荐文档以 URL jobid 确定发送职位；页面标题用于核对没有跳错文档。
@@ -93,7 +97,16 @@ export function verifyBossDocumentPosition(page: any, job: Pick<GreetingJob, 'jo
   if (!evidence?.ref) return { ok: false, error: '缺少推荐文档职位标题引用' }
   let item: any
   try { item = readableIdentityRef(page, evidence.ref) } catch { return undefined }
-  if (!textNode(item) || !targets.some(target => matchesTitle(item.name, target.name))) return undefined
+  if (!textNode(item)) return undefined
+  if (inMenu(page, item)) return { ok: false, error: '下拉选项不是当前已选职位' }
+  const titles = documentTitles(page)
+  if (titles.length !== 1) return { ok: false, error: `推荐文档有 ${titles.length} 个职位标题控件，无法确定发送职位` }
+  const title = titles[0], name = positionTitleName(title.name)
+  if (!samePositionComponent(page, title, item) || (positionTitleName(item.name) ?? normalized(item.name)) !== name) {
+    return { ok: false, error: '所引元素不是推荐页顶部的当前职位标题' }
+  }
+  const matching = targets.filter(target => normalized(target.name) === name)
+  if (!matching.length) return { ok: false, error: '推荐页顶部职位与目标职位名称不一致' }
   const text = itemText(item), quote = normalized(evidence.quote ?? text)
   if (!quote || !text.includes(quote)) return { ok: false, error: 'position.quote 未在推荐文档职位标题中逐字出现' }
   const known = targets.filter(target => target.id)
@@ -103,15 +116,13 @@ export function verifyBossDocumentPosition(page: any, job: Pick<GreetingJob, 'jo
   const identified = known.filter(target => ids.includes(target.id))
   if (known.length && !identified.length) return { ok: false, error: '推荐文档 URL 未包含目标平台职位 ID，无法确认发送职位' }
   if (identified.length > 1) return { ok: false, error: '推荐文档 URL 同时包含多个目标平台职位 ID' }
-  if (inMenu(page, item)) return { ok: false, error: '下拉选项不是当前已选职位' }
-  const claimants = (page.items ?? []).filter((row: any) => row?.ref && textNode(row) && !inMenu(page, row) && readableTitle(page, row) && positionControl(page, row)
-    && (!row.bounds || row.bounds.width > 0 && row.bounds.height > 0)
-    && targets.some(target => matchesTitle(row.name, target.name)))
-  const distinct = distinctPositionControls(page, claimants)
-  if (distinct.length !== 1 || !samePositionComponent(page, distinct[0], item)) {
-    return { ok: false, error: `推荐文档有 ${distinct.length} 个职位标题控件，无法确定发送职位` }
+  if (identified.length && !matching.includes(identified[0])) {
+    return { ok: false, error: '推荐文档 URL 的职位 ID 与顶部职位名称不对应' }
   }
   const platformJobId = identified[0]?.id
+  if (evidence.platformJobId && evidence.platformJobId !== platformJobId) {
+    return { ok: false, error: '所传职位 ID 与推荐页当前职位不一致' }
+  }
   return { ok: true, verification: { ref: evidence.ref, quote, ...(platformJobId ? { platformJobId } : {}),
     level: platformJobId ? 'exact' : 'degraded',
     reason: platformJobId ? '推荐文档 URL jobid 与页面显示职位一致' : '推荐文档职位标题唯一；URL 未暴露可核对的业务 ID' } }

@@ -47,3 +47,17 @@ test('the real liepin received-resume selector verifies from its container when 
     assert.equal(selectedResumePosition(page, 'python开发工程师'), undefined, '不匹配的职位不能通过')
   }
 })
+
+test('job51 nested DOM 全部职位 and semantic StaticText 全部职位 both verify cleanly', () => {
+  const dom = { items: [
+    { ref: 'ref_140', role: 'div', name: '全部职位', states: ['enabled'] },
+    { ref: 'ref_141', role: 'div', name: '全部职位', parentRef: 'ref_140', states: ['enabled'] },
+  ] }
+  const semantic = { items: [
+    { ref: 'e60', role: 'StaticText', name: '全部职位', states: [] },
+  ] }
+  assert.equal(selectedResumePosition(dom, '全部职位')?.ref, 'ref_140')
+  assert.equal(selectedResumePosition(semantic, '全部职位')?.ref, 'e60')
+  assert.equal(selectedResumePosition(semantic, '全部职位', 'e60')?.ref, 'e60')
+  assert.equal(selectedResumePosition(dom, '其他职位'), undefined)
+})

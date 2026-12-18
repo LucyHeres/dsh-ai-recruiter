@@ -13,6 +13,7 @@ import { liepinDefinition } from './definition.js'
 import { assertPlatformPageLogin, isPlatformLoginRequired, isPlatformRiskControl, platformPageNeedsLogin } from '../../platform-login.js'
 import { PLATFORMS } from '../../../shared/workbench.js'
 import { readCapturedFile, type CapturedFile } from '../../file-transfer.js'
+import { assistSyncPageNavigation, type SyncPageAssistant } from '../../sync-page-assistant.js'
 
 export const LIEPIN_RESUME_ORIGINS = ['https://lpt.liepin.com', 'https://api-lpt.liepin.com', ...PLATFORMS.liepin.origins.filter(origin => origin !== 'https://lpt.liepin.com')]
 const entry = liepinDefinition.communication!.entries[0]!
@@ -32,7 +33,7 @@ export function assertLiepinResumeRead(call: AgentBrowserCall, grant?: { snapsho
 }
 
 export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: SourcingCandidate[], store: Store, signal: AbortSignal,
-  options: { attachment?: ReceivedResumeRecord; capture?: boolean; onAttachment?: (row: ReceivedResumeRecord, file?: CapturedFile) => void } = {}): Promise<CommunicationSyncRow> {
+  options: { attachment?: ReceivedResumeRecord; capture?: boolean; onAttachment?: (row: ReceivedResumeRecord, file?: CapturedFile) => void; assist?: SyncPageAssistant } = {}): Promise<CommunicationSyncRow> {
   const platformCandidates = candidates.filter(c => c.platform === 'liepin')
   const targets = platformCandidates.filter(c => c.platformIdentity?.id)
   const unidentified = platformCandidates.length - targets.length
@@ -86,19 +87,37 @@ export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: S
     throw new Error(`PLATFORM_RESUME_RESPONSE_MISSING: 未取得可核验的${label}`)
   }
   const selected = async (page: any, control: any) => {
-    if (statesOf(control).some(s => ['selected', 'checked'].includes(s))) return true
+    if (statesOf(control).some(s => ['selected', 'checked', 'current'].includes(s))) return true
     await broker.inspectRefs(page, [control.ref], signal, true, true)
     const inspection = broker.getInspection(page, control.ref)
-    return [inspection?.element, ...(inspection?.ancestors ?? []).slice(0, 2)].some(n => String(n?.attributes?.class ?? '').split(/\s+/).includes('ant-im-segmented-item-selected'))
+    return [inspection?.element, ...(inspection?.ancestors ?? []).slice(0, 2)].some(n =>
+      String(n?.attributes?.class ?? '').split(/\s+/).some(token => token === 'ant-im-segmented-item-selected' || /(?:^|[-_])(?:checked|selected|active)$/.test(token)))
   }
   const settle = async () => {
     if (broker.tools.some(t => t.name === 'browser_wait')) await execute('browser_wait', {
       tabId: tab.tabId, condition: { type: 'dom_quiet', quietMs: 500, timeoutMs: 3000 },
     })
   }
+  const within = (page: any, item: any, ancestor: any) => {
+    const seen = new Set<string>()
+    for (let node = item; node && !seen.has(node.ref); node = page.items.find((row: any) => row.ref === node.parentRef)) {
+      if (node.ref === ancestor.ref) return true
+      seen.add(node.ref)
+    }
+    return false
+  }
+  const blockingDialogs = (page: any) => (page.dialogs ?? []).filter((d: any) => !/未读通知/.test(normalized(d?.text || d?.name)))
+  const hasBlockingDialog = (page: any) => blockingDialogs(page).length > 0
+  const filterRoles = new Set(['label', 'button', 'tab', 'radio', 'div', 'span', 'a', 'link', 'listitem', 'li'])
+  const filterCandidates = (page: any, names: readonly string[]) => {
+    const labels = page.items.filter((r: any) => !r.dialogRef && r.role === 'label' && names.includes(normalized(r.name)) && visible(r))
+    if (labels.length) return labels
+    const matches = page.items.filter((r: any) => !r.dialogRef && filterRoles.has(r.role) && names.includes(normalized(r.name)) && visible(r))
+    return matches.filter((r: any) => !matches.some((parent: any) => parent !== r && within(page, r, parent)))
+  }
   const receivedFilter = (page: any) => {
-    const filters = page.items.filter((r: any) => r.role === 'label' && normalized(r.name) === receivedTab && visible(r))
-    return !page.dialogs?.length && filters.length === 1 && !statesOf(filters[0]).includes('occluded') ? filters[0] : undefined
+    const filters = filterCandidates(page, [receivedTab])
+    return !hasBlockingDialog(page) && filters.length === 1 && !statesOf(filters[0]).includes('occluded') ? filters[0] : undefined
   }
   const refreshCachedFilter = async () => {
     // A newly attached monitor cannot see a list restored from page cache.
@@ -107,18 +126,17 @@ export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: S
     if ((await responses(liepinResumeResponses.contacts)).some((r: any) => r.method === 'POST')) return false
     const page = await snapshot(), received = receivedFilter(page)
     if (!received || !await selected(page, received)) return false
-    const all = page.items.filter((r: any) => r.role === 'label' && visible(r) && !statesOf(r).includes('occluded')
-      && liepinDefinition.communication!.filters!.all!.includes(normalized(r.name)))
+    const all = filterCandidates(page, liepinDefinition.communication!.filters!.all!).filter((r: any) => !statesOf(r).includes('occluded'))
     await broker.inspectRefs(page, [received.ref, ...all.map((r: any) => r.ref)], signal, true, true)
     const groupRef = (ref: string) => broker.getInspection(page, ref)?.ancestors?.find((n: any) =>
       String(n.attributes?.class ?? '').split(/\s+/).includes('ant-im-segmented-group'))?.ref
-    const group = groupRef(received.ref), siblings = all.filter((r: any) => group && groupRef(r.ref) === group)
+    const group = groupRef(received.ref), siblings = group ? all.filter((r: any) => groupRef(r.ref) === group) : all
     if (siblings.length !== 1) return false
     await click(page, siblings[0].ref)
     await settle()
     const fresh = await snapshot(), control = fresh.items.find((r: any) => r.ref === siblings[0].ref && visible(r))
-      ?? fresh.items.find((r: any) => r.role === 'label' && normalized(r.name) === normalized(siblings[0].name) && visible(r))
-    return !fresh.dialogs?.length && !!control && await selected(fresh, control)
+      ?? filterCandidates(fresh, [normalized(siblings[0].name)])[0]
+    return !hasBlockingDialog(fresh) && !!control && await selected(fresh, control)
   }
   const receivedContacts = async () => {
     await settle()
@@ -127,25 +145,46 @@ export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: S
     // neither the old response nor the click receipt proves selection.
     for (let attempt = 0; attempt < 2; attempt++) {
       let page: any, filter: any
-      for (let i = 0; i < 30; i++) {
+      const maxPolls = options.assist ? 8 : 30
+      for (let i = 0; i < maxPolls; i++) {
         page = await snapshot(); filter = receivedFilter(page)
         if (filter) break
-        const covered = page.items.some((r: any) => r.role === 'label' && normalized(r.name) === receivedTab && statesOf(r).includes('occluded'))
+        const covered = filterCandidates(page, [receivedTab]).some((r: any) => statesOf(r).includes('occluded'))
         if (covered) await execute('browser_scroll', { tabId: tab.tabId, deltaY: -600 })
         else await delay(150, undefined, { signal })
       }
-      if (!filter) throw new Error('未找到可操作的“沟通 → 有简历”，请在猎聘核对页面')
       let before = new Set<string>()
-      if (!await selected(page, filter)) {
+      let assistedReady = false
+      if (!filter && options.assist) {
+        before = await beforeResponses(liepinResumeResponses.contacts)
+        const assisted = await assistSyncPageNavigation({
+          assistant: options.assist,
+          platformLabel: PLATFORMS.liepin.label,
+          goal: '若存在居中广告、推广、引导或通知等干扰弹窗，请安全关闭；并确保页面已切换到猎聘“沟通 → 有简历”视图以便读取已收简历列表',
+          expectedFilters: [receivedTab],
+          guidance: liepinDefinition.receivedResumes?.guidance,
+          snapshot,
+          click: async (p, ref) => { await click(p, ref); await settle() },
+          isReady: async p => { const f = receivedFilter(p); return !!f && await selected(p, f) },
+          canAcceptReady: p => !hasBlockingDialog(p),
+          signal,
+        })
+        if (assisted.status === 'need_human') throw new Error(assisted.reason)
+        page = assisted.page
+        filter = receivedFilter(page)
+        assistedReady = assisted.status === 'ready'
+      }
+      if (!filter && !assistedReady) throw new Error('未找到可操作的“沟通 → 有简历”，请在猎聘核对页面')
+      if (filter && !await selected(page, filter)) {
         before = await beforeResponses(liepinResumeResponses.contacts)
         await click(page, filter.ref)
       }
       await settle()
-      let confirmed = false
-      for (let i = 0; i < 10; i++) {
+      let confirmed = assistedReady && !filter
+      for (let i = 0; !confirmed && i < 10; i++) {
         page = await snapshot(); filter = receivedFilter(page)
         if (filter && await selected(page, filter)) { confirmed = true; break }
-        if (page.dialogs?.length) break
+        if (hasBlockingDialog(page)) break
         if (i < 9) await delay(150, undefined, { signal })
       }
       if (confirmed) {
@@ -156,10 +195,11 @@ export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: S
           throw error
         }
         const data = liepinContacts(response)
+        if (assistedReady && !filter) return data
         page = await snapshot(); filter = receivedFilter(page)
         if (filter && await selected(page, filter)) return data
       }
-      if (page.dialogs?.length) break
+      if (hasBlockingDialog(page)) break
       await settle()
     }
     throw new Error('未能确认猎聘已切换到“有简历”，未更新候选人')
@@ -185,7 +225,7 @@ export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: S
   }
   const closePreview = async () => {
     const page = await snapshot(), dialog = page.dialogs?.find((d: any) => normalized(d.text || d.name) === '附件预览')
-    if (!dialog) return !page.dialogs?.length
+    if (!dialog) return !hasBlockingDialog(page)
     const controls = page.items.filter((r: any) => r.dialogRef === dialog.ref && r.role === 'div' && visible(r) && r.bounds?.width > 10 && r.bounds?.height > 10)
     await broker.inspectRefs(page, controls.map((r: any) => r.ref), signal, true, true)
     const icons = controls.filter((r: any) => broker.getInspection(page, r.ref)?.element?.attributes?.class === 'im-ui-new-window-open').sort((a: any, b: any) => a.bounds.x - b.bounds.x)
@@ -193,19 +233,20 @@ export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: S
     // Observed preview toolbar: download, open in window, close. The class and
     // three-control geometry must both match; no arbitrary unlabeled click.
     await click(page, icons[2].ref)
-    return !(await snapshot()).dialogs?.length
+    return !hasBlockingDialog(await snapshot())
   }
   const skipUnavailableContact = async (page: any, contact: LiepinContact) => {
     const compact = (value: string) => normalized(value).replace(/\s/g, '')
     const message = compact(`用户“${contact.name}”的账号已经停用，该对话将被删除知道了`)
-    const dialog = page.dialogs?.length === 1 && page.dialogs.find((d: any) => compact(d.text || d.name) === message)
+    const blocking = blockingDialogs(page)
+    const dialog = blocking.length === 1 && blocking.find((d: any) => compact(d.text || d.name) === message)
     if (!dialog) return false
     const controls = page.items.filter((r: any) => r.dialogRef === dialog.ref && r.role === 'button' && normalized(r.name) === '知道了' && visible(r))
     if (controls.length !== 1) return false
     // This is the platform's notice for the exact contact just opened. It
     // supplies no new receipt or attachment; keep all existing local facts.
     await click(page, controls[0].ref)
-    if ((await snapshot()).dialogs?.length) throw new Error('猎聘账号停用提示尚未关闭，已停止继续读取')
+    if (hasBlockingDialog(await snapshot())) throw new Error('猎聘账号停用提示尚未关闭，已停止继续读取')
     unavailableContacts++
     return true
   }
@@ -258,7 +299,21 @@ export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: S
             else markIncomplete('停用的同名会话未能唯一关联，原状态保留')
             continue
           }
-          if (page.dialogs?.length) throw new Error('猎聘会话出现未处理提示，未继续读取该候选人')
+          if (hasBlockingDialog(page) && options.assist) {
+            const assisted = await assistSyncPageNavigation({
+              assistant: options.assist,
+              platformLabel: PLATFORMS.liepin.label,
+              goal: '当前猎聘会话页出现弹窗，若是广告、推广、引导等可安全关闭的浮窗请关闭；若需人工介入则返回 need_human',
+              maxSteps: 2,
+              snapshot,
+              click: async (p, ref) => { await click(p, ref); await settle() },
+              isReady: p => !hasBlockingDialog(p),
+              signal,
+            })
+            if (assisted.status === 'ready') page = assisted.page
+            else if (assisted.status === 'need_human') throw new Error(assisted.reason)
+          }
+          if (hasBlockingDialog(page)) throw new Error('猎聘会话出现未处理提示，未继续读取该候选人')
           for (const fresh of await contactNames(page, group)) if (sameBounds(fresh.contactBounds, rebound[0].contactBounds)) processedRows.add(fresh.contactRowKey)
           // A name is only a navigation lead. For same-name contacts require
           // a fresh response and bind it by chat/user IDs before any update.

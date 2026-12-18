@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { sourcingRunNotice } from '../lib/shared/sourcing-status.js'
+import { sourcingChannelReason, sourcingConclusion, sourcingRunNotice } from '../lib/shared/sourcing-status.js'
 
 test('legacy generic stopped tasks explain the retained channel failure without rewriting history', () => {
   const run = { detail: '本轮已评估 0 人；尚无已完成评估，请查看渠道停止原因', channels: [{ platform: 'liepin', status: 'stopped', detail: 'BROWSER_AGENT_REPEATED_FAILURE: sourcing_select_candidate SOURCING_ASSESSMENT_EVIDENCE_MISSING' }] }
@@ -19,11 +19,11 @@ test('browser recovery stops explain what failed without presenting an internal 
 
 test('model timeout, truncation and failure stops explain the model cause in readable Chinese', () => {
   const timeout = sourcingRunNotice({ detail: '本轮已初筛 1 人；BOSS 直聘：SOURCING_ASSESSMENT_INCOMPLETE: BROWSER_AGENT_MODEL_TURN_TIMEOUT: model=hy4flash-free；停止环节：匹配分析与保存', channels: [] })
-  assert.match(timeout, /当前模型（hy4flash-free）响应超时.*更换更快的模型.*匹配分析与保存/)
-  assert.doesNotMatch(timeout, /BROWSER_AGENT|SOURCING_ASSESSMENT_INCOMPLETE/)
+  assert.match(timeout, /当前模型（hy4flash-free）响应超时.*匹配分析与保存/)
+  assert.doesNotMatch(timeout, /BROWSER_AGENT|SOURCING_ASSESSMENT_INCOMPLETE|更换|慢速/)
 
   const truncated = sourcingRunNotice({ detail: '本轮已初筛 0 人；BOSS 直聘：BROWSER_AGENT_MODEL_INCOMPLETE: max-tokens model=hy4flash-free；停止环节：提炼职位要求', channels: [] })
-  assert.match(truncated, /当前模型（hy4flash-free）输出超过长度上限被截断.*更换模型.*提炼职位要求/)
+  assert.match(truncated, /当前模型（hy4flash-free）输出超过长度上限被截断.*提炼职位要求/)
   assert.doesNotMatch(truncated, /BROWSER_AGENT_MODEL_INCOMPLETE/)
 
   const generic = sourcingRunNotice({ detail: 'BOSS 直聘：BROWSER_AGENT_MODEL_INCOMPLETE: model=demo；停止环节：提炼职位要求', channels: [] })
@@ -31,9 +31,32 @@ test('model timeout, truncation and failure stops explain the model cause in rea
   assert.doesNotMatch(generic, /BROWSER_AGENT_MODEL_INCOMPLETE/)
 
   const failed = sourcingRunNotice({ detail: 'BOSS 直聘：BROWSER_AGENT_MODEL_FAILED: model=hy4flash-free HTTP 503；停止环节：匹配分析与保存', channels: [] })
-  assert.match(failed, /当前模型（hy4flash-free）调用异常.*更换模型/)
+  assert.match(failed, /当前模型（hy4flash-free）调用异常.*检查模型配置/)
   assert.doesNotMatch(failed, /BROWSER_AGENT_MODEL_FAILED/)
 
   assert.equal(sourcingRunNotice({ detail: 'This operation was aborted', channels: [] }), '已手动停止本轮寻聘，已有结果已保留')
   assert.match(sourcingRunNotice({ detail: 'No current window\nNo current window: No current window', channels: [] }), /Chrome 当前没有打开的浏览器窗口/)
+})
+
+test('sourcingConclusion and sourcingChannelReason surface real Chinese reasons without raw English enum prefixes', () => {
+  const assessmentTurnBudget = 'SOURCING_ASSESSMENT_INCOMPLETE: BROWSER_AGENT_TURN_BUDGET: 已达到本次推理轮数上限；停止环节：匹配分析与保存'
+  const run = {
+    status: 'stopped',
+    detail: `本轮已初筛 14 人；BOSS 直聘：${assessmentTurnBudget}`,
+    channels: [{ platform: 'boss', status: 'stopped', detail: assessmentTurnBudget }],
+  }
+  const conclusion = sourcingConclusion(run)
+  assert.equal(conclusion?.label, '异常中断')
+  assert.match(conclusion?.reason ?? '', /BOSS 直聘 · AI 评估简历多次未通过核验/)
+  assert.doesNotMatch(conclusion?.reason ?? '', /SOURCING_ASSESSMENT|BROWSER_AGENT|原因尚未确认/)
+  assert.doesNotMatch(sourcingChannelReason(assessmentTurnBudget), /SOURCING_ASSESSMENT|BROWSER_AGENT/)
+
+  const customUnknown = {
+    status: 'failed',
+    detail: 'CUSTOM_VENDOR_ERROR: 当前账号今日打招呼已达平台限制；停止环节：打招呼',
+    channels: [{ platform: 'boss', status: 'failed', detail: 'CUSTOM_VENDOR_ERROR: 当前账号今日打招呼已达平台限制；停止环节：打招呼' }],
+  }
+  const fallbackConclusion = sourcingConclusion(customUnknown)
+  assert.equal(fallbackConclusion?.reason, 'BOSS 直聘 · 当前账号今日打招呼已达平台限制')
+  assert.doesNotMatch(fallbackConclusion?.reason ?? '', /CUSTOM_VENDOR_ERROR|原因尚未确认/)
 })

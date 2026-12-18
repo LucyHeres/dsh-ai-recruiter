@@ -23,6 +23,21 @@ const actionable = (item: any) => readable(item) && !statesOf(item).includes('di
 const label = (item: any) => normalized(item.name)
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const single = <T>(items: T[]): T | undefined => items.length === 1 ? items[0] : undefined
+const normalizePath = (pathname: string) => pathname.replace(/\/$/, '') || '/'
+const hasAncestorIn = (page: any, item: any, refs: Set<string>) => {
+  const seen = new Set<string>()
+  for (let ref = item?.parentRef; ref && !seen.has(ref);) {
+    if (refs.has(ref)) return true
+    seen.add(ref)
+    ref = page?.items?.find((row: any) => row.ref === ref)?.parentRef
+  }
+  return false
+}
+const outermost = (page: any, matches: any[]) => {
+  if (matches.length <= 1) return matches
+  const refs = new Set(matches.map(item => item.ref))
+  return matches.filter(item => !hasAncestorIn(page, item, refs))
+}
 const identity = (text: string) => {
   if (new Set([...text.matchAll(/[\u4e00-\u9fa5A-Za-z·]{1,12}(?:先生|女士|同学)/g)].map(match => match[0])).size > 1) return undefined
   const body = text.replace(/^(?:(?:在线|离线|活跃|刚刚活跃|今天活跃|今日活跃|近期活跃)\s+)+/, '')
@@ -110,6 +125,7 @@ class PlatformPreset {
   private readonly selected = new Set<string>()
   private returnToList = false
   private listUrl?: string
+  private receivedTabConfirmedDoc?: string
   private writeSnapshot?: string
   private writeTarget?: { document: unknown; item: any }
   private steps = 0
@@ -138,7 +154,7 @@ class PlatformPreset {
     if (!value) { this.reason = 'tab_observation_missing'; return }
     const tabs: any[] = (Array.isArray(value) ? value : value.tabs ?? []).map((tab: any) => ({ ...tab, tabId: tab.tabId ?? tab.id }))
       .filter((tab: any) => { try { return Number.isInteger(tab.tabId) && new URL(tab.url).origin === entry.origin } catch { return false } })
-    const matches = tabs.filter(tab => new URL(tab.url).pathname === entry.pathname)
+    const matches = tabs.filter(tab => normalizePath(new URL(tab.url).pathname) === normalizePath(entry.pathname))
     const selected = tabs.find(tab => tab.tabId === job.tabId) ?? single(matches) ?? single(matches.filter(tab => tab.active))
       ?? (!matches.length ? single(tabs) ?? single(tabs.filter(tab => tab.active)) : undefined)
     if (selected) return { name: 'browser_snapshot', args: { tabId: selected.tabId } }
@@ -218,6 +234,8 @@ class PlatformPreset {
     const snapshot = this.options.tools.find(tool => tool.name === 'browser_snapshot')
     const format = (snapshot?.inputSchema.properties as any)?.format
     if (page.format === 'semantic' && format && (!format.enum || format.enum.includes('dom'))) {
+      const domKey = hash(['dom_snapshot', this.pageIdentity(page), this.progressKey()])
+      if (this.attempted.has(domKey)) return
       return { name: 'browser_snapshot', args: { tabId: page.tabId, format: 'dom',
         ...(page.frameId === undefined ? {} : { frameId: page.frameId }) } }
     }
@@ -286,9 +304,10 @@ class PlatformPreset {
       }
       if (!pending || job.kind === 'greeting') { this.reason = 'foreground_present'; return }
     }
-    const listPath = job.kind === 'greeting' ? entry.pathname : new URL(platformDefinition(job.platform).receivedEntry).pathname
-    if (!pending && url.pathname !== listPath) {
-      if (!this.returnToList && !platformDefinition(job.platform).listPaths.includes(url.pathname)) return
+    const listPath = normalizePath(job.kind === 'greeting' ? entry.pathname : new URL(platformDefinition(job.platform).receivedEntry).pathname)
+    const currentPath = normalizePath(url.pathname)
+    if (!pending && currentPath !== listPath) {
+      if (!this.returnToList && !platformDefinition(job.platform).listPaths.map(normalizePath).includes(currentPath)) return
       return { name: 'browser_navigate', args: { tabId: page.tabId, url: this.returnToList && this.listUrl ? this.listUrl : `${entry.origin}${listPath}`, purpose: 'navigation' } }
     }
     if (job.kind === 'greeting') {
@@ -330,30 +349,45 @@ class PlatformPreset {
       const identity = dialog && items.find((item: any) => item.ref === dialog.ref
         && normalized(itemText(item)).replace(/\s/g, '').includes(pending.name.replace(/\s/g, '')))
       const inDialog = (item: any) => identity && (item.dialogRef === dialog.ref || related(page, item, identity, false))
-      const attachments = items.filter((item: any) => actionable(item) && ['button', 'link'].includes(item.role) && downloadLabel.test(label(item))
-        && (inDialog(item) || belongs(page, item, pending.name, cards) || (inDetail && new Set(cards.map(card => card.name)).size <= 1)))
-      const attachment = single(attachments)
+      const matchAttachment = (item: any) => actionable(item) && !statesOf(item).includes('occluded') && downloadLabel.test(label(item))
+        && (inDialog(item) || belongs(page, item, pending.name, cards) || (inDetail && new Set(cards.map(card => card.name)).size <= 1))
+      const primaryAttachments = items.filter((item: any) => ['button', 'link'].includes(item.role) && matchAttachment(item))
+      const fallbackAttachments = primaryAttachments.length ? primaryAttachments : outermost(page, items.filter((item: any) => ['div', 'span'].includes(item.role) && matchAttachment(item)))
+      const attachment = single(fallbackAttachments)
       if (attachment) {
         if (!onScreen(page, attachment)) { this.reason = 'attachment_outside_viewport'; return this.reveal(page, attachment) }
         return { name: 'task_import_attachment', args: { ...base, ref: attachment.ref,
           ...(inDialog(attachment) ? { evidenceRefs: [identity.ref] } : {}) } }
       }
-      const previews = items.filter((item: any) => actionable(item) && ['button', 'link', 'tab'].includes(item.role) && previewLabel.test(label(item))
-        && (inDialog(item) || belongs(page, item, pending.name, cards) || (inDetail && new Set(cards.map(card => card.name)).size <= 1)))
-      const preview = single(previews)
+      const matchPreview = (item: any) => actionable(item) && !statesOf(item).includes('occluded') && previewLabel.test(label(item))
+        && (inDialog(item) || belongs(page, item, pending.name, cards) || (inDetail && new Set(cards.map(card => card.name)).size <= 1))
+      const primaryPreviews = items.filter((item: any) => ['button', 'link', 'tab'].includes(item.role) && matchPreview(item))
+      const fallbackPreviews = primaryPreviews.length ? primaryPreviews : outermost(page, items.filter((item: any) => ['div', 'span'].includes(item.role) && matchPreview(item)))
+      const preview = single(fallbackPreviews)
       if (preview) return onScreen(page, preview) ? this.input(page, preview) : this.reveal(page, preview)
       const selected = context.filter(card => actionable(card.item) && label(card.item).includes(pending.name)
         && ['button', 'link', 'article', 'listitem', 'row', 'div', 'li'].includes(card.item.role))
         .sort((first, second) => Number(!['button', 'link'].includes(first.item.role)) - Number(!['button', 'link'].includes(second.item.role))
           || first.identity.length - second.identity.length)[0]
-      if (selected && url.pathname === listPath && !(page.dialogs ?? []).length) return this.input(page, selected.item)
+      if (selected && currentPath === listPath && !(page.dialogs ?? []).length) return this.input(page, selected.item)
       return this.dom(page)
     } else {
-      const receivedTab = platformDefinition(job.platform).receivedTab
-      if (receivedTab) {
-        const received = single(items.filter((item: any) => actionable(item) && item.role === 'tab' && label(item) === receivedTab))
-        if (received && !statesOf(received).includes('selected') && !(page.selectedTabs ?? []).some((tab: any) => normalized(tab.name) === receivedTab)) return this.input(page, received)
-        if (!received && !(page.selectedTabs ?? []).some((tab: any) => normalized(tab.name) === receivedTab)) { this.reason = 'received_tab_unverified'; return this.dom(page) }
+      const definition = platformDefinition(job.platform)
+      const receivedTab = definition.receivedTab
+      const docKey = String(page.documentId ?? currentPath)
+      const popoverTabConfirmed = !!(definition.communication?.filterTriggers?.length) && this.receivedTabConfirmedDoc === docKey
+      if (receivedTab && !popoverTabConfirmed) {
+        const tabSelected = (page.selectedTabs ?? []).some((tab: any) => normalized(tab.name) === receivedTab)
+        const tabMatches = outermost(page, items.filter((item: any) => actionable(item) && !statesOf(item).includes('occluded') && item.role === 'tab' && label(item) === receivedTab))
+        const anyMatches = tabMatches.length ? tabMatches : outermost(page, items.filter((item: any) => actionable(item) && !statesOf(item).includes('occluded') && ['button', 'div', 'span', 'label'].includes(item.role) && label(item) === receivedTab))
+        const received = single(anyMatches)
+        if (received && !statesOf(received).some(s => ['selected', 'checked', 'current'].includes(s)) && !tabSelected) return this.input(page, received)
+        if (!received && !tabSelected) {
+          const triggers = definition.communication?.filterTriggers ?? []
+          const trigger = triggers.length ? single(outermost(page, items.filter((item: any) => actionable(item) && !statesOf(item).includes('occluded') && ['button', 'div', 'span', 'tab'].includes(item.role) && triggers.includes(label(item))))) : undefined
+          if (trigger) return this.input(page, trigger)
+          this.reason = 'received_tab_unverified'; return this.dom(page)
+        }
       }
       if (this.dependencies.ready?.() === false) { this.reason = 'source_position_unverified'; return this.dom(page) }
       this.returnToList = false
@@ -381,6 +415,11 @@ class PlatformPreset {
         && (card.item.ref === step.args.ref || related(page, target, card.item)))
       if (candidate) this.selected.add(candidate.identity)
       this.listUrl = safePageUrl(page.url)
+      try { this.receivedTabConfirmedDoc = String(page.documentId ?? (new URL(page.url).pathname.replace(/\/$/, '') || '/')) } catch { /* ignore */ }
+    }
+    const receivedTab = platformDefinition(this.dependencies.job.platform).receivedTab
+    if (step.name === 'browser_click' && receivedTab && target && label(target) === receivedTab) {
+      try { this.receivedTabConfirmedDoc = String(page.documentId ?? (new URL(page.url).pathname.replace(/\/$/, '') || '/')) } catch { /* ignore */ }
     }
     if (step.args.purpose === 'business_write') {
       this.writeSnapshot = page.snapshotId
@@ -415,6 +454,9 @@ class PlatformPreset {
         this.progressKey()])
       if (this.attempted.has(signature)) { this.reason = 'repeated_step'; break }
       this.attempted.add(signature); this.steps++
+      if (step.name === 'browser_snapshot' && step.args.format === 'dom') {
+        this.attempted.add(hash(['dom_snapshot', this.pageIdentity(page), this.progressKey()]))
+      }
       const started = Date.now()
       try {
         const value = await tool.execute(step.args, signal)

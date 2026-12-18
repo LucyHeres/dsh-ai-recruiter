@@ -4,9 +4,9 @@ import type { McpToolInfo } from './browser-client.js'
 import type { DeveloperLog } from './developer-log.js'
 import { Store } from './store.js'
 import { safeError } from './task-error.js'
-import { sourcingSource, sourcingStartSpec, sourcingVersion, validateCriteria, validateSupplementCoverage } from './sourcing-policy.js'
+import { sourcingStartSpec, sourcingVersion } from './sourcing-policy.js'
 import { PLATFORMS, type Platform, type WorkbenchJob } from '../shared/workbench.js'
-import type { SourcingJob, SourcingPosition, SourcingRequirements } from '../shared/sourcing.js'
+import type { SourcingJob, SourcingPosition } from '../shared/sourcing.js'
 import { sourcingTotalTarget, sourcingQualifiedCount } from '../shared/sourcing-score.js'
 import { deriveSourcingSearchFilters } from './sourcing-search.js'
 import { sourcingChannelReason } from '../shared/sourcing-status.js'
@@ -14,10 +14,10 @@ import { sourcingPlatformsForChannels } from '../shared/published-channels.js'
 import { createSourcingSession } from './sourcing/session.js'
 import { sourcingEntry, sourcingMode } from './sourcing/source.js'
 import { recruitmentPlatform } from './platforms/registry.js'
-import { validateListCriteria } from './sourcing/list-screening.js'
-import { withFixedListCriteria } from './sourcing/requirement-policy.js'
+import { reuseRubric } from './sourcing/rubric.js'
 import { withSourcingJobDescription } from '../shared/sourcing-settings.js'
 import { assertPlatformTaskLogin } from './platform-login.js'
+import { releaseOwnedBrowser, type BrowserOwnership } from './browser-release.js'
 
 const now = () => new Date().toISOString()
 
@@ -26,7 +26,7 @@ export class SourcingAgent {
   readonly storagePrefix = 'sourcing-'
   constructor(private readonly store: Store,
     private readonly call: (tool: string, args?: Record<string, unknown>, signal?: AbortSignal) => Promise<any>,
-    private readonly begin: (signal?: AbortSignal) => Promise<void>, private readonly listTools: (signal?: AbortSignal) => Promise<McpToolInfo[]>,
+    private readonly begin: (signal?: AbortSignal) => Promise<BrowserOwnership | void>, private readonly listTools: (signal?: AbortSignal) => Promise<McpToolInfo[]>,
     private readonly agentOf: () => BrowserAgentRunner,
     readonly loadPosition: (jobId: string, signal?: AbortSignal) => Promise<SourcingPosition>, private readonly logger?: DeveloperLog, private readonly options: { loadPlatformJobs?: (jobId: string, platform: Platform, signal?: AbortSignal) => Promise<{ id: string; name: string }[]>; greetingPolicy?: Partial<GreetingPolicy> } = {}) {}
   create(request: unknown): SourcingJob {
@@ -47,12 +47,7 @@ export class SourcingAgent {
     job.platformJobs = {}
     for (const platform of job.platforms) job.platformJobs[platform] = await this.options.loadPlatformJobs?.(job.jobId, platform, signal) ?? []
     job.requirementVersion = sourcingVersion(job.position, job.supplement)
-    const prior = await this.store.find<SourcingRequirements>(`criteria-${job.requirementVersion}`)
-    if (prior?.listCriteria && prior.rubricVersion === 2) {
-      const source = sourcingSource(job.position, job.supplement)
-      const resolved = { ...prior, basicFilters: job.searchFilters, listCriteria: withFixedListCriteria(job.position, job.supplement, prior.listCriteria) }
-      validateCriteria(resolved.criteria, source); validateListCriteria(resolved.listCriteria, source); validateSupplementCoverage(resolved, job.supplement); job.requirements = resolved
-    }
+    job.requirements = await reuseRubric(this.store, job)
   }
   private async save(job: SourcingJob) {
     job.updatedAt = now()
@@ -69,6 +64,7 @@ export class SourcingAgent {
     const totalTarget = sourcingTotalTarget(job)
     await this.store.locked('workbench-browser', async () => {
       let owned = false
+      let ownedSession: BrowserOwnership | undefined
       let interruption = ''
       try {
         const agent = this.agentOf()
@@ -76,9 +72,15 @@ export class SourcingAgent {
         // Old list-only results still need their first real detail capture.
         // BOSS has no online detail page: its list card is the final source,
         // so those summary results stay in the cross-round duplicate set.
-        const previous = new Set(history.flatMap(row => row.candidates ?? []).filter(row => row.scope !== 'summary' || row.platform === 'boss').flatMap(row => [row.key, ...(row.identityAliases ?? [])]))
+        // Previously viewed/rejected cards under the same requirement version
+        // are also skipped to avoid re-opening eliminated candidates on resume.
+        const legacySummaryKeys = new Set(history.flatMap(row => row.candidates ?? []).filter(row => row.scope === 'summary' && row.platform !== 'boss').flatMap(row => [row.key, ...(row.identityAliases ?? [])]))
+        const previous = new Set([
+          ...history.flatMap(row => row.candidates ?? []).filter(row => row.scope !== 'summary' || row.platform === 'boss').flatMap(row => [row.key, ...(row.identityAliases ?? [])]),
+          ...history.flatMap(row => row.viewedCandidates ?? []).filter(row => !legacySummaryKeys.has(row.key)).flatMap(row => [row.key, ...(row.identityAliases ?? [])]),
+        ])
         await this.progress(job, 'connecting', '正在连接浏览器…')
-        await this.begin(signal); owned = true; job.status = 'running'
+        ownedSession = await this.begin(signal) ?? undefined; owned = true; job.status = 'running'
         for (const channel of job.channels) {
           signal.throwIfAborted()
           if (sourcingQualifiedCount(job) >= totalTarget) break
@@ -130,7 +132,7 @@ export class SourcingAgent {
         if (job.greetings?.some(row => row.stage === 'unknown')) job.status = 'unknown'
         for (const channel of job.channels) if (channel.status === 'running') { channel.status = signal.aborted ? 'stopped' : 'failed'; channel.detail = job.detail }
         for (const channel of job.channels) if (channel.status === 'queued') { channel.status = 'stopped'; channel.detail = '前序渠道未完成，本轮已停止，该渠道尚未开始' }
-        if (owned) try { await this.call('browser_finish') } catch { job.detail += '；浏览器执行权尚未确认释放' }
+        if (owned) try { await releaseOwnedBrowser((tool, args, releaseSignal) => this.call(tool, args, releaseSignal), ownedSession) } catch { job.detail += '；浏览器执行权尚未确认释放' }
         await this.progress(job, 'finished', job.detail)
       }
     })

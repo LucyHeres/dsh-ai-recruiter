@@ -1,3 +1,4 @@
+import { screeningPrefix } from './screening-review.js'
 import { lstat, readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Store } from './store.js'
@@ -70,6 +71,7 @@ export async function dataStorage(store: Store): Promise<DataStorageUsage> {
       usage.talents.bytes += Math.max(0, bytes(retained) - bytes(withoutTalents(retained as SourcingJob)))
     }
   }
+  for (const file of await files(store, screeningPrefix)) usage.talents.bytes += file.size
   for (const file of await files(store, 'criteria-')) usage.talents.bytes += file.size
   const resumes = await store.find<unknown[]>('received-resumes')
   if (resumes?.length) usage.talents.bytes += bytes(resumes)
@@ -91,6 +93,7 @@ export async function clearData(store: Store, group: DataGroup, clearLogs: () =>
     }
     await clearReceivedResumeCache(store)
     await clearReceivedResumeRecords(store)
+    for (const file of await files(store, screeningPrefix)) await rm(store.path(file.id))
     for (const file of await files(store, 'criteria-')) await rm(store.path(file.id))
   }
   const usage = await dataStorage(store)

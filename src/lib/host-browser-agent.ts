@@ -40,6 +40,7 @@ export function hostBrowserAgent(ctx: Context, logger?: DeveloperLog, config: Br
         imageAttachments = refs.map(attachment => ({ type: 'image' as const, attachment }))
       }
       const effort = config.browserAgentReasoningEffort?.trim() || 'auto-low'
+      let availableEfforts: string[] | undefined
       if (effort !== 'inherit') {
         let info = cachedInfo && cachedInfo.expiresAt > Date.now() ? cachedInfo.value : undefined
         if (!info && llm.resolveModelInfo) {
@@ -53,13 +54,15 @@ export function hostBrowserAgent(ctx: Context, logger?: DeveloperLog, config: Br
             if (info && !signal.aborted) cachedInfo = { value: info, expiresAt: Date.now() + 5 * 60 * 1000 }
           } catch { options.signal.throwIfAborted() } finally { clearTimeout(timer); lookup.abort() }
         }
-        const requested = effort === 'auto-low' ? 'low' : effort
-        const supported = info?.reasoning?.efforts.find(item => item.id === requested)
+        availableEfforts = info?.reasoning?.efforts?.map(item => item.id)
+        const supported = effort === 'auto-low'
+          ? ['low', 'minimal', 'none', 'off'].map(id => info?.reasoning?.efforts.find(item => item.id === id)).find(Boolean)
+          : info?.reasoning?.efforts.find(item => item.id === effort)
         if (supported) route.reasoningEffort = supported.id
         else if (effort !== 'auto-low') throw new Error('BROWSER_AGENT_REASONING_UNSUPPORTED: 当前模型未声明该推理档位，不发送不支持的参数')
       }
       try { (options.logger ?? logger)?.write('info', 'browser_agent.model_profile', { provider: route.provider, model: route.model,
-        reasoningEffort: route.reasoningEffort, profile: effort, dedicatedRoute: !!provider }) } catch { /* observer only */ }
+        reasoningEffort: route.reasoningEffort, ...(availableEfforts?.length ? { availableEfforts } : {}), profile: effort, dedicatedRoute: !!provider }) } catch { /* observer only */ }
       return runBrowserAgent(llm, route, { ...options, inputImages: undefined, imageAttachments, logger: options.logger ?? logger })
     }
   }

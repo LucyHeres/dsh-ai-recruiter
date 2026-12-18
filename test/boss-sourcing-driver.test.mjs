@@ -58,10 +58,26 @@ async function fixture(options = {}) {
   ]
   const listItems = () => !options.changingGreetingState ? cardItems : cardItems.map(item => item.ref === 'greet'
     ? { ...item, name: contactMade ? '继续沟通' : '打招呼', context: { text: `${text} ${contactMade ? '继续沟通' : '打招呼'}` } } : item)
+  let feed = '推荐'
+  function feedItems() {
+    if (options.emptyFeed === feed) return []
+    if (!options.distinctFeeds) return listItems()
+    const id = { 推荐: '12345', 精选: '45678', 最新: '98765' }[feed]
+    const language = { 推荐: 'Rust', 精选: 'Ruby', 最新: 'Java' }[feed]
+    return listItems().map(item => ({ ...item, name: item.name.replaceAll('Java', language),
+      ...(item.context ? { context: { text: item.context.text.replaceAll('Java', language) } } : {}),
+      ...(item.href ? { href: item.href.replace('observed123', id) } : {}) }))
+  }
   const documentItems = () => [
+    ...(options.feeds ? ['推荐', '精选', '最新'].map(name => ({ ref: 'feed-' + name, role: 'tab',
+      name: name === '精选' ? '精选 3' : name, states: name === feed ? ['selected'] : [] })) : []),
     { ref: 'job-title', role: 'div', name: documentTitle, bounds: { x: 900, y: 12, width: 280, height: 36 } },
     { ref: 'job-title-inner', role: 'div', name: documentTitle, parentRef: 'job-title', bounds: { x: 901, y: 13, width: 278, height: 34 } },
-    ...listItems(),
+    ...feedItems(),
+    ...(options.endAllFeeds || options.emptyFeed === feed ? [
+      { ref: 'feed-end', role: 'div', name: options.endText ?? '没有更多' },
+      ...(options.nestedEnd ? [{ ref: 'feed-end-text', parentRef: 'feed-end', role: 'span', name: options.endText ?? '没有更多' }] : []),
+    ] : []),
   ]
   const page = () => {
     if ((stale || options.canvas && detail) && visualMode) return { tabId: 1, frameId: 2, frameInteraction: 'same-origin',
@@ -133,7 +149,7 @@ async function fixture(options = {}) {
     if (name === 'browser_capture_content') {
       assert.equal(stale, false, 'a previous task resume must never enter OCR or assessment')
       const captureId = 'image-' + images.size, png = new PNG({ width: 2, height: 1 })
-      png.data.set([0, 0, 0, 0, Math.floor(canvasY / 256), canvasY % 256, 10, 255])
+      png.data.set([0, 0, 0, 0, Math.floor(canvasY / 256), canvasY % 256, options.changedAfterAssessment && assessments >= 2 ? 11 : 10, 255])
       const data = PNG.sync.write(png)
       images.set(captureId, data)
       return { captureId, mimeType: 'image/png', size: data.length }
@@ -156,6 +172,10 @@ async function fixture(options = {}) {
       revision++; return { dispatched: true, snapshot: page() }
     }
     assert.equal(name, 'browser_click')
+    if (args.ref?.startsWith('feed-')) {
+      feed = args.ref.slice(5)
+      if (feed === options.wrongFeedJob) frameJobId = 'other456'
+    }
     if (args.ref === 'popup-close') {
       if (options.unknownPopupClose) throw Error('TOOL_CALL_OUTCOME_UNKNOWN')
       popup = false
@@ -760,4 +780,181 @@ test('BOSS applies recommendation UI filters and skips redundant LLM screening f
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('BOSS candidate identity extracts geek IDs from card DOM, detail URL and network JSON with same-name disambiguation', async () => {
+  const { bossCandidateIdentity, bossDetailCandidateIdentity, extractBossNetworkCandidates, matchBossNetworkIdentity } = await import('../lib/lib/platforms/boss/candidate-identity.js')
+  const domPage = { url: 'https://www.zhipin.com/web/frame/recommend', frameUrl: 'https://www.zhipin.com/web/frame/recommend' }
+  const broker = details => ({ getInspection: (_p, ref) => details[ref] })
+
+  assert.deepEqual(
+    bossCandidateIdentity(domPage, ['name'], broker({
+      name: { element: { tagName: 'span', attributes: {} }, ancestors: [{ tagName: 'div', attributes: { class: 'candidate-card-wrap', 'data-geek-id': '55667788' } }] },
+    })),
+    { kind: 'geek', id: '55667788', source: 'card_attr' },
+  )
+  assert.deepEqual(
+    bossCandidateIdentity(domPage, ['name'], broker({
+      name: { element: { tagName: 'span', attributes: {} }, ancestors: [{ tagName: 'li', attributes: { class: 'card-item', id: '_88776655-0' } }] },
+    })),
+    { kind: 'geek', id: '88776655', source: 'card_attr' },
+  )
+  assert.throws(() => bossCandidateIdentity(domPage, ['a', 'b'], broker({
+    a: { element: { tagName: 'div', attributes: { 'data-geek-id': '11112222' } } },
+    b: { element: { tagName: 'div', attributes: { 'data-geek-id': '33334444' } } },
+  })), /CANDIDATE_EVIDENCE_INVALID/)
+
+  assert.deepEqual(
+    bossDetailCandidateIdentity({ url: 'https://www.zhipin.com/web/chat/recommend', frameUrl: 'https://www.zhipin.com/web/frame/c-resume/?geekId=44556677&source=recommend' }),
+    { kind: 'geek', id: '44556677', source: 'detail_url' },
+  )
+
+  const candidates = extractBossNetworkCandidates({
+    code: 0,
+    zpData: {
+      geekList: [
+        { geekCard: { geekId: 12345678, encryptGeekId: 'enc_qiao', geekName: '乔昌禹', ageDesc: '29岁', geekDegree: '本科', expectPositionName: 'SaaS销售经理', geekWorks: [{ company: '甲公司', positionName: '大客户销售' }] } },
+        { geekCard: { geekId: 23456789, encryptGeekId: 'enc_qiao2', geekName: '乔昌禹', ageDesc: '35岁', geekDegree: '大专', expectPositionName: '区域经理', geekWorks: [{ company: '乙公司', positionName: '销售总监' }] } },
+      ],
+    },
+  })
+  assert.equal(candidates.length, 2)
+  assert.deepEqual(
+    matchBossNetworkIdentity(candidates, '乔昌禹', '乔昌禹 29岁 本科 期望：SaaS销售经理 甲公司 大客户销售'),
+    { kind: 'geek', id: '12345678', source: 'network' },
+  )
+  assert.equal(
+    matchBossNetworkIdentity(candidates, '乔昌禹', '乔昌禹 仅姓名无特征'),
+    undefined,
+    'ambiguous same-name network candidates must not guess',
+  )
+})
+
+test('BOSS changed Canvas at commit skips without saving or greeting and returns to the list', async () => {
+  const f = await fixture({ frame: true, document: true, canvas: true, changedAfterAssessment: true, exhaustAfterDiscard: true, autoGreet: true })
+  assert.equal(f.result.status, 'completed', JSON.stringify(f.routes))
+  assert.equal(f.job.skippedUnverified, 1)
+  assert.equal(f.job.candidates.length, 0)
+  assert.equal(f.greetings, 0)
+  assert.equal(f.navigationCalls, 0)
+  assert.deepEqual(f.inputs.filter(input => input.name === 'browser_click').map(input => input.ref), ['card', 'visual-close'])
+  assert.ok(f.messages.some(message => /图片变化，复核未通过，已跳过/.test(message)))
+})
+
+test('BOSS stays on the current feed without pre-switching and records its feed', async () => {
+  const f = await fixture({ frame: true, document: true, feeds: true })
+  assert.equal(f.result.status, 'completed', JSON.stringify([f.result.message, f.inputs, f.routes]))
+  const clicks = f.inputs.map(x => x.ref)
+  assert.equal(clicks.includes('feed-精选'), false)
+  assert.equal(clicks.includes('feed-最新'), false)
+  assert.equal(f.job.candidates[0].sourceTab, '推荐')
+  assert.equal(f.job.scanned, 1)
+  assert.equal(f.navigationCalls, 0)
+  assert.equal(f.messages.some(m => m.includes('正在合并')), false)
+})
+
+test('BOSS repeated cards across feeds and one empty feed exhaust only after one assessment', async () => {
+  const f = await fixture({ frame: true, document: true, feeds: true, limit: 2, emptyFeed: '最新', endAllFeeds: true, endText: '没有更多了', nestedEnd: true })
+  assert.equal(f.result.status, 'completed', JSON.stringify([f.result.message, f.inputs, f.routes]))
+  assert.deepEqual(f.inputs.map(x => x.ref).filter(ref => ref?.startsWith('feed-')), ['feed-精选', 'feed-最新'])
+  assert.equal(f.job.scanned, 1)
+  assert.equal(f.job.evaluatedCount, 1)
+  assert.equal(f.inputs.filter(x => x.ref === 'card').length, 1)
+  assert.equal(f.navigationCalls, 0)
+})
+
+test('BOSS feed job change cannot dispatch resume or greeting when switching after bottom', async () => {
+  const f = await fixture({ frame: true, document: true, feeds: true, emptyFeed: '推荐', wrongFeedJob: '精选', allowFailure: true })
+  assert.ok(f.inputs.some(x => x.ref === 'feed-精选'))
+  assert.equal(f.inputs.some(x => x.ref === 'card'), false)
+  assert.equal(f.greetings, 0)
+})
+
+test('BOSS prioritizes role-specific evidence over generic sales without eliminating sparse cards', async () => {
+  const { feedPriority, feedControls } = await import('../lib/lib/platforms/boss/feeds.js')
+  const req = { criteria: [{ label: 'to B企业软件（OA/ERP/CRM/EHR等）销售经验', weight: 25 },
+    { label: '人事管理软件客户开发', weight: 20 }] }
+  assert.ok(feedPriority('CRM 销售，人事管理软件', req) > feedPriority('贵金属销售', req))
+  assert.equal(feedPriority('仅展示姓名', req), 0)
+  assert.equal(feedPriority('photo 游戏运营 体育教育 行政专员', req), 0)
+  assert.deepEqual([...feedControls({ items: [{ name: '精选 3', ref: 'a', role: 'tab' },
+    { name: '最新', ref: 'b', states: ['disabled'] }, { name: '购买精选', ref: 'c' }] }).keys()], ['精选'])
+})
+
+test('BOSS ignores link tracking parameters and never identifies a cross-feed candidate by name alone', async () => {
+  const { bossProfileId, matchBossNetworkIdentity } = await import('../lib/lib/platforms/boss/candidate-identity.js')
+  for (const feed of ['new', 'featured', 'recommend']) {
+    assert.equal(bossProfileId('https://www.zhipin.com/web/geek/resume?geekId=123456&source=' + feed), '123456')
+  }
+  assert.equal(matchBossNetworkIdentity([{ name: '同名', geekId: '123456', signals: [] }], '同名', '同名 销售'), undefined)
+})
+
+test('BOSS advances through feeds in order (推荐 -> 精选 -> 最新) when each reaches the bottom', async () => {
+  const f = await fixture({ frame: true, document: true, feeds: true, distinctFeeds: true, endAllFeeds: true, endText: '暂无数据', limit: 5 })
+  assert.equal(f.result.status, 'completed', JSON.stringify([f.result.message, f.inputs]))
+  assert.deepEqual(f.inputs.map(x => x.ref).filter(ref => ref?.startsWith('feed-')), ['feed-精选', 'feed-最新'])
+  assert.deepEqual(f.job.candidates.map(c => c.sourceTab), ['推荐', '精选', '最新'])
+  assert.deepEqual(f.job.candidates.map(c => c.platformIdentity.id), ['12345', '45678', '98765'])
+  assert.equal(f.job.scanned, 3)
+  assert.ok(f.messages.some(m => m.includes('「推荐」已滑到底，正在切换至「精选」')))
+  assert.ok(f.messages.some(m => m.includes('「精选」已滑到底，正在切换至「最新」')))
+})
+
+test('BOSS feedControls collapses nested div/span tab structures with badge counts', async () => {
+  const { feedControls, selectedFeed } = await import('../lib/lib/platforms/boss/feeds.js')
+  const page = {
+    items: [
+      { ref: 'tab-rec', role: 'div', name: '推荐', bounds: { x: 20, y: 20, width: 48, height: 36 }, states: [] },
+      { ref: 'tab-rec-text', parentRef: 'tab-rec', role: 'span', name: '推荐', bounds: { x: 28, y: 28, width: 32, height: 20 }, states: ['selected'] },
+      { ref: 'tab-feat', role: 'div', name: '精选 11', bounds: { x: 80, y: 20, width: 64, height: 36 }, states: [] },
+      { ref: 'tab-feat-text', parentRef: 'tab-feat', role: 'span', name: '精选', bounds: { x: 88, y: 28, width: 32, height: 20 }, states: [] },
+      { ref: 'tab-new', role: 'li', name: '最新', bounds: { x: 156, y: 20, width: 48, height: 36 }, states: [] },
+      { ref: 'tab-new-text', role: 'span', name: '最新', bounds: { x: 164, y: 28, width: 32, height: 20 }, states: [] },
+    ],
+  }
+  const controls = feedControls(page)
+  assert.deepEqual([...controls.keys()], ['精选', '推荐', '最新'])
+  assert.equal(controls.get('推荐').ref, 'tab-rec')
+  assert.equal(controls.get('精选').ref, 'tab-feat')
+  assert.equal(controls.get('最新').ref, 'tab-new')
+  assert.equal(selectedFeed(page), '推荐')
+})
+
+test('BOSS feedControls recognizes real BOSS 精选牛人 / 新牛人 labels and tab-item curr active state', async () => {
+  const { feedControls } = await import('../lib/lib/platforms/boss/feeds.js')
+  const page = {
+    items: [
+      { ref: 'ref_5', role: 'li', tagName: 'li', name: '推荐', bounds: { x: 41, y: 12, width: 32, height: 36 }, states: ['enabled'] },
+      { ref: 'ref_6', role: 'li', tagName: 'li', name: '精选牛人', bounds: { x: 101, y: 12, width: 32, height: 36 }, states: ['enabled'] },
+      { ref: 'ref_7', role: 'div', tagName: 'div', name: '7', parentRef: 'ref_6', bounds: { x: 129, y: 8, width: 16, height: 16 }, states: ['enabled'] },
+      { ref: 'ref_8', role: 'li', tagName: 'li', name: '新牛人', bounds: { x: 161, y: 12, width: 32, height: 36 }, states: ['enabled'] },
+    ],
+  }
+  const controls = feedControls(page)
+  assert.deepEqual([...controls.keys()], ['精选', '推荐', '最新'])
+  assert.equal(controls.get('推荐').ref, 'ref_5')
+  assert.equal(controls.get('精选').ref, 'ref_6')
+  assert.equal(controls.get('最新').ref, 'ref_8')
+})
+
+test('BOSS greeting accepts detail-refined candidate name present in the opened card and rejects unrelated names', async () => {
+  const page = { tabId: 1, snapshotId: 's1', url: entry, items: [] }
+  const card = { sourceTab: '推荐', sourceId: 'card-1', name: '今日活跃', text: '张凌 今日活跃 28岁 5年经验 本科', ref: 'btn-1', openRef: 'name-1', evidenceRefs: ['name-1'] }
+  const key = 'a'.repeat(64)
+  const driver = new BossSourcingDriver({
+    broker: { currentPage: () => page, tools: [], getInspection: () => undefined },
+    job: { jobId: 'j1', jobName: '产品经理', platformJobs: {}, candidates: [{ key, name: '张凌' }] },
+    signal: new AbortController().signal,
+  })
+  driver.opened = card
+  driver.returnToList = async () => {}
+  driver.cards = async () => [card]
+  driver.proof = () => ({ ref: 'pos-1' })
+
+  const payload = await driver.greeting('张凌', key)
+  assert.equal(payload.ref, 'btn-1')
+  assert.equal(payload.candidateKey, key)
+
+  await assert.rejects(() => driver.greeting('李四', key), /boss_greeting_owner_missing/)
+  await assert.rejects(() => driver.greeting('张凌', 'b'.repeat(64)), /boss_greeting_owner_missing/)
 })

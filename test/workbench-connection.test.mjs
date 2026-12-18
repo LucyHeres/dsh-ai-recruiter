@@ -234,3 +234,23 @@ test('sourcing shows auto-connection progress and settles failed before any plat
   assert.equal(locked, false)
   assert.equal(calls.some(call => call.tool === 'browser_begin'), false)
 })
+
+test('workbench state exposes activeOperation while a short browser reservation is in flight', async () => {
+  const { service } = fixture(async () => {})
+  Object.assign(service, {
+    initialized: Promise.resolve(),
+    executors: new Map(),
+    native: () => ({ registered: true, error: '' }),
+    greetingConfig: { dailyLimit: 50 },
+  })
+  assert.equal((await service.state()).activeOperation, null)
+  const release = service.reserve('正在同步平台简历')
+  try {
+    const mid = await service.state()
+    assert.equal(mid.activeJobId, null)
+    assert.equal(mid.activeOperation, '正在同步平台简历')
+  } finally {
+    release()
+  }
+  assert.equal((await service.state()).activeOperation, null)
+})

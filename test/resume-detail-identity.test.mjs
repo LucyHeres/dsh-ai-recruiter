@@ -50,3 +50,42 @@ test('foreground recommended-job header is evidence; a resume job mention or sam
  assert.equal(evidence.position({...p,dialogs:[{ref:'dialog',text:'工作经历：推荐职位：Java开发'}]},job,{ref:'dialog'}),undefined)
  assert.throws(()=>evidence.position({...p,items:p.items.map(i=>i.ref==='dialog'?{...i,states:['blocked_by_dialog']}:i)},job,{ref:'dialog'}),/UNREADABLE/)
 })
+test('standalone detail tab without dialogs binds and verifies refs in the same detail document',()=>{
+ const tabCandidate={key:'tab-candidate',name:'辛女士',resumeText:text.replaceAll('陈先生','辛女士'),sourceUrl:'https://ehire.51job.com/Revision/talent/resume/detail?resumeId=669471715&jobId=159966116'}
+ const tabPage=()=>({tabId:9,snapshotId:'s1',documentId:'tab-doc',url:tabCandidate.sourceUrl,text:'人才ID:669471715\n'+tabCandidate.resumeText,dialogs:[],items:[{ref:'id1',role:'div',name:'辛女士',states:['enabled']},{ref:'hi',role:'div',name:'立即Hi聊',states:['enabled']}]})
+ const p=tabPage(),binding=bindResumeDetail(p,tabCandidate)
+ assert.ok(binding)
+ assert.equal(matchesResumeDetail(binding,p,tabCandidate.key,['hi','id1']),true)
+ const wrongTab=structuredClone(p);wrongTab.tabId=10
+ assert.equal(matchesResumeDetail(binding,wrongTab,tabCandidate.key,['hi','id1']),false)
+ const hiddenBtn=structuredClone(p);hiddenBtn.items[1].states=['hidden']
+ assert.equal(matchesResumeDetail(binding,hiddenBtn,tabCandidate.key,['hi','id1']),false)
+})
+test('standalone detail tab tolerates async UI mutations between read, record and greet while rejecting different resumes',()=>{
+ const cachedResume=[
+  '人才ID:648764142 活跃时间:2026.12.07',
+  '王先生',
+  '24小时内活跃',
+  '26岁 4年经验 本科 现居·青岛',
+  '求职意向：hris专员 北京 全职 1.5-1.8万/月',
+  '工作经历：负责HRIS系统实施与薪酬考勤模块配置优化',
+  '项目经历：主导集团人事数字化平台上线与主数据治理',
+  '教育经历：长春工业大学 信息管理与信息系统 本科',
+  '证书：项目管理专业人员资格认证 PMP',
+ ].join('\n')
+ const tabCandidate={key:'job51-candidate',name:'王先生',resumeText:cachedResume,sourceUrl:'https://ehire.51job.com/Revision/talent/resume/detail?resumeId=648764142&jobId=159966116'}
+ const recordPage={
+  tabId:9,snapshotId:'s-record',documentId:'tab-doc',url:tabCandidate.sourceUrl,dialogs:[],
+  text:cachedResume.replace('24小时内活跃','24小时内活跃\n近期有企业电话沟通过\n立即Hi聊')+'\n相似人才推荐：李女士',
+  items:[{ref:'id1',role:'div',name:'王先生',states:['enabled']},{ref:'hi',role:'button',name:'立即Hi聊',states:['enabled']}],
+ }
+ const binding=bindResumeDetail(recordPage,tabCandidate,cachedResume)
+ assert.ok(binding,'cached read text should bind even when async UI elements appear before record')
+ const greetPage=structuredClone(recordPage)
+ greetPage.snapshotId='s-greet'
+ greetPage.text=cachedResume.replace('电话沟通','').replace('求职意向：','热门标签\n求职意向：')
+ assert.equal(matchesResumeDetail(binding,greetPage,tabCandidate.key,['hi','id1']),true)
+ const otherPerson=structuredClone(greetPage)
+ otherPerson.text='王先生\n工作经历：完全不同的电商直播运营与供应链管理经验，负责千万级GMV增长。'.repeat(4)
+ assert.equal(matchesResumeDetail(binding,otherPerson,tabCandidate.key,['hi','id1']),false)
+})

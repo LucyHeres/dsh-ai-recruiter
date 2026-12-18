@@ -349,3 +349,175 @@ test('workbench resume sync follows the selected round and excludes candidates a
   await assert.rejects(service.syncCommunication({ jobId: 'java', roundId: randomUUID() }, signal()), /没有这轮/)
   assert.equal(service.operation, false)
 }))
+
+test('job51 sync resolves resumeId from legacy detail sourceUrl and expands 更多 before selecting 已投递', async () => withStore(async store => {
+  const calls = []
+  let path = '/Revision/talent/search-recommend', expanded = false, selected = false
+  const tabs = [{ tabId: 9, url: 'https://ehire.51job.com/Revision/talent/search-recommend', active: true }]
+  const snapshot = () => ({
+    tabId: 9, snapshotId: randomUUID(), documentId: 'doc-51', format: 'dom',
+    url: `https://ehire.51job.com${path}`, title: '人才沟通', viewport: { height: 900 }, dialogs: [],
+    items: [
+      item('list', 'main', ''),
+      item('filter-all', 'tab', '全部', { states: selected ? [] : ['selected'] }),
+      item('filter-more', 'button', '更多', { states: [] }),
+      ...(expanded ? [item('filter-delivered', 'button', '已投递', { states: selected ? ['selected'] : [] })] : []),
+      item('row-669471715', 'listitem', '辛女士 29岁', { parentRef: 'list' }),
+      item('name-669471715', 'text', '辛女士', { parentRef: 'row-669471715' }),
+    ],
+    text: '全部 更多 辛女士 29岁',
+  })
+  const transport = async (name, args, toolSignal) => {
+    calls.push({ name, args }); toolSignal?.throwIfAborted()
+    if (name === 'browser_list_tabs') return { tabs }
+    if (name === 'browser_navigate') { path = new URL(args.url).pathname; expanded = false; selected = false; return { tabId: 9, snapshot: snapshot() } }
+    if (name === 'browser_snapshot') return snapshot()
+    if (name === 'browser_inspect_element') {
+      if (args.ref === 'row-669471715' || args.ref === 'name-669471715') {
+        return { element: { tagName: 'li', attributes: { 'data-resume-id': '669471715' } } }
+      }
+      return { element: { tagName: 'button', attributes: { class: args.ref === 'filter-delivered' && selected ? 'active' : '' } } }
+    }
+    if (name === 'browser_click') {
+      if (args.ref === 'filter-more') expanded = true
+      if (args.ref === 'filter-delivered') selected = true
+      return { snapshot: snapshot() }
+    }
+    if (name === 'browser_scroll') return { snapshot: snapshot() }
+    throw new Error(`Unexpected ${name}`)
+  }
+  const broker = new AgentBrowserTools(infos, transport, { origins: ['https://ehire.51job.com'], confirmationId: 'read-only', observationFormat: 'dom', signal: signal() })
+  broker.setBeforeCall(async call => assertCommunicationRead(call, broker.currentPage()))
+  const legacyCandidate = {
+    key: hash(['job51', 'legacy-text']), platform: 'job51', name: '辛女士', profileUrl: '',
+    sourceUrl: 'https://ehire.51job.com/Revision/talent/resume/detail?resumeId=669471715&fromModule=talentRecommend',
+    collectedAt: '2026-12-10', scope: 'online', resumeText: '在线履历', fields: [], assessments: [], score: 90, coverage: 90,
+  }
+  const listOnlyCandidate = {
+    ...legacyCandidate, key: hash(['job51', 'list-only']),
+    sourceUrl: 'https://ehire.51job.com/Revision/talent/search-recommend',
+  }
+  const result = await syncPlatformCommunication(broker, 'job51', [legacyCandidate], store, signal())
+  assert.equal(result.status, 'completed')
+  assert.equal(result.unidentified, 0)
+  assert.equal(result.matched, 1)
+  assert.equal(result.updated, 1)
+  assert.deepEqual(calls.filter(c => c.name === 'browser_click').map(c => c.args.ref), ['filter-more', 'filter-delivered'])
+  assert.equal(candidateResumeReceipt(legacyCandidate, await readCandidateContacts(store)).resumeReceived, true)
+
+  const unidentified = await syncPlatformCommunication(broker, 'job51', [listOnlyCandidate], store, signal())
+  assert.equal(unidentified.unidentified, 1)
+  assert.equal(unidentified.matched, 0)
+}))
+
+test('BOSS platformIdentity geek tokens match geek-item DOM and getBossFriendListV2 network JSON, and AI fallback resolves historical BOSS candidates', async () => withStore(async store => {
+  assert.deepEqual(
+    communicationIdentityTokens('boss', { platformIdentity: { kind: 'geek', id: '12345678', source: 'network' } }, origin('boss')),
+    ['geek:12345678'],
+  )
+  const netInfos = [
+    ...infos,
+    { name: 'browser_wait', annotations: { readOnlyHint: true }, _meta: { browserAgent: { available: true } },
+      inputSchema: { type: 'object', properties: { tabId: { type: 'integer' }, condition: { type: 'object' }, timeoutMs: { type: 'integer' } }, required: ['tabId'], additionalProperties: false } },
+    toolInfo('browser_network_requests', true, ['tabId', 'urlPattern'], ['tabId']),
+    { name: 'browser_network_response', annotations: { readOnlyHint: true }, _meta: { browserAgent: { available: true } },
+      inputSchema: { type: 'object', properties: { tabId: { type: 'integer' }, responseRef: { type: 'string' }, maxBytes: { type: 'integer' } }, required: ['tabId', 'responseRef'], additionalProperties: false } },
+  ]
+  let path = '/web/chat/recommend', view = 'all', reqSeq = 0
+  const network = [
+    { responseRef: 'prior-all', url: 'https://www.zhipin.com/wapi/zprelation/friend/getBossFriendListV2.json', method: 'GET', status: 200, finished: true, mimeType: 'application/json' },
+  ]
+  const bodies = new Map([
+    ['prior-all', { code: 0, zpData: { hasMore: false, result: [
+      { uid: 99999999, encryptUid: 'enc_unfiltered', name: '仅打招呼候选人', friendSource: 0 },
+    ] } }],
+  ])
+  const snapshot = () => page('boss', [
+    item('filter-all', 'div', '全部', { states: view === 'all' ? ['selected'] : [] }),
+    item('filter-received', 'div', '已获取简历', { states: view === 'resume_received' ? ['selected'] : [] }),
+    item('time-1', 'span', '13:08'),
+    item('name-1', 'span', '乔昌禹'),
+    item('time-2', 'span', '昨天'),
+    item('name-2', 'span', '林某'),
+  ], path)
+  const transport = async (name, args, toolSignal) => {
+    toolSignal?.throwIfAborted()
+    if (name === 'browser_list_tabs') return { tabs: [{ tabId: 8, url: 'https://www.zhipin.com/web/chat/recommend', active: true }] }
+    if (name === 'browser_wait') return { conditionMet: true }
+    if (name === 'browser_navigate') { path = new URL(args.url).pathname; view = 'all'; return { tabId: 8, snapshot: snapshot() } }
+    if (name === 'browser_snapshot') return snapshot()
+    if (name === 'browser_inspect_element') {
+      if (args.ref === 'time-1') return { element: { tagName: 'span', attributes: { class: 'time' } }, ancestors: [{ tagName: 'div', attributes: { class: 'geek-item', id: '_12345678-0' } }] }
+      if (args.ref === 'time-2') return { element: { tagName: 'span', attributes: { class: 'time' } }, ancestors: [{ tagName: 'div', attributes: { class: 'geek-item', id: '_87654321-0' } }] }
+      return { element: { tagName: 'div', attributes: { class: args.ref === 'filter-received' && view === 'resume_received' ? 'active' : '' } } }
+    }
+    if (name === 'browser_click') {
+      if (args.ref === 'filter-received') {
+        view = 'resume_received'
+        const ref = `fresh-received-${++reqSeq}`
+        network.push({ responseRef: ref, url: 'https://www.zhipin.com/wapi/zprelation/friend/getBossFriendListV2.json', method: 'GET', status: 200, finished: true, mimeType: 'application/json' })
+        bodies.set(ref, { code: 0, zpData: { hasMore: false, result: [
+          { uid: 12345678, encryptUid: 'enc_qiao', name: '乔昌禹', friendSource: 0 },
+          { uid: 87654321, encryptUid: 'enc_lin', name: '林某', friendSource: 0 },
+        ] } })
+      }
+      return { snapshot: snapshot() }
+    }
+    if (name === 'browser_network_requests') return { requests: network }
+    if (name === 'browser_network_response') return { data: bodies.get(args.responseRef) }
+    if (name === 'browser_scroll') return { snapshot: snapshot() }
+    throw new Error(`Unexpected ${name}`)
+  }
+  const broker = new AgentBrowserTools(netInfos, transport, {
+    origins: ['https://www.zhipin.com'],
+    hostTools: ['browser_network_response'],
+    confirmationId: 'read-only', observationFormat: 'dom', signal: signal(),
+  })
+  broker.setBeforeCall(async call => assertCommunicationRead(call, broker.currentPage()))
+
+  // 1) 新采集的 BOSS 候选人（有 geek platformIdentity）：1 人已发简历、1 人未发简历（但在 prior-all 中），
+  //    不会误读 prior-all，且因 hasMore=false 正常 completed 而非报“尚未读取完整”。
+  const newMatched = {
+    ...person('12345678', 'boss'),
+    name: '乔昌禹', profileUrl: '', sourceUrl: 'https://www.zhipin.com/web/chat/recommend',
+    platformIdentity: { kind: 'geek', id: '12345678', source: 'network' },
+  }
+  const newUnmatched = {
+    ...person('99999999', 'boss'),
+    name: '仅打招呼候选人', profileUrl: '', sourceUrl: 'https://www.zhipin.com/web/chat/recommend',
+    platformIdentity: { kind: 'geek', id: '99999999', source: 'network' },
+  }
+  const resNew = await syncPlatformCommunication(broker, 'boss', [newMatched, newUnmatched], store, signal())
+  assert.equal(resNew.status, 'completed')
+  assert.equal(resNew.unidentified, 0)
+  assert.equal(resNew.matched, 1)
+  assert.equal(resNew.updated, 1)
+  assert.equal(candidateResumeReceipt(newMatched, await readCandidateContacts(store)).resumeReceived, true)
+  assert.equal(candidateResumeReceipt(newUnmatched, await readCandidateContacts(store)).resumeReceived, false)
+
+  // 2) 历史 BOSS 候选人（无 platformIdentity / 无 profileUrl）：在有 AI 助手时完成页面核对，不报 partial 错。
+  const legacyQiao = {
+    ...person('legacy_qiao', 'boss'),
+    key: hash(['boss', 'legacy-qiao']),
+    name: '乔昌禹', profileUrl: '', sourceUrl: 'https://www.zhipin.com/web/chat/recommend',
+    platformIdentity: undefined,
+  }
+  const legacyGuo = {
+    ...person('legacy_guo', 'boss'),
+    key: hash(['boss', 'legacy-guo']),
+    name: '郭一聪', profileUrl: '', sourceUrl: 'https://www.zhipin.com/web/chat/recommend',
+    platformIdentity: undefined,
+  }
+  const assist = async () => ({ action: 'ready', reason: '已就绪', evidence: ['已获取简历'] })
+  assist.matchCandidates = async ({ candidates }) => ({
+    visibleCount: 2,
+    matches: candidates.map((c, i) => c.name === '乔昌禹' ? { candidateIndex: i, evidence: '乔昌禹', reason: '姓名一致' } : null).filter(Boolean),
+  })
+  const resLegacy = await syncPlatformCommunication(broker, 'boss', [legacyQiao, legacyGuo], store, signal(), assist)
+  assert.equal(resLegacy.status, 'completed')
+  assert.equal(resLegacy.unidentified, 0)
+  assert.equal(resLegacy.matched, 1)
+  assert.equal(resLegacy.updated, 1)
+  assert.equal(candidateResumeReceipt(legacyQiao, await readCandidateContacts(store)).resumeReceived, true)
+  assert.equal(candidateResumeReceipt(legacyGuo, await readCandidateContacts(store)).resumeReceived, false)
+}))

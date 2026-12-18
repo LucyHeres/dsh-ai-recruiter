@@ -24,6 +24,6 @@ export const liepinPlatform: RecruitmentPlatform = {
   communicationSync: {
     origins: LIEPIN_RESUME_ORIGINS,
     hostTools: ['browser_network_response', 'artifact_read'],
-    sync: (broker, candidates, store, signal) => syncLiepinResumes(broker, candidates, store, signal),
+    sync: (broker, candidates, store, signal, assist) => syncLiepinResumes(broker, candidates, store, signal, { assist }),
   },
 }

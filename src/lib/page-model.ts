@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { recruiterMessageSource as source } from './llm-message-source.js'
 import { BlockAssembler, createUserMessage, type GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { z } from 'zod'
@@ -19,6 +20,7 @@ export function hostPagePlanner<T>(ctx: Context, schema: z.ZodType<T>, system: s
     if (!llm || !route?.provider || !route.model) throw new Error('招聘工作台需要宿主模型服务和默认模型，请在薪灵模型设置中完成配置')
     assertHostModelProvider(llm, route.provider)
     if (feature === 'greeting' || feature === 'resume') return nativePagePlanner(llm, route, schema, system, feature, logger)
+    const sessionId = randomUUID() as GenerateOptions['sessionId']
     return {
       async decide(observation, signal) {
         const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(90000)])
@@ -29,7 +31,7 @@ export function hostPagePlanner<T>(ctx: Context, schema: z.ZodType<T>, system: s
           const started = Date.now(), assembler = new BlockAssembler()
           let finished = false
           try {
-            for await (const chunk of llm.stream({ ...route, system: `${system}\nJSON Schema: ${JSON.stringify(z.toJSONSchema(schema))}`, messages, maxTokens: 4096, signal: requestSignal })) {
+            for await (const chunk of llm.stream({ ...route, sessionId, system: `${system}\nJSON Schema: ${JSON.stringify(z.toJSONSchema(schema))}`, messages, maxTokens: 4096, signal: requestSignal })) {
               if (chunk.type === 'finish') finished = true
               assembler.push(chunk)
             }

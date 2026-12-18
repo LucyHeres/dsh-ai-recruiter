@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { AgentBrowserTools } from '../agent-browser-tools.js'
@@ -27,6 +28,8 @@ function joinTranscriptions(parts: string[]) {
 export function visualResumeReader(broker: AgentBrowserTools, call: Call, agent: BrowserAgentRunner,
   progress: (message: string) => Promise<void>) {
   const cache = new Map<string, Cached>()
+  // Acknowledge only after validating every chunk. The final image expires with the task.
+  let consumedImageId: string | undefined
   return async (initial: any, name: string, signal: AbortSignal): Promise<VisualResume> => {
     const documentId = initial.documentId, frameId = initial.frameId, tabId = initial.tabId
     const execute = (name: string, args: Record<string, unknown>) => {
@@ -45,11 +48,13 @@ export function visualResumeReader(broker: AgentBrowserTools, call: Call, agent:
     const capture = async (page: any, canvas: any) => {
       const policy = { allowedOrigins: [new URL(page.url).origin], riskLevel: 'read' }
       const value = await call('browser_capture_content', { tabId, frameId, snapshotId: page.snapshotId,
-        documentId, ref: canvas.ref, format: 'image', policy }, signal)
+        documentId, ref: canvas.ref, format: 'image', ...(consumedImageId ? { replaceImageId: consumedImageId } : {}), policy }, signal)
       if (!value?.captureId || value.mimeType !== 'image/png') throw new Error('RESUME_IMAGE_CAPTURE_FAILED')
       const file = await readCapturedFile(value.captureId, args => call('artifact_read', { ...args, policy }, signal), signal)
       const data = new Uint8Array(await file.blob.arrayBuffer())
-      return { data: resumeImageOnWhite(data), mediaType: 'image/png' as const, hash: createHash('sha256').update(data).digest('hex') }
+      consumedImageId = value.captureId
+      const visible = resumeImageOnWhite(data)
+      return { data: visible, mediaType: 'image/png' as const, hash: createHash('sha256').update(visible).digest('hex') }
     }
     const scroll = async (page: any, canvas: any, deltaY: number) => {
       await execute('browser_scroll', { tabId, snapshotId: page.snapshotId, ref: canvas.ref, deltaY, purpose: 'navigation' })
@@ -58,9 +63,22 @@ export function visualResumeReader(broker: AgentBrowserTools, call: Call, agent:
     let view = await current()
     const previous = cache.get(key)
     if (previous) {
-      const image = await capture(view.page, view.canvas)
-      if (view.canvas.bounds.y !== previous.lastY || image.hash !== previous.lastHash) throw new Error('CANDIDATE_EVIDENCE_CHANGED: 简历图片在评估期间发生变化，请重新核验当前候选人')
-      return previous
+      // Re-align the same bound document, then require an exact match of visible pixels.
+      const matches = async () => view.canvas.bounds.y === previous.lastY
+        && (await capture(view.page, view.canvas)).hash === previous.lastHash
+      if (await matches()) return previous
+      const moved = view.canvas.bounds.y !== previous.lastY
+      await progress(moved ? '简历滚动位置变化，正在复核原图片' : '简历末段图片变化，正在重新核验')
+      for (let step = 0; step < 40 && view.canvas.bounds.y !== previous.lastY; step++) {
+        const delta = previous.lastY - view.canvas.bounds.y
+        await scroll(view.page, view.canvas, Math.max(-900, Math.min(900, delta)))
+        view = await current()
+        if (Math.abs(previous.lastY - view.canvas.bounds.y) >= Math.abs(delta)) break
+      }
+      await delay(300, undefined, { signal })
+      view = await current()
+      if (await matches()) return previous
+      throw new Error('CANDIDATE_EVIDENCE_CHANGED: 简历末段图片复核未通过')
     }
     for (let step = 0; view.canvas.bounds.y > 2; step++) {
       if (step >= 40) throw new Error('RESUME_SCROLL_NO_PROGRESS')

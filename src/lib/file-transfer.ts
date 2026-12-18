@@ -44,7 +44,15 @@ export async function uploadCapturedFile(urlValue: string, file: CapturedFile,
   if (!file.blob.size || file.blob.size > MAX_BYTES) throw new Error('ARTIFACT_SIZE_INVALID')
   const combined = signal ? AbortSignal.any([signal, AbortSignal.timeout(90000)]) : AbortSignal.timeout(90000)
   const body = new FormData()
-  body.append('file', file.blob, file.fileName.replace(/[\\/\x00-\x1f]/g, '_').slice(0, 160) || 'resume.bin')
+  const rawName = file.fileName.replace(/[\\/\x00-\x1f]/g, '_').trim().slice(0, 150) || 'resume.bin'
+  const mimeExt: Record<string, string> = {
+    'application/pdf': '.pdf',
+    'application/msword': '.doc',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  }
+  const ext = mimeExt[file.blob.type.split(';')[0]!.trim().toLowerCase()]
+  const safeFileName = ext && !/\.[a-z0-9]{1,8}$/i.test(rawName) ? `${rawName}${ext}` : rawName
+  body.append('file', file.blob, safeFileName)
   const init: RequestInit = { method: 'POST', body, credentials: 'omit', redirect: 'error', signal: combined }
   const secrets = [url.searchParams.get('token')!, file.fileName]
   const http = new HttpLog(logger, url.href, init, { operation: 'uploadFile', authMode: 'signed-url' }, secrets)

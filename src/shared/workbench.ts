@@ -21,6 +21,8 @@ export const PLATFORMS = {
     origins: ['https://lpt.liepin.com', 'https://www.liepin.com', 'https://passport.liepin.com'] },
   boss: { label: 'BOSS 直聘', channelType: 11, url: 'https://www.zhipin.com/web/chat/recommend', searchUrl: undefined,
     origins: ['https://www.zhipin.com', 'https://login.zhipin.com'] },
+  job51: { label: '前程无忧', channelType: 3, url: 'https://ehire.51job.com/Revision/talent/search-recommend', searchUrl: 'https://ehire.51job.com/Revision/talent/search',
+    origins: ['https://ehire.51job.com', 'https://ehirej.51job.com', 'https://www.51job.com', 'https://login.51job.com', 'https://mkt.51job.com'] },
 } as const
 export type Platform = keyof typeof PLATFORMS
 /** 稳定的平台 key 顺序，供运行时 zod 枚举与遍历使用。 */
@@ -55,7 +57,7 @@ export interface ConnectionState {
 }
 export type TaskResultStage = 'sending' | 'succeeded' | 'unknown' | 'skipped' | 'failed'
 /** Observed website identity, never supplied by the task model. */
-export type PlatformCandidateIdentity = { kind: 'resume'; id: string; source: 'card_class' }
+export type PlatformCandidateIdentity = { kind: 'resume' | 'geek'; id: string; source: 'card_class' | 'detail_url' | 'card_attr' | 'network' }
 export interface TaskResult {
   key: string
   name: string
@@ -71,6 +73,10 @@ export interface TaskResult {
   platformIdentity?: PlatformCandidateIdentity
   /** Hashes of verified older identity formats for cross-version history. */
   identityAliases?: string[]
+  /** 批量入库时的来源平台与职位匹配信息。 */
+  platform?: Platform
+  appliedJobName?: string
+  matchedJobName?: string
 }
 export interface WorkbenchJob {
   /** Display history was cleared; minimal execution receipts may remain. */
@@ -80,6 +86,10 @@ export interface WorkbenchJob {
   kind: TaskKind
   id: string
   platform: Platform
+  /** 多渠道批量入库时选择的渠道列表；单渠道任务缺省。 */
+  platforms?: Platform[]
+  /** 职位关联模式：manual 为指定单职位，auto 为按候选人投递职位自动匹配。 */
+  jobMatchMode?: 'auto' | 'manual'
   tabId?: number
   source?: 'workbench' | 'chat'
   sessionId?: string
@@ -87,7 +97,7 @@ export interface WorkbenchJob {
   jobName?: string
   jobId?: string
   destinationLabel?: string
-  resumeSource?: 'platform_received'
+  resumeSource?: 'platform_received' | 'local_files'
   limit: number
   phase?: string
   nextActionAt?: string
@@ -135,6 +145,7 @@ export interface WorkbenchState {
   extensionInstallation: ExtensionInstallation
   jobs: WorkbenchJob[]
   activeJobId: string | null
+  activeOperation?: string | null
   nativeConnection: { registered: boolean; error: string }
   dailyUsage: Record<Platform, number>
   dailyLimit: number
@@ -179,6 +190,7 @@ export const RESUME_DEFAULTS = {
   channel: '0',
   delivery: '1',
 } as const
+export const AUTO_MATCH_JOB_ID = '__auto__' as const
 
 export interface ResumeOptions {
   jobs: { id: string; label: string }[]

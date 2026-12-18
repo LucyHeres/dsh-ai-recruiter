@@ -25,7 +25,8 @@ const normalize = (value: unknown) => String(value ?? '').replace(/\s+/g, ' ').t
 
 /** 去掉平台附加的活跃状态，避免同一人因状态变化被当成两个人。 */
 const stripActivity = (value: string) => value
-  .replace(/刚刚活跃|今天活跃|\d+分钟前活跃|\d+小时前活跃|\d+天内活跃|近期活跃|本周活跃|最近活跃|最近关注|未读|已读/g, ' ')
+  .replace(/刚刚活跃|今[天日]活跃|昨[天日]活跃|24小时内活跃|\d+分钟前活跃|\d+小时前活跃|\d+[天日周]内活跃|\d+个?月内活跃|近期活跃|本[周月年]活跃|今年活跃|近半年活跃|半年前活跃|最近活跃|最近关注|未读|已读/g, ' ')
+  .replace(/(?:^|\s)(?:在线|离线)(?=\s|$)/g, ' ')
   .replace(/\s+/g, ' ')
   .trim()
 
@@ -45,15 +46,16 @@ function isNavigationLabel(identity: string): boolean {
 }
 
 const nonNames = new Set(['本科', '硕士', '博士', '大专', '中专', '高中', '应届', '在职', '离职', '面议', '不限'])
+const isNonName = (token: string) => nonNames.has(token) || /活跃$|^(?:在线|离线)$/.test(token)
 /** 姓名：优先"X先生/女士/同学"；BOSS 卡片以薪资开头，姓名紧挨年龄。 */
 function readName(body: string): string | null {
   const titled = /([\u4e00-\u9fa5A-Za-z·]{1,12}(?:先生|女士|同学))/.exec(body)
   if (titled) return titled[1]
   const beforeAge = /(?:^|\s)([\u4e00-\u9fa5A-Za-z·]{2,12})\s+(?=\d{2}\s*岁)/.exec(body)
-  if (beforeAge && !nonNames.has(beforeAge[1])) return beforeAge[1]
+  if (beforeAge && !isNonName(beforeAge[1])) return beforeAge[1]
   const leading = /^(?:(?:\d+(?:\.\d+)?-\d+(?:\.\d+)?[Kk]|面议)\s+)?([\u4e00-\u9fa5A-Za-z·]{2,12})(?=\s|\d)/.exec(body)
   // 纯数字/纯符号前缀不是姓名。
-  return leading && !nonNames.has(leading[1]) && /[\u4e00-\u9fa5A-Za-z]/.test(leading[1]) ? leading[1] : null
+  return leading && !isNonName(leading[1]) && /[\u4e00-\u9fa5A-Za-z]/.test(leading[1]) ? leading[1] : null
 }
 
 /** 学历：页面给出的最高一项。 */

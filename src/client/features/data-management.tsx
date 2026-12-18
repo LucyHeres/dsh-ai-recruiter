@@ -6,7 +6,7 @@ type Rpc = <T>(method: string, request?: unknown, signal?: AbortSignal) => Promi
 const labels: Record<DataGroup, string> = { tasks: '任务记录数据', talents: '人才列表数据' }
 const descriptions: Record<DataGroup, string> = {
   tasks: '将删除本机任务历史和操作日志，人才列表会保留。',
-  talents: '将删除本机人才列表、简历分析、附件链接和旧附件副本，任务历史会保留。',
+  talents: '将删除本机人才列表、寻访明细、简历分析、附件链接和旧附件副本，任务历史会保留。',
 }
 const size = (bytes: number) => bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB`
   : bytes >= 1024 ** 2 ? `${(bytes / 1024 ** 2).toFixed(1)} MB` : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`

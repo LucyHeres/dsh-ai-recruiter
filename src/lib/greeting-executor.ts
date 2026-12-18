@@ -2,6 +2,7 @@ import { greetingHistory, greetingRows } from './greeting-history.js'
 import { createHash, randomInt } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { safeError } from './task-error.js'
+import { releaseOwnedBrowser, type BrowserOwnership } from './browser-release.js'
 import { logError, type DeveloperLog } from './developer-log.js'
 import { pageFailureDetail } from './browser-errors.js'
 import { Store } from './store.js'
@@ -26,7 +27,7 @@ export class GreetingExecutor {
   private readonly sleep: (milliseconds: number, signal: AbortSignal) => Promise<void>
   constructor(private readonly store: Store,
     private readonly call: (tool: string, args?: Record<string, unknown>, signal?: AbortSignal) => Promise<any>,
-    private readonly begin: (signal?: AbortSignal) => Promise<void>, private readonly plannerOf: () => GreetingPlanner,
+    private readonly begin: (signal?: AbortSignal) => Promise<BrowserOwnership | void>, private readonly plannerOf: () => GreetingPlanner,
     private readonly logger?: DeveloperLog, configured: Partial<GreetingPolicy> = {}, timing: Timing = {}) {
     this.policy = greetingPolicy(configured)
     this.clock = timing.now ?? Date.now
@@ -43,7 +44,7 @@ export class GreetingExecutor {
   }
   async run(job: GreetingJob, signal: AbortSignal) {
     await this.store.locked('workbench-browser', async () => {
-      let owned = false, frameId: number | undefined, invalidActions = 0, sent = 0, batch = 0
+      let owned = false, ownedSession: BrowserOwnership | undefined, frameId: number | undefined, invalidActions = 0, sent = 0, batch = 0
       let batchSize = randomInt(this.policy.batchMin, this.policy.batchMax + 1), nextSendAt = 0, waitingSince: number | undefined
       let pending: { result: TaskResult; operation: PageOperation } | undefined
       const policy = { allowedOrigins: [...PLATFORMS[job.platform].origins], maxWrites: 1000 }
@@ -61,7 +62,7 @@ export class GreetingExecutor {
         const planner = this.plannerOf() // No fallback to the former page rules when the model is unavailable.
         if (dailyUsage(await greetingHistory(this.store))[job.platform] >= this.policy.dailyLimit) throw new Error(`该平台今天已达到 ${this.policy.dailyLimit} 次沟通上限`)
         await this.progress(job, 'connecting', '正在连接浏览器')
-        await this.begin(signal); owned = true; job.status = 'running'
+        ownedSession = await this.begin(signal) ?? undefined; owned = true; job.status = 'running'
         if (!job.tabId) {
           const target = new URL(PLATFORMS[job.platform].url)
           const existing = ((await call('browser_list_tabs')).tabs ?? []).filter((tab: any) => {
@@ -253,7 +254,7 @@ export class GreetingExecutor {
         this.logger?.write(signal.aborted ? 'warn' : 'error', 'greeting.interrupted', { ...logError(error), phase: job.phase })
       } finally {
         delete job.nextActionAt
-        if (owned) try { await this.call('browser_finish') } catch { job.detail += '；浏览器执行权尚未确认释放' }
+        if (owned) try { await releaseOwnedBrowser((tool, args, releaseSignal) => this.call(tool, args, releaseSignal), ownedSession) } catch { job.detail += '；浏览器执行权尚未确认释放' }
         await this.progress(job, 'finished', job.detail)
       }
     })

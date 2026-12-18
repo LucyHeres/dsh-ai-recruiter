@@ -316,6 +316,7 @@ const TOOLS = [
       selector: { type: 'string', description: 'CSS 选择器' },
       ...REF_PROPS,
       format: { type: 'string', description: '默认 html' },
+      replaceImageId: { type: 'string', description: '本任务已完整读取、可被下一张图片替换的临时截图 ID' },
       fileName: { type: 'string' }
     },
     required: ['tabId']

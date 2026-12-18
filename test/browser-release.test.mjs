@@ -34,3 +34,22 @@ test('busy timeout does not force finish and legacy begin gets only its original
   await releaseOwnedBrowser(async name => { calls.push(name) }, undefined)
   assert.deepEqual(calls, ['browser_finish'])
 })
+
+test('transient BROWSER_AGENT_BUSY on finish retries within the release window', async () => {
+  const calls = []; let clock = 0, finishes = 0
+  await releaseOwnedBrowser(async name => {
+    calls.push(name)
+    if (name === 'browser_finish' && ++finishes === 1) throw new Error('BROWSER_AGENT_BUSY')
+    return { workflowTaskId: 'owned', executionOwner: 'local', busy: false, queueLength: 0 }
+  }, { workflowTaskId: 'owned' }, { now: () => clock, sleep: async ms => { clock += ms }, timeoutMs: 500 })
+  assert.deepEqual(calls, ['browser_status', 'browser_finish', 'browser_status', 'browser_finish'])
+})
+
+test('already-released workflow resolves cleanly without extra finish', async () => {
+  const calls = []
+  await releaseOwnedBrowser(async name => {
+    calls.push(name)
+    return { workflowTaskId: null, executionOwner: null, busy: false, queueLength: 0 }
+  }, { workflowTaskId: 'owned' })
+  assert.deepEqual(calls, ['browser_status'])
+})

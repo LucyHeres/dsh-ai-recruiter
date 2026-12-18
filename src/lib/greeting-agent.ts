@@ -17,6 +17,7 @@ import { normalized, recoverablePageError } from './page-actions.js'
 import { PageOperation } from './page-operation.js'
 import { runRecruitmentAgent } from './recruitment-presets.js'
 import { safeError } from './task-error.js'
+import { releaseOwnedBrowser, type BrowserOwnership } from './browser-release.js'
 import { logError, type DeveloperLog } from './developer-log.js'
 import { PLATFORMS, greetingEntry, type GreetingJob, type TaskResult } from '../shared/workbench.js'
 import { greetingLabels, completedGreetingLabels } from './recruitment-controls.js'
@@ -44,7 +45,7 @@ export class GreetingAgent {
   private nextSendAt = 0
   constructor(private readonly store: Store,
     private readonly call: (tool: string, args?: Record<string, unknown>, signal?: AbortSignal) => Promise<any>,
-    private readonly begin: (signal?: AbortSignal) => Promise<void>, private readonly listTools: (signal?: AbortSignal) => Promise<McpToolInfo[]>,
+    private readonly begin: (signal?: AbortSignal) => Promise<BrowserOwnership | void>, private readonly listTools: (signal?: AbortSignal) => Promise<McpToolInfo[]>,
     private readonly agentOf: () => BrowserAgentRunner, private readonly logger?: DeveloperLog,
     configured: Partial<GreetingPolicy> = {}, private readonly timing: { now?: () => number; sleep?: (ms: number, signal: AbortSignal) => Promise<void> } = {}) {
     this.policy = greetingPolicy(configured)
@@ -64,7 +65,7 @@ export class GreetingAgent {
   }
   async run(job: GreetingJob, signal: AbortSignal) {
     await this.store.locked('workbench-browser', async () => {
-      let owned = false, finished = false, sent = 0
+      let owned = false, ownedSession: BrowserOwnership | undefined, finished = false, sent = 0
       let pending: { result: TaskResult; operation: PageOperation; dispatched: boolean; selection: z.infer<typeof candidate> } | undefined
       let verifiedPositionDocument: string | undefined
       let searchReady = job.mode !== 'search', searchSnapshot: string | undefined
@@ -87,7 +88,7 @@ export class GreetingAgent {
         }
         await quota()
         await this.progress(job, 'connecting', '正在连接浏览器和读取实际工具能力')
-        await this.begin(signal); owned = true; job.status = 'running'
+        ownedSession = await this.begin(signal) ?? undefined; owned = true; job.status = 'running'
         const broker: AgentBrowserTools = new AgentBrowserTools(await this.listTools(signal), this.call, { origins, signal, confirmationId: `greeting-${job.id}`,
           observationWait: (name, args) => {
             const target = args.tabId && args.ref ? broker.getPage(args.tabId, args.snapshotId).items.find((item: any) => item.ref === args.ref) : undefined
@@ -290,7 +291,7 @@ export class GreetingAgent {
         this.logger?.write('warn', 'greeting.interrupted', { ...logError(error), phase: job.phase })
       } finally {
         delete job.nextActionAt
-        if (owned) try { await this.call('browser_finish') } catch { job.detail += '；浏览器执行权尚未确认释放' }
+        if (owned) try { await releaseOwnedBrowser((tool, args, releaseSignal) => this.call(tool, args, releaseSignal), ownedSession) } catch { job.detail += '；浏览器执行权尚未确认释放' }
         await this.progress(job, 'finished', job.detail)
       }
     })

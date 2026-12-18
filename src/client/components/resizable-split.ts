@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react'
 
 export const SPLIT_LIST_MIN = 380
 export const SPLIT_DETAIL_MIN = 320
-const DEFAULT_RATIO = 1.3 / 2.3
+const DEFAULT_RATIO = 0.38
 const STORAGE_KEY = 'dsh-ai-recruiter:candidate-split-ratio:v1'
 
 /** Pointer frames change only column geometry, without rerendering resumes. */

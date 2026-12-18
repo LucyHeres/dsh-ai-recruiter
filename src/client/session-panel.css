@@ -25,7 +25,7 @@
 .air-session-panel .air-hunt-progress .air-sourcing-run { display: block; padding: 0 14px 10px; }
 .air-session-panel .air-sourcing-run-summary { display: grid; grid-template-columns: auto 1fr; gap: 5px 10px; align-items: center; }
 .air-session-panel .air-sourcing-run-summary .air-progress-track { grid-column: 2; grid-row: 1; width: 100%; }
-.air-session-panel .air-sourcing-phase { grid-column: 1 / -1; font-size: 11px; }
+.air-session-panel .air-sourcing-phase { grid-column: 1 / -1; justify-self: start; font-size: 11px; }
 .air-session-panel .air-sourcing-run-meta { display: none; }
 .air-session-panel .air-hunt-metrics { flex-wrap: wrap; gap: 3px 12px; padding: 5px 0; font-size: 11px; }
 .air-session-panel .air-hunt-metrics span:last-child { display: none; }
@@ -54,10 +54,10 @@
 .air-session-panel .air-sourcing-results.is-detail-open > :is(.air-sourcing-detail,.air-sourcing-detail-placeholder) { display: block; height: 100%; overflow: auto; }
 .air-session-panel .air-sourcing:has(> .is-detail-open) > :is(.air-hunt-progress,.air-talent-toolbar) { display: none; }
 .air-session-panel .air-sourcing-back { display: inline-flex; margin-bottom: 6px; }
-.air-session-panel .air-sourcing-detail-header { padding: 10px 14px; }
+.air-session-panel .air-sourcing-detail-header { padding: 12px 14px 10px; }
 .air-session-panel .air-sourcing-detail-body { padding: 12px 14px; }
-.air-session-panel .air-sourcing-detail-footer { padding: 6px 14px; }
-.air-session-panel .air-sourcing-facts { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px 14px; }
+.air-session-panel .air-sourcing-detail-footer { padding: 8px 14px; }
+.air-session-panel .air-sourcing-facts { gap: 2px 0; }
 .air-session-panel .is-compact.is-settings-open > :not(.air-compact-settings):not(.air-alert):not(.air-pending) { display: none; }
 .air-session-panel .air-compact-settings { overflow: auto; flex: 1; min-height: 0; flex-shrink: 1; padding: 0 14px 16px; }
 .air-compact-settings > header { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; padding: 10px 0; background: var(--air-surface); border-bottom: 1px solid var(--air-divider); }

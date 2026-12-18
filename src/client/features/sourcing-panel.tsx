@@ -1,16 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { ArrowLeftIcon, ArrowRightIcon, GearIcon, ChevronDownIcon, ExternalLinkIcon, PlayIcon, ReloadIcon, StopIcon, DownloadIcon, FileTextIcon, CheckIcon, UploadIcon, MixerHorizontalIcon, CheckCircledIcon, ExclamationTriangleIcon, BackpackIcon, ReaderIcon, MagnifyingGlassIcon, Cross2Icon } from '@radix-ui/react-icons'
+import { ArrowLeftIcon, ArrowRightIcon, GearIcon, ChevronDownIcon, ExternalLinkIcon, PlayIcon, ReloadIcon, StopIcon, DownloadIcon, FileTextIcon, UploadIcon, MixerHorizontalIcon, CheckIcon, CheckCircledIcon, ExclamationTriangleIcon, InfoCircledIcon, MagnifyingGlassIcon, Cross2Icon, StarFilledIcon, Half2Icon, QuestionMarkCircledIcon, DotFilledIcon } from '@radix-ui/react-icons'
 import { PLATFORMS, type JobOption, type Platform, type WorkbenchJob, type WorkbenchState } from '../../shared/workbench.js'
 import { SelectMenu } from '../components/select-menu.js'
+import { ScreeningButton, renderAssessments } from './screening-review.js'
 import { SidePanel } from '../components/side-panel.js'
 import { JobDescription } from '../components/job-description.js'
-import type { CommunicationSyncResult, SourcingCandidateDetail, SourcingJob, SourcingRun, SourcingPosition, SourcingResults, SourcingResultCandidate, ReceivedResumeAttachment, ResumeDownloadChunk, CandidateListProfile } from '../../shared/sourcing.js'
+import type { CommunicationSyncResult, SourcingCandidate, SourcingCandidateDetail, SourcingJob, SourcingRun, SourcingPosition, SourcingRequirements, SourcingResults, SourcingResultCandidate, ReceivedResumeAttachment, ResumeDownloadChunk, CandidateListProfile } from '../../shared/sourcing.js'
 import { readResumeDownload } from '../received-resume-download.js'
-import { sourcingRunNotice } from '../../shared/sourcing-status.js'
+import { sourcingChannelReason, sourcingConclusion, sourcingRunNotice } from '../../shared/sourcing-status.js'
 import { communicationLabels, communicationState, greetingLabel, greetingDetail, greetingNotice, hasGreeted } from '../../shared/communication.js'
-import { DEFAULT_MINIMUM_SCORE, sourcingMinimumScore, sourcingCriterionScore, sourcingTotalTarget, sourcingTierLabels } from '../../shared/sourcing-score.js'
+import { DEFAULT_MINIMUM_SCORE, formatStars, minimumScoreToStars, scoreToStars, sourcingMinimumScore, sourcingTotalTarget, STAR_THRESHOLD_PRESETS, starLevelLabel } from '../../shared/sourcing-score.js'
 import { sourcingPlatformsForChannels } from '../../shared/published-channels.js'
 import { renderPlatformTag } from '../components/platform-tag.js'
+import { renderStarIcons, renderStarPill } from '../components/star-rating.js'
 import { defaultSourcingSettings, SOURCING_MAX_LIMIT, withSourcingJobDescription, type SourcingSettings } from '../../shared/sourcing-settings.js'
 import { isExtensionRequired, extensionNeedsSetup, extensionSetupMessage } from '../../shared/connection-status.js'
 import { useResizableSplit } from '../components/resizable-split.js'
@@ -19,9 +21,13 @@ import type { SourcingStartObserver } from '../sourcing-start.js'
 type Rpc = <T>(method: string, request?: unknown, signal?: AbortSignal) => Promise<T>
 const stamp = (s: string) => new Date(s).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
 const roundStamp = (s: string) => new Date(s).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
-const states = { queued: '等待执行', running: '寻聘中', stopping: '停止中', completed: '本轮完成', stopped: '已停止', failed: '未完成', unknown: '已停止' }
-const matches = { match: '符合', partial: '部分符合', mismatch: '明确不符', unknown: '材料未说明' }
-const phases: Record<string, string> = { connecting: '正在连接浏览器扩展', preparing: '正在整理职位要求', searching: '正在准备推荐人才', reading: '正在读取候选人简历', evaluating: '正在评估匹配度', greeting: '正在核对身份并打招呼' }
+const states = { queued: '等待执行', running: '寻聘中', stopping: '停止中', completed: '本轮完成', stopped: '异常中断', failed: '异常中断', unknown: '结果待核对' } as const
+const statusTones = {
+  尚未开始: 'neutral', 启动中: 'blue', 启动确认中: 'blue', 等待执行: 'blue', 寻聘中: 'purple',
+  停止中: 'amber', 手动停止: 'slate', 本轮完成: 'green', 本轮结束: 'teal',
+  需处理: 'amber', 结果待核对: 'orange', 启动失败: 'red', 异常中断: 'red',
+} as const
+const phases: Record<string, string> = { connecting: '正在连接浏览器扩展', preparing: '正在整理职位要求', searching: '正在准备推荐人才', reading: '正在读取候选人简历', evaluating: 'AI 正在评估匹配度', greeting: '正在核对身份并打招呼' }
 const channelStates = { queued: '等待中', running: '寻聘中', completed: '已完成', stopped: '已停止', failed: '未完成' }
 type CandidateFilters = { score: string; communication: string; received: string; platform: string }
 type TalentNotice = { message: string; error?: boolean }
@@ -33,32 +39,45 @@ const emptyFilters: CandidateFilters = { score: 'all', communication: 'all', rec
 /** Result toasts carry a full sync summary; keep them readable before auto-dismiss. */
 const NOTICE_DURATION_MS = 6000
 
-function SourcingLoadingDots() {
-  return <span className="air-sourcing-loading-dots" aria-hidden="true"><span>.</span><span>.</span><span>.</span></span>
+function CircleCheckIcon() {
+  return <svg className="air-circle-check-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <circle cx="8" cy="8" r="7.5" fill="currentColor" />
+    <path d="M5 8.2L7.1 10.3L11.2 5.8" stroke="#ffffff" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
 }
 
-function resumeProgress(person: Pick<SourcingResultCandidate, 'communication' | 'resumeReceived' | 'resumeAttachments'>) {
-  const steps = [
-    { label: '打招呼', done: communicationState(person.communication) === 'recorded', status: communicationLabels[communicationState(person.communication)] },
-    { label: '获取简历', done: !!person.resumeReceived || !!person.resumeAttachments?.length, status: '未获取简历' },
-    { label: '简历入库', done: !!person.resumeAttachments?.some(file => file.uploadedAt), status: '未入库' },
-  ]
-  return <ol className="air-resume-progress" aria-label="简历流程进度">{steps.map((step, index) => <li key={step.label} className={`air-resume-progress-step${step.done ? ' is-complete' : ''}${index > 0 && step.done && steps[index - 1].done ? ' is-connected' : ''}`} aria-label={step.done ? `${step.label}已完成` : step.status} title={step.done ? `${step.label}已完成` : step.status}>
-    <span className="air-resume-progress-node" aria-hidden="true">{step.done && <CheckIcon />}</span><span>{step.label}</span>
-  </li>)}</ol>
+function resumeProgressSteps(person: Pick<SourcingResultCandidate, 'communication' | 'resumeReceived' | 'resumeAttachments'>) {
+  return [
+    { key: 'greet', label: '打招呼', done: communicationState(person.communication) === 'recorded', status: communicationLabels[communicationState(person.communication)] },
+    { key: 'resume', label: '有简历', done: !!person.resumeReceived || !!person.resumeAttachments?.length, status: '未获取简历' },
+    { key: 'imported', label: '简历入库', done: !!person.resumeAttachments?.some(file => file.uploadedAt), status: '未入库' },
+  ] as const
+}
+
+function resumeProgress(person: Pick<SourcingResultCandidate, 'communication' | 'resumeReceived' | 'resumeAttachments'>, variant: 'stepper' | 'chips' = 'stepper') {
+  const steps = resumeProgressSteps(person)
+  const anyDone = steps.some(step => step.done)
+  return <ol className={`air-resume-progress${variant === 'chips' ? ' is-chips' : ''}`} aria-label="简历流程进度">
+    {steps.map((step, index) => <li key={step.label} className={`air-resume-progress-step is-${step.key}${step.done ? ' is-complete' : ''}${index > 0 && step.done && steps[index - 1].done ? ' is-connected' : ''}`} aria-label={step.done ? `${step.label}已完成` : step.status} title={step.done ? `${step.label}已完成` : step.status}>
+      <span className="air-resume-progress-pill">{step.done ? <CircleCheckIcon /> : <span className="air-resume-progress-node" aria-hidden="true" />}<span>{step.label}</span></span>
+    </li>)}
+    {variant === 'chips' && !anyDone && <li className="air-resume-progress-empty" aria-hidden="true">未打招呼</li>}
+  </ol>
 }
 
 function historySummary(profile: CandidateListProfile | undefined, kind: 'work' | 'education') {
-  const rows = profile?.[kind] ?? [], Icon = kind === 'work' ? BackpackIcon : ReaderIcon
+  const rows = profile?.[kind] ?? []
   const label = kind === 'work' ? '工作经历' : '教育经历'
   return <section className={`air-person-history is-${kind}`} aria-label={label}>
-    <Icon aria-hidden="true" />
     {rows.length ? <ul>{rows.slice(0, 2).map((row, index) => <li key={`${row.organization}:${index}`}>
-      <span className="air-person-history-text"><span title={row.organization}>{row.organization}</span>{row.description && <span title={row.description}>{row.description}</span>}</span>
+      <span className="air-person-history-text"><span title={row.organization}>{row.organization}</span>{row.description && <span title={row.description}>· {row.description}</span>}</span>
       {row.period && <span className="air-person-history-period" title={row.period}>{row.period}</span>}
     </li>)}</ul> : <span className="air-person-history-empty">未展示{label}</span>}
   </section>
 }
+
+const SELF_DESCRIBING_FIELDS = new Set(['当前职位', '公司', '城市', '工作经验', '学历', '年龄'])
+const PRIMARY_FIELDS = new Set(['当前职位', '公司', '期望薪资'])
 
 function candidateBasics(person: SourcingResultCandidate) {
   const basic = ['工作经验', '学历'].flatMap(label => person.fields.filter(field => field.label === label))
@@ -79,6 +98,77 @@ function matchesCandidateSearch(person: SourcingResultCandidate, terms: string[]
     ...[...(profile?.work ?? []), ...(profile?.education ?? [])].flatMap(row => [row.organization, row.description]),
   ].filter(Boolean).join('\n').normalize('NFKC').toLowerCase()
   return terms.every(term => text.includes(term))
+}
+
+type AnalysisTone = 'match' | 'bonus' | 'partial' | 'mismatch' | 'unknown' | 'neutral'
+type AnalysisPoint = { text: string; tone: AnalysisTone }
+
+const FILTER_FIELD_LABELS: Record<'city' | 'education' | 'experience', string> = {
+  city: '工作城市',
+  education: '学历',
+  experience: '工作经验',
+}
+
+const ANALYSIS_TONE_LABELS: Record<AnalysisTone, string> = {
+  match: '符合',
+  bonus: '加分命中',
+  partial: '部分符合',
+  mismatch: '不符',
+  unknown: '待核实',
+  neutral: '分析要点',
+}
+
+function analysisItems(analysis: string | undefined): string[] {
+  if (!analysis?.trim()) return []
+  return analysis.split(/[；;\n]+/).map(part => part.trim()).filter(Boolean)
+}
+
+function buildAnalysisPoints(candidate: SourcingCandidate, requirements?: SourcingRequirements): { points: AnalysisPoint[]; matchedAny: boolean } {
+  const items = analysisItems(candidate.analysis)
+  if (!items.length) return { points: [], matchedAny: false }
+  const criteriaById = new Map(requirements?.criteria.map(c => [c.id, c]))
+  const toneByLabel = new Map<string, AnalysisTone>()
+  for (const row of candidate.assessments) {
+    const criterion = criteriaById.get(row.criterionId)
+    const label = criterion?.label?.trim()
+    if (!label || toneByLabel.has(label)) continue
+    const isBonusHit = criterion?.tier === 'bonus' && (row.state === 'match' || row.state === 'partial')
+    toneByLabel.set(label, isBonusHit ? 'bonus' : row.state)
+  }
+  for (const row of candidate.filterAssessments ?? []) {
+    const label = FILTER_FIELD_LABELS[row.field]
+    if (label && !toneByLabel.has(label)) toneByLabel.set(label, row.state)
+  }
+  let matchedAny = false
+  const points = items.map((text): AnalysisPoint => {
+    const sep = text.search(/[：:]/)
+    const label = sep > 0 ? text.slice(0, sep).trim() : ''
+    const byLabel = label ? toneByLabel.get(label) : undefined
+    if (byLabel) { matchedAny = true; return { text, tone: byLabel } }
+    if (label && /加分/.test(label) && /命中|符合|具备/.test(text)) { matchedAny = true; return { text, tone: 'bonus' } }
+    return { text, tone: 'neutral' }
+  })
+  return { points, matchedAny }
+}
+
+function renderAnalysisIcon(tone: AnalysisTone) {
+  const label = ANALYSIS_TONE_LABELS[tone]
+  const icon = tone === 'match' ? <CheckIcon aria-hidden="true" />
+    : tone === 'bonus' ? <StarFilledIcon aria-hidden="true" />
+    : tone === 'partial' ? <Half2Icon aria-hidden="true" />
+    : tone === 'mismatch' ? <Cross2Icon aria-hidden="true" />
+    : tone === 'unknown' ? <QuestionMarkCircledIcon aria-hidden="true" />
+    : <DotFilledIcon aria-hidden="true" />
+  return <span className={`air-analysis-icon is-${tone}`} title={label} aria-label={label}>{icon}</span>
+}
+
+function renderAnalysisPoint(point: AnalysisPoint, index: number) {
+  return <li key={index} className={`is-${point.tone}`}>{renderAnalysisIcon(point.tone)}<span>{point.text}</span></li>
+}
+
+function scoreTone(score: number, needsReview?: boolean) {
+  if (needsReview) return 'is-review'
+  return score >= 85 ? 'is-high' : 'is-mid'
 }
 
 export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReason = '', onStart, onReconcile, onRequireExtension, selectedTaskId, selectedRecord, positionId, compact = false, positions, executionId }: {
@@ -112,7 +202,6 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
   const [mobileDetail, setMobileDetail] = useState(false)
   const [sort, setSort] = useState('newest')
   const [detailLoading, setDetailLoading] = useState(false)
-  const [progressExpanded, setProgressExpanded] = useState(state?.jobs.some(row => row.id === state.activeJobId && row.kind === 'talent_sourcing' && (row as SourcingJob).jobId === (positionId || jobId)) ?? false)
   const [minimumScore, setMinimumScore] = useState(DEFAULT_MINIMUM_SCORE)
   const [syncingCommunication, setSyncingCommunication] = useState(false)
   const [communicationNotice, setCommunicationNotice] = useState<TalentNotice>()
@@ -128,7 +217,7 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
   const uploadRequest = useRef<AbortController>()
   const settingsJobId = useRef(jobId)
   settingsJobId.current = jobId
-  const filterMenu = useRef<HTMLDetailsElement>(null), feedbackMenu = useRef<HTMLDetailsElement>(null), attachmentMenu = useRef<HTMLDetailsElement>(null)
+  const filterMenu = useRef<HTMLDetailsElement>(null), feedbackMenu = useRef<HTMLDetailsElement>(null), attachmentMenu = useRef<HTMLDetailsElement>(null), resumeActionMenu = useRef<HTMLDetailsElement>(null)
   useEffect(() => {
     setCommunicationNotice(undefined); setSyncingCommunication(false); setStartingUpload(false); setDownloading('')
     return () => { launchRequest.current = undefined; communicationRequest.current?.abort(); communicationRequest.current = undefined; downloadRequest.current?.abort(); downloadRequest.current = undefined; uploadRequest.current?.abort(); uploadRequest.current = undefined }
@@ -179,7 +268,6 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
   const expectedRunId = activeLaunch?.id ?? (currentActive && (resultRoundId === 'all' || resultRoundId === activeJob.id) ? activeJob.id : undefined)
   // A task identity change triggers a fetch immediately and aborts the prior poll.
   const progressRevision = `${expectedRunId ?? ''}:${activeLaunch?.status ?? ''}:${launchJob?.id ?? ''}`
-  useEffect(() => { if (currentActive) setProgressExpanded(true) }, [currentActive])
   useEffect(() => { if (executionId !== undefined) { setSelectedKey(''); setDetailData(undefined); setMobileDetail(false); setDetail('analysis'); setError('') } }, [executionId])
 
   useEffect(() => {
@@ -357,13 +445,13 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
   function resumeDownload(person: SourcingResultCandidate) {
     const file = person.resumeAttachments?.[0]
     if (!file) return null
-    return <button type="button" className="air-attachment-trigger air-person-download" title={`下载 ${file.fileName}（${attachmentStatus(file)}）`} aria-label={`下载${person.name}的附件简历：${file.fileName}`} aria-busy={downloading === file.id} disabled={!!downloading} onClick={() => void downloadResume(person, file)}><DownloadIcon aria-hidden="true" />{downloading === file.id ? '下载中…' : '下载'}</button>
+    return <button type="button" className="air-attachment-trigger air-person-download" title={`下载 ${file.fileName}（${attachmentStatus(file)}）`} aria-label={`下载${person.name}的附件简历：${file.fileName}`} aria-busy={downloading === file.id} disabled={!!downloading} onClick={() => void downloadResume(person, file)}><DownloadIcon aria-hidden="true" />{downloading === file.id ? '下载中…' : '下载简历'}</button>
   }
   function attachmentDownload(person: SourcingResultCandidate) {
     const files = person.resumeAttachments ?? []
     if (!files.length) return null
     const pending = files.some(file => file.id === downloading)
-    const label = <><DownloadIcon aria-hidden="true" />{pending ? '下载中…' : '附件简历'}</>
+    const label = <><DownloadIcon aria-hidden="true" />{pending ? '下载中…' : '下载简历'}</>
     if (files.length === 1) return <button type="button" className="air-attachment-trigger" title={`${files[0].fileName}（${attachmentStatus(files[0])}）`} aria-label={`下载${person.name}的附件简历：${files[0].fileName}`} aria-busy={pending} disabled={!!downloading} onClick={() => void downloadResume(person, files[0])}>{label}</button>
     return <details className="air-attachment-menu" ref={attachmentMenu}>
       <summary className="air-attachment-trigger" aria-label={`${person.name}的附件简历，共 ${files.length} 份`} aria-busy={pending} aria-disabled={!!downloading} onClick={event => { if (downloading) event.preventDefault() }}>{label}</summary>
@@ -395,7 +483,7 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
   const settingsDisabledReason = startDisabledReason || (!(effectivePosition?.description.trim() || supplement.trim()) ? '请先补充职位说明或招聘要求'
     : !selectedPlatforms.length ? '请至少选择一个招聘平台'
     : !validLimit ? `目标打招呼人数须为 1–${SOURCING_MAX_LIMIT} 的整数`
-    : !Number.isInteger(minimumScore) || minimumScore < 0 || minimumScore > 100 ? '最低匹配分须为 0–100 的整数' : '')
+    : !Number.isInteger(minimumScore) || minimumScore < 0 || minimumScore > 100 ? '请选择有效的最低达标星级' : '')
   function actionButton(settings = false) {
     const disabled = actionDisabled || settings && !currentActive && !extensionRequired && !valid
     const reason = disabled && !currentActive ? settings ? settingsDisabledReason : startDisabledReason : ''
@@ -412,7 +500,7 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
     const id = crypto.randomUUID()
     launchRequest.current = id
     setLaunch({ id, jobId, platforms: [...selectedPlatforms], limit, minimumScore, status: 'starting' })
-    setProgressExpanded(true); setRoundId('all'); setView('results'); setError('')
+    setRoundId('all'); setView('results'); setError('')
     const observer: SourcingStartObserver = {
       accepted: job => {
         if (launchRequest.current !== id || settingsJobId.current !== jobId || job.kind !== 'talent_sourcing' || job.id !== id) return
@@ -443,28 +531,66 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
     { label: '薪酬范围', value: basicRequirements?.salary },
   ].filter(field => field.value)
   const descriptionText = displayPosition?.jobDescription?.text ?? displayPosition?.description
-  const batchRunning = displayedRun && ['queued', 'running', 'stopping'].includes(displayedRun.status)
+  const conclusion = displayedRun && sourcingConclusion(displayedRun)
+  const statusLabel = displayedRun ? conclusion?.label ?? states[displayedRun.status]
+    : !activeLaunch ? '尚未开始' : activeLaunch.status === 'failed' ? '启动失败'
+    : activeLaunch.status === 'confirming' ? '启动确认中' : '启动中'
+  const batchRunning = !!displayedRun && ['queued', 'running', 'stopping'].includes(displayedRun.status)
+  const phaseRetrying = displayedRun?.status === 'running' && displayedRun.phase === 'evaluating' && !!displayedRun.detail?.includes('重试')
+  const phaseText = !batchRunning ? ''
+    : phaseRetrying ? 'AI 正在重试评分'
+    : displayedRun.phase === 'searching' && displayedRun.sourceMode === 'search' ? '正在搜索候选人'
+    : phases[displayedRun.phase || ''] || '正在处理本轮寻聘'
   return <section className={`air-sourcing ${compact ? 'is-compact' : ''} ${view === 'requirements' ? 'is-settings-open' : ''}`} aria-label="人才寻聘">
     {communicationNotice && <div className={`air-feedback-toast${communicationNotice.error ? ' is-error' : ''}`} role={communicationNotice.error ? 'alert' : 'status'} aria-live={communicationNotice.error ? 'assertive' : 'polite'} aria-atomic="true">{communicationNotice.error ? <ExclamationTriangleIcon aria-hidden="true" /> : <CheckCircledIcon aria-hidden="true" />}<p>{communicationNotice.message}</p></div>}
     <section className="air-hunt-progress" aria-label="寻聘进度">
-      <header className="air-hunt-progress-header" onClick={event => {
-        if ((event.target as Element).closest('.air-hunt-toggle, .air-sourcing-context-actions')) return
-        setProgressExpanded(v => !v)
-      }}><button type="button" className="air-hunt-toggle" aria-expanded={progressExpanded} aria-controls="air-hunt-progress-body" onClick={() => setProgressExpanded(v => !v)}><ChevronDownIcon aria-hidden="true" /><h2>寻聘进度</h2><span className={`air-sourcing-caption is-${displayedRun?.status || (activeLaunch?.status === 'failed' ? 'failed' : launchPending ? 'queued' : 'idle')}`}>{displayedRun ? states[displayedRun.status] : activeLaunch ? launchLabel : '尚未开始'}{(displayedRun?.status === 'running' || launchPending) && <SourcingLoadingDots />}</span></button><div className="air-sourcing-context-actions">
+      <header className="air-hunt-progress-header">
+        <div className="air-hunt-heading"><h2>寻聘进度</h2><span role="status" className={`air-hunt-tag is-${statusTones[statusLabel]}`}>{statusLabel}</span>
+          {displayedRun ? (
+          <div className="air-sourcing-run-summary">
+            <progress aria-label="本轮达标进度" className={`air-progress-track${batchRunning ? ' is-running' : ''}`} max={sourcingTotalTarget(displayedRun)} value={displayedRun.candidateCount} />
+            <span className="air-sourcing-progress-label">达标 <b>{displayedRun.candidateCount}</b> / {sourcingTotalTarget(displayedRun)} 人</span>
+            {phaseText && <span className={`air-sourcing-phase is-active${phaseRetrying ? ' is-retry' : ''}`} role="status" aria-live="polite"><span className="air-sourcing-phase-dot" aria-hidden="true" /><span>{phaseText}</span></span>}
+            <span className="air-sourcing-run-meta"><span>{executionId !== undefined ? '本次执行' : activeLaunch ? '本轮寻聘' : roundId === 'all' ? '最近一轮' : '所选轮次'}</span><time dateTime={displayedRun.createdAt}>{stamp(displayedRun.createdAt)}</time></span>
+          </div>
+          ) : activeLaunch ? (
+          <div className="air-sourcing-run-summary">
+            <progress aria-label="本轮达标进度" className={`air-progress-track${launchPending ? ' is-running' : ''}`} max={Math.max(1, activeLaunch.limit * activeLaunch.platforms.length)} value={0} />
+            <span className="air-sourcing-progress-label">达标 <b>0</b> / {activeLaunch.limit * activeLaunch.platforms.length} 人</span>
+            {launchPending && <span className="air-sourcing-phase is-active" role="status" aria-live="polite"><span className="air-sourcing-phase-dot" aria-hidden="true" /><span>{launchLabel}</span></span>}
+            <span className="air-sourcing-run-meta"><span>{activeLaunch.platforms.map(platform => PLATFORMS[platform].label).join(' / ')}</span></span>
+          </div>
+          ) : null}
+        </div><div className="air-sourcing-context-actions">
         <button type="button" className="air-button air-button-outline" disabled={!jobId} onClick={() => changeView('requirements')}><GearIcon aria-hidden="true" />寻聘设置</button>
         {actionButton()}
       </div></header>
-      {progressExpanded && <div id="air-hunt-progress-body">{displayedRun ? <>        <div className="air-sourcing-run">
-          <div className="air-sourcing-run-summary">
-            <span className="air-sourcing-progress-label">已找到 <b>{displayedRun.candidateCount}</b> / {sourcingTotalTarget(displayedRun)} 人</span>
-            <progress aria-label="本轮候选人评估进度" className="air-progress-track" max={sourcingTotalTarget(displayedRun)} value={displayedRun.candidateCount} />
-            <span className="air-sourcing-phase">{batchRunning ? displayedRun.phase === 'searching' && displayedRun.sourceMode === 'search' ? '正在搜索候选人' : phases[displayedRun.phase || ''] || '正在处理本轮寻聘' : ''}</span>
-            <span className="air-sourcing-run-meta"><span>{executionId !== undefined ? '本次执行' : activeLaunch ? '本轮寻聘' : roundId === 'all' ? '最近一轮' : '所选轮次'}</span><time dateTime={displayedRun.createdAt}>{stamp(displayedRun.createdAt)}</time></span>
+      <div id="air-hunt-progress-body">{displayedRun ? <div className="air-sourcing-run">
+          {conclusion && <div className={`air-hunt-conclusion${conclusion.attention ? ' is-attention' : statusLabel === '本轮结束' ? ' is-exhausted' : ''}`} role="status">
+            {conclusion.attention ? <ExclamationTriangleIcon aria-hidden="true" /> : statusLabel === '本轮结束' ? <CheckCircledIcon aria-hidden="true" /> : <InfoCircledIcon aria-hidden="true" />}
+            <strong>{conclusion.reason}</strong>
+            <span>{displayedRun.candidateCount ? `已保留 ${displayedRun.candidateCount} 位达标人选` : displayedRun.scanned === 0 ? '尚未开始初筛' : '本轮暂无达标人选'}{statusLabel === '本轮结束' && '，可调整筛选范围再试。'}</span>
+          </div>}
+          <div className="air-hunt-metrics" aria-label="本轮寻聘人数">
+            <span>已初筛 <b>{displayedRun.scanned ?? '—'}</b></span>
+            <span title="完成详情评估后因星级低于本轮达标门槛或核心熔断而跳过的人数">低于门槛（{minimumScoreToStars(sourcingMinimumScore(displayedRun)).toFixed(1)}★）<b>{displayedRun.skippedLowScore ?? '—'}</b></span>
+            <span>已达标 <b>{displayedRun.candidateCount}</b></span>
+            <span>已打招呼 <b>{displayedRun.greetings?.filter(hasGreeted).length ?? 0}</b></span>
+            {!!(displayedRun.scanned || displayedRun.candidateCount) && <ScreeningButton key={displayedRun.id} run={displayedRun} rpc={rpc} />}
           </div>
-          <div className="air-hunt-metrics"><span>最低匹配度 <b>{sourcingMinimumScore(displayedRun)}</b> 分</span><span>已初筛 <b>{displayedRun.scanned ?? displayedRun.candidateCount}</b> 人</span><span title={displayedRun.listRejectedCount == null ? '历史轮次未记录初筛淘汰人数' : '在列表初筛阶段因条件不符或缺少依据被跳过，尚未进行详情评分'}>初筛淘汰 <b>{displayedRun.listRejectedCount ?? '未记录'}</b>{displayedRun.listRejectedCount != null && ' 人'}</span><span title={displayedRun.evaluatedCount == null ? '历史轮次未记录完成详情评估的人数' : '已读取简历并完成详情评估的人数'}>详情评估 <b>{displayedRun.evaluatedCount ?? '未记录'}</b>{displayedRun.evaluatedCount != null && ' 人'}</span><span title="已完成详情评估，但匹配分数低于本轮最低匹配度">低于分数线 <b>{displayedRun.skippedLowScore ?? 0}</b> 人</span><span title="包括初筛和详情评估中证据不足，以及无法可靠读取简历的人选">证据不足 <b>{displayedRun.skippedUnverified ?? 0}</b> 人</span><span>已跳过 <b>{(displayedRun.skippedLowScore ?? 0) + (displayedRun.skippedByFilters ?? 0) + (displayedRun.skippedUnverified ?? 0) + (displayedRun.skippedHardConditions ?? 0)}</b> 人</span><span>已打招呼 <b>{displayedRun.greetings?.filter(hasGreeted).length ?? 0}</b> 人</span><span>{displayedRun.autoGreet ? '自动打招呼已开启' : '自动打招呼未开启'}</span></div>
-          {['stopped', 'failed', 'unknown'].includes(displayedRun.status) && <p className="air-hunt-notice" role="status">{sourcingRunNotice(displayedRun)}</p>}
           <details className="air-sourcing-execution" key={displayedRun.id}><summary>执行详情</summary>
             <div className="air-sourcing-execution-body">
+              <div className="air-hunt-breakdown">
+                <span>最低达标星级 {formatStars(minimumScoreToStars(sourcingMinimumScore(displayedRun)))}及以上</span>
+                <span>{displayedRun.autoGreet ? '自动打招呼已开启' : '自动打招呼未开启'}</span>
+                <span>初筛淘汰 {displayedRun.listRejectedCount == null ? '未记录' : `${displayedRun.listRejectedCount} 人`}</span>
+                <span>详情评估 {displayedRun.evaluatedCount == null ? '未记录' : `${displayedRun.evaluatedCount} 人`}</span>
+                <span title="包括初筛和详情评估中证据不足、无法可靠读取简历的人选">证据不足 {displayedRun.skippedUnverified ?? 0} 人</span>
+                <span title="按跳过原因汇总，包含低于星级门槛、核心熔断、条件不符和证据不足等人选">已跳过 {(displayedRun.skippedLowScore ?? 0) + (displayedRun.skippedByFilters ?? 0) + (displayedRun.skippedUnverified ?? 0) + (displayedRun.skippedHardConditions ?? 0)} 人</span>
+              </div>
+              {conclusion && displayedRun.channels.filter(c => c.detail && ['stopped', 'failed'].includes(c.status)).map(c =>
+                <p className="air-hunt-notice" key={c.platform}>{PLATFORMS[c.platform].label} · {sourcingChannelReason(c.detail)}</p>)}
+              {conclusion && !displayedRun.channels.some(c => c.detail && ['stopped', 'failed'].includes(c.status)) && <p className="air-hunt-notice">{sourcingRunNotice(displayedRun)}</p>}
               <div className="air-sourcing-channel-status">{displayedRun.channels.map(channel => <span key={channel.platform}><b>{PLATFORMS[channel.platform].label}</b> {channelStates[channel.status]}{channel.limit != null && <> · {channel.candidateCount ?? 0}/{channel.limit} 人</>}</span>)}</div>
               {!!displayedRun.greetings?.length && <ul className="air-hunt-greetings" aria-label="打招呼实时进度">{displayedRun.greetings.map(row => <li key={row.key}><b>{row.name}</b><span>{PLATFORMS[row.platform].label}</span><span>{greetingLabel(row)}</span><small>{greetingDetail(row)}</small></li>)}</ul>}
               {!!displayedRun.events?.length && <ol className="air-hunt-events" aria-label="寻聘执行动态">{displayedRun.events.slice(-5).map((event, index) => <li key={index}><time>{new Date(event.at).toLocaleTimeString('zh-CN', {hour12:false})}</time><span>{greetingNotice(event.message)}</span></li>)}</ol>}
@@ -472,12 +598,16 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
             </div>
           </details>
         </div>
-</> : activeLaunch ? <div className="air-sourcing-run" role="status" aria-live="polite" aria-busy={launchPending}>
-          <div className="air-sourcing-run-summary"><span className="air-sourcing-phase">{launchLabel}{launchPending && <SourcingLoadingDots />}</span><span>{activeLaunch.platforms.map(platform => PLATFORMS[platform].label).join(' / ')}</span></div>
-          <div className="air-hunt-metrics"><span>每个平台 {activeLaunch.limit} 人 · 共 {activeLaunch.limit * activeLaunch.platforms.length} 人</span><span>最低匹配度 <b>{activeLaunch.minimumScore}</b> 分</span></div>
+        : activeLaunch ? <div className="air-sourcing-run" role="status" aria-live="polite" aria-busy={launchPending}>
+          <div className="air-hunt-metrics" aria-label="本轮寻聘人数">
+            <span>已初筛 <b>0</b></span>
+            <span>低于门槛（{minimumScoreToStars(activeLaunch.minimumScore).toFixed(1)}★）<b>0</b></span>
+            <span>已达标 <b>0</b></span>
+            <span>已打招呼 <b>0</b></span>
+          </div>
           {activeLaunch.status === 'confirming' && <p className="air-hunt-notice">启动请求暂未确认，正在核对本轮任务，请勿重复启动。</p>}
-          {activeLaunch.status === 'failed' && <p className="air-hunt-notice">{activeLaunch.error || '本轮寻聘未能启动，请重试。'}</p>}
-        </div> : <div className="air-hunt-idle"><span>{selectedPlatforms.map(platform => PLATFORMS[platform].label).join(' / ') || (positionLoading ? '正在读取职位发布渠道…' : availablePlatforms.length ? '请选择本轮寻聘平台' : positionChannels?.length ? '当前发布渠道暂不支持自动寻聘' : '当前职位暂无可寻聘的发布渠道')}</span><span>每个平台 {limit} 人 · 共 {limit * selectedPlatforms.length} 人</span><span>最低匹配度 {Number.isInteger(minimumScore) ? `${minimumScore} 分` : '未设置'}</span><span>自动打招呼已开启</span></div>}</div>}
+          {activeLaunch.status === 'failed' && <p className="air-hunt-notice">{activeLaunch.error ? sourcingChannelReason(activeLaunch.error) : '本轮寻聘未能启动，请重试。'}</p>}
+        </div> : <div className="air-hunt-idle"><span>{selectedPlatforms.map(platform => PLATFORMS[platform].label).join(' / ') || (positionLoading ? '正在读取职位发布渠道…' : availablePlatforms.length ? '请选择本轮寻聘平台' : positionChannels?.length ? '当前发布渠道暂不支持自动寻聘' : '当前职位暂无可寻聘的发布渠道')}</span><span>每个平台 {limit} 人 · 共 {limit * selectedPlatforms.length} 人</span><span>最低达标 {Number.isInteger(minimumScore) ? `${formatStars(minimumScoreToStars(minimumScore))}及以上` : '未设置'}</span><span>自动打招呼已开启</span></div>}</div>
     </section>
     {error && <div className="air-alert" role="alert">{error}<button type="button" className="air-text-button" onClick={() => setError('')}>关闭</button></div>}
     {pending && <div className="air-pending"><p>任务启动结果暂未确认，请刷新任务状态后再操作。</p><button type="button" className="air-text-button" disabled={!!busy} onClick={onReconcile}>刷新任务状态</button></div>}
@@ -493,9 +623,19 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
               </details>}
             </div>
             <div className="air-talent-resume-tools" aria-label="平台简历操作">
-              <button type="button" className="air-text-button" disabled={locked || syncingCommunication || startingUpload} onClick={() => void syncCommunication()} title="从猎聘“沟通 → 有简历”或 BOSS“沟通 → 已获取简历”同步"><ReloadIcon className="air-resume-sync-icon" aria-hidden="true" />{syncingCommunication ? '正在同步…' : '同步平台简历'}</button>
               {activeUpload ? <button type="button" className="air-button air-button-outline" onClick={() => void rpc('stop', { id: activeUpload.id }).catch(e => setError(String(e.message || e)))}><StopIcon aria-hidden="true" />停止上传</button>
-                : <button type="button" className="air-button air-button-outline" disabled={locked || syncingCommunication || startingUpload || !pendingAttachmentIds.length} onClick={() => void uploadReceived()} title={`上传当前筛选列表中 ${pendingAttachmentIds.length} 份未入库附件到 ${jobName} · 新简历 · 未处理`}><UploadIcon aria-hidden="true" />{startingUpload ? '正在启动入库…' : `简历入库（${pendingAttachmentIds.length}）`}</button>}
+                : <div className={`air-resume-split-btn${pendingAttachmentIds.length ? ' has-pending' : ''}`}>
+                  {pendingAttachmentIds.length > 0
+                    ? <button type="button" className="air-button air-button-outline air-resume-split-main" disabled={locked || syncingCommunication || startingUpload} onClick={() => { if (resumeActionMenu.current) resumeActionMenu.current.open = false; void uploadReceived() }} title={`上传当前筛选列表中 ${pendingAttachmentIds.length} 份未入库附件到 ${jobName} · 新简历 · 未处理`}><UploadIcon aria-hidden="true" />{startingUpload ? '正在启动入库…' : `简历入库（${pendingAttachmentIds.length}）`}</button>
+                    : <button type="button" className="air-button air-button-outline air-resume-split-main" disabled={locked || syncingCommunication || startingUpload} onClick={() => { if (resumeActionMenu.current) resumeActionMenu.current.open = false; void syncCommunication() }} title="从猎聘、BOSS 直聘或前程无忧同步已收简历"><ReloadIcon className="air-resume-sync-icon" aria-hidden="true" />{syncingCommunication ? '正在同步…' : '同步平台简历'}</button>}
+                  <details className="air-resume-split-menu" ref={resumeActionMenu} onToggle={event => { if (event.currentTarget.open) { if (filterMenu.current) filterMenu.current.open = false; if (feedbackMenu.current) feedbackMenu.current.open = false } }} onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) event.currentTarget.open = false }}>
+                    <summary className="air-button air-button-outline air-resume-split-toggle" aria-label="更多平台简历操作" aria-disabled={locked || syncingCommunication || startingUpload} onClick={event => { if (locked || syncingCommunication || startingUpload) event.preventDefault() }}><ChevronDownIcon aria-hidden="true" /></summary>
+                    <div className="air-resume-split-panel" role="menu">
+                      <button type="button" role="menuitem" disabled={locked || syncingCommunication || startingUpload} onClick={() => { if (resumeActionMenu.current) resumeActionMenu.current.open = false; void syncCommunication() }}><ReloadIcon className="air-resume-sync-icon" aria-hidden="true" /><span>{syncingCommunication ? '正在同步…' : '同步平台简历'}</span></button>
+                      <button type="button" role="menuitem" disabled={locked || syncingCommunication || startingUpload || !pendingAttachmentIds.length} onClick={() => { if (resumeActionMenu.current) resumeActionMenu.current.open = false; void uploadReceived() }}><UploadIcon aria-hidden="true" /><span>{startingUpload ? '正在启动入库…' : `简历入库（${pendingAttachmentIds.length}）`}</span></button>
+                    </div>
+                  </details>
+                </div>}
             </div>
           </div>
           <div className="air-sourcing-filterbar" aria-label="搜索、筛选与排序候选人">
@@ -506,8 +646,8 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
               <div className="air-talent-filter-panel" aria-label="更多筛选条件">
                 <div className="air-talent-filter-heading"><b>筛选条件</b><span>选择后立即生效</span></div>
                 <div className="air-talent-filter-fields">
-                <div><label htmlFor="air-filter-score">匹配度</label>
-            <SelectMenu id="air-filter-score" label="匹配度分值" value={filter.score} onChange={value => updateFilter('score', value)} options={[{value:'all',label:'不限'},{value:'90',label:'90 分及以上'},{value:'80',label:'80 分及以上'},{value:'70',label:'70 分及以上'},{value:'60',label:'60 分及以上'},{value:'50',label:'50 分及以上'},{value:'40',label:'40 分及以上'},{value:'30',label:'30 分及以上'},{value:'20',label:'20 分及以上'},{value:'10',label:'10 分及以上'}]} />
+                <div><label htmlFor="air-filter-score">匹配星级</label>
+            <SelectMenu id="air-filter-score" label="匹配星级" value={filter.score} onChange={value => updateFilter('score', value)} options={[{value:'all',label:'不限'},{value:'86',label:'5.0 星（高度匹配）'},{value:'80',label:'4.5 星及以上'},{value:'74',label:'4.0 星及以上'},{value:'66',label:'3.5 星及以上'},{value:'58',label:'3.0 星及以上'}]} />
                 </div><div><label htmlFor="air-filter-communication">沟通情况</label>
             <SelectMenu id="air-filter-communication" label="沟通情况" value={filter.communication} onChange={value => updateFilter('communication', value)} options={[{value:'all',label:'不限'}, ...Object.entries(communicationLabels).map(([value,label]) => ({value,label}))]} />
                 </div><div><label htmlFor="air-filter-resume-received">简历接收</label>
@@ -522,51 +662,119 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
           </div>
           <div className="air-talent-search-sort">
             <div className="air-talent-search"><MagnifyingGlassIcon aria-hidden="true" /><input ref={candidateSearch} type="search" aria-label="搜索人才" placeholder="搜索姓名、公司、岗位" value={candidateQuery} onChange={event => { setCandidateQuery(event.target.value); setMobileDetail(false) }} onKeyDown={event => { if (event.key === 'Escape') { setCandidateQuery(''); event.stopPropagation() } }} />{candidateQuery && <button type="button" aria-label="清空搜索" title="清空搜索" onClick={() => { setCandidateQuery(''); candidateSearch.current?.focus() }}><Cross2Icon aria-hidden="true" /></button>}</div>
-            <SelectMenu id="air-candidate-sort" className="air-talent-sort" label="候选人排序" value={sort} onChange={setSort} align="right" options={[{value:'score-desc',label:'匹配度从高到低'},{value:'score-asc',label:'匹配度从低到高'},{value:'newest',label:'最近发现优先'},{value:'coverage-desc',label:'信息完整度优先'}]} />
+            <SelectMenu id="air-candidate-sort" className="air-talent-sort" label="候选人排序" value={sort} onChange={setSort} align="right" options={[{value:'score-desc',label:'星级从高到低'},{value:'score-asc',label:'星级从低到高'},{value:'newest',label:'最近发现优先'},{value:'coverage-desc',label:'信息完整度优先'}]} />
           </div>
           </div>
         </div>
         <div className={`air-sourcing-results ${mobileDetail ? 'is-detail-open' : ''}`} ref={splitRoot}>
           <div className="air-sourcing-list" ref={listPane} aria-label="候选名单">
-            <ul>{candidates.map(person => <li className={`air-sourcing-person-row${selected?.resultKey === person.resultKey ? ' is-selected' : ''}`} key={person.resultKey}>
+            <ul>{candidates.map(person => {
+              const personStars = scoreToStars(person.score)
+              return <li className={`air-sourcing-person-row${selected?.resultKey === person.resultKey ? ' is-selected' : ''}`} key={person.resultKey}>
               <div className={`air-sourcing-person ${selected?.resultKey === person.resultKey ? 'is-selected' : ''}`}>
-                <div className="air-sourcing-person-heading"><span className="air-sourcing-person-identity"><button type="button" className="air-sourcing-person-select" aria-pressed={selected?.resultKey === person.resultKey} aria-label={`查看${person.name}的候选人详情，匹配度 ${person.score} 分`} onClick={() => selectCandidate(person.resultKey)}><b>{person.name}</b></button>{renderPlatformTag(person.platform)}</span>{resumeProgress(person)}<strong>{person.score}<small> / 100</small></strong></div>
+                <div className="air-sourcing-person-heading"><span className="air-sourcing-person-identity"><button type="button" className="air-sourcing-person-select" aria-pressed={selected?.resultKey === person.resultKey} aria-label={`查看${person.name}的候选人详情，评级 ${formatStars(personStars)}`} onClick={() => selectCandidate(person.resultKey)}><b>{person.name}</b></button>{renderPlatformTag(person.platform)}{person.sourceTab && <span className="air-person-feed-tag">{person.sourceTab}</span>}</span>{renderStarPill(personStars, { size: 12, tone: person.scoring?.needsReview ? 'low' : undefined })}</div>
                 <div className="air-person-overview">{candidateBasics(person)}<div className="air-person-histories">{historySummary(person.listProfile, 'work')}{historySummary(person.listProfile, 'education')}</div></div>
-                {!!person.resumeAttachments?.length && <div className="air-person-download-row">{resumeDownload(person)}</div>}
+                <div className="air-person-footer">{resumeProgress(person, 'chips')}{!!person.resumeAttachments?.length && resumeDownload(person)}</div>
               </div>
-            </li>)}</ul>
-            {!candidates.length && <div className="air-sourcing-empty-result"><h3>{loading && !displayedResults ? '正在读取轮次结果…' : searchTerms.length ? '暂无符合搜索条件的人选' : hasFilters ? '暂无符合筛选的人选' : batchRunning ? '正在寻找合适的人选' : roundId === 'all' ? '该职位尚无候选人' : '本轮尚无候选人'}</h3><p>{loading && !displayedResults ? '结果正在读取，请稍候。' : hasFilters ? '试试其他关键词或筛选条件，或查看全部候选人。' : batchRunning ? '结果会陆续出现在这里，可以先查看寻聘设置。' : displayedRun ? '展开执行详情，查看渠道状态和停止原因。' : '按职位要求开始寻聘后，候选人将显示在这里。'}</p>{hasFilters && <button type="button" className="air-text-button" onClick={resetFilters}>查看全部</button>}</div>}
+            </li>})}</ul>
+            {!candidates.length && <div className="air-sourcing-empty-result"><h3>{loading && !displayedResults ? '正在读取轮次结果…' : searchTerms.length ? '暂无符合搜索条件的人选' : hasFilters ? '暂无符合筛选的人选' : batchRunning ? '正在寻找合适的人选' : roundId === 'all' ? '该职位尚无候选人' : '本轮尚无候选人'}</h3><p>{loading && !displayedResults ? '结果正在读取，请稍候。' : hasFilters ? '试试其他关键词或筛选条件，或查看全部候选人。' : batchRunning ? '结果会陆续出现在这里，可以先查看寻聘设置。' : displayedRun ? '可在执行详情中查看各渠道的寻聘记录。' : '按职位要求开始寻聘后，候选人将显示在这里。'}</p>{hasFilters && <button type="button" className="air-text-button" onClick={resetFilters}>查看全部</button>}</div>}
           </div>
           {!compact && <div className="air-sourcing-splitter" ref={splitHandle} role="separator" aria-orientation="vertical" aria-label="调整候选列表与简历详情的宽度" tabIndex={0} title="左右拖动调整宽度，也可使用方向键" />}
           {candidate ? <article className="air-sourcing-detail" tabIndex={-1} ref={detailPane} key={selected?.resultKey} aria-label={`${candidate.name}的候选人详情`}>
             <header className="air-sourcing-detail-header">
               <button type="button" className="air-text-button air-sourcing-back" onClick={() => setMobileDetail(false)}><ArrowLeftIcon aria-hidden="true" />候选名单</button>
-              <div className="air-sourcing-detail-title"><h3>{candidate.name}{renderPlatformTag(candidate.platform)}</h3>
-                <div className="air-candidate-score"><strong>{candidate.score}<small>/100</small></strong><span>{candidate.scoring?.needsReview ? '未达标' : '匹配度'}</span></div>
+              <div className="air-sourcing-detail-title">
+                <div className="air-sourcing-detail-main">
+                  <div className="air-sourcing-detail-identity">
+                    <h3>{candidate.name}{renderPlatformTag(candidate.platform)}{candidate.sourceTab && <span className="air-person-feed-tag">{candidate.sourceTab}</span>}</h3>
+                    <p className="air-sourcing-caption">{selected && <time dateTime={selected.roundCreatedAt}>{stamp(selected.roundCreatedAt)} 获取</time>}<span>{candidate.scope === 'summary' ? '平台列表信息' : '在线简历'}</span></p>
+                  </div>
+                  {!!candidate.fields.length && <dl className="air-sourcing-facts">{candidate.fields.map((field, index) => <div key={index} className={PRIMARY_FIELDS.has(field.label) ? 'is-primary' : ''} title={`${field.label}：${field.value}`}><dt className={SELF_DESCRIBING_FIELDS.has(field.label) ? 'is-sr-hint' : ''}>{field.label}</dt><dd>{field.value}</dd></div>)}</dl>}
+                </div>
+                {(() => {
+                  const candidateStars = scoreToStars(candidate.score)
+                  return <div className={`air-detail-star-box${candidate.scoring?.needsReview ? ' is-review' : ''}`} aria-label={`匹配评级 ${formatStars(candidateStars)}`}>
+                    <div className="air-detail-star-top">
+                      {renderStarIcons(candidateStars, 16)}
+                      <strong className="air-detail-star-val">{candidateStars.toFixed(1)}<small>星</small></strong>
+                    </div>
+                    <span className="air-detail-star-label">{candidate.scoring?.needsReview ? '待核实 · 未达标' : starLevelLabel(candidateStars)}</span>
+                  </div>
+                })()}
               </div>
-              <p className="air-sourcing-caption">{selected && <time dateTime={selected.roundCreatedAt}>{stamp(selected.roundCreatedAt)} 获取</time>}<span>{candidate.scope === 'summary' ? '平台列表信息' : '在线简历'}</span></p>
-              {resumeProgress(candidate)}
+              <div className="air-sourcing-detail-bar">
+                <nav className="air-sourcing-detail-nav" aria-label="候选人详情内容"><div>{(['analysis', 'resume'] as const).map(value => <button key={value} type="button" aria-pressed={detail === value} onClick={() => setDetail(value)}>{value === 'analysis' ? '匹配分析' : '已读简历'}</button>)}</div></nav>
+                <div className="air-sourcing-detail-bar-right">
+                  {resumeProgress(candidate, 'stepper')}
+                  {candidate.profileUrl && <a className="air-detail-external-link" href={candidate.profileUrl} target="_blank" rel="noreferrer noopener">去平台查看 <ExternalLinkIcon aria-hidden="true" /></a>}
+                </div>
+              </div>
             </header>
             <div className="air-sourcing-detail-body">
-              <dl className="air-sourcing-facts">{candidate.fields.map((field, index) => <div key={index}><dt>{field.label}</dt><dd>{field.value}</dd></div>)}</dl>
-              <nav className="air-sourcing-detail-nav" aria-label="候选人详情内容"><div>{(['analysis', 'resume'] as const).map(value => <button key={value} type="button" aria-pressed={detail === value} onClick={() => setDetail(value)}>{value === 'analysis' ? '匹配分析' : '已读简历'}</button>)}</div>{candidate.profileUrl && <a href={candidate.profileUrl} target="_blank" rel="noreferrer noopener">去平台查看 <ExternalLinkIcon aria-hidden="true" /></a>}</nav>
               {detail === 'analysis' ? <>
-                <div className="air-sourcing-score"><span>{candidate.scoring ? '核心' : ''}证据覆盖 {candidate.coverage}%</span><p>{candidate.scoring ? <>核心能力 {candidate.scoring.baseScore} 分 · 加分项 +{candidate.scoring.bonusScore} 分，总分最高 100 分。未知核心项不进入已评估权重的分母。{candidate.scoring.needsReview ? '重要条件或核心证据不足，未达标。' : '软性核实项不影响匹配分。'}</> : candidate.coverage < 100 ? '缺失信息未计分，需进一步核实。' : '按本轮职位要求与已读简历评估。'}{candidate.scope === 'summary' ? '当前按列表信息评分。' : ''}</p></div>
-                <div className="air-sourcing-analysis"><h4>匹配概览</h4><p className="air-sourcing-analysis-preview">{candidate.analysis || '暂无综合分析'}</p>{!!candidate.analysis && <details><summary><span className="air-sourcing-expand">查看完整分析</span><span className="air-sourcing-collapse">收起分析</span></summary><p>{candidate.analysis}</p></details>}</div>
+                {(() => {
+                  const criteriaMap = new Map(displayedDetail?.requirements?.criteria.map(c => [c.id, c]))
+                  const coreRows = candidate.assessments.filter(a => {
+                    const t = criteriaMap.get(a.criterionId)?.tier
+                    return !t || t === 'core' || t === 'must'
+                  })
+                  const bonusRows = candidate.assessments.filter(a => criteriaMap.get(a.criterionId)?.tier === 'bonus')
+                  const matchCnt = coreRows.filter(a => a.state === 'match').length
+                  const partialCnt = coreRows.filter(a => a.state === 'partial').length
+                  const mismatchCnt = coreRows.filter(a => a.state === 'mismatch').length
+                  const unknownCnt = coreRows.filter(a => a.state === 'unknown').length
+                  const coreTotal = coreRows.length
+                  const bonusHit = bonusRows.filter(a => a.state === 'match' || a.state === 'partial').length
+                  return <div className="air-sourcing-score">
+                    <div className="air-sourcing-score-row">
+                      <div className="air-sourcing-score-stats">
+                        {coreTotal > 0 ? <>
+                          <span className="air-hit-label">核心要求命中：</span>
+                          <span className="air-hit-dot"><i className="is-match" aria-hidden="true" />符合 <b>{matchCnt}</b></span>
+                          <span className="air-hit-dot"><i className="is-partial" aria-hidden="true" />部分符合 <b>{partialCnt}</b></span>
+                          {mismatchCnt > 0 && <span className="air-hit-dot"><i className="is-mismatch" aria-hidden="true" />不符 <b>{mismatchCnt}</b></span>}
+                          {unknownCnt > 0 && <span className="air-hit-dot"><i className="is-unknown" aria-hidden="true" />未提及 <b>{unknownCnt}</b></span>}
+                          {bonusRows.length > 0 && <><span className="air-score-sep" aria-hidden="true">|</span><span>加分项 <b className="is-bonus">{bonusHit}/{bonusRows.length}</b></span></>}
+                        </> : <span>证据覆盖 <b className="is-coverage">{candidate.coverage}%</b></span>}
+                      </div>
+                      <details className="air-sourcing-score-rule">
+                        <summary>评级规则</summary>
+                        <p>AI 对各维度做「符合 / 部分符合 / 不符 / 未提及」定性判断，由系统按关键与常规权重确定性换算为 1.0–5.0 星（含半星）。加分项只提星不降星；5.0 星代表核心全面符合且有亮点，无需 100% 完美。{candidate.scoring?.needsReview ? '重要条件或核心证据不足，未达标。' : ''}</p>
+                      </details>
+                    </div>
+                    {coreTotal > 0 && <div className="air-ratio-bar" aria-hidden="true">
+                      {matchCnt > 0 && <span className="is-match" style={{ width: `${(matchCnt / coreTotal) * 100}%` }} />}
+                      {partialCnt > 0 && <span className="is-partial" style={{ width: `${(partialCnt / coreTotal) * 100}%` }} />}
+                      {mismatchCnt > 0 && <span className="is-mismatch" style={{ width: `${(mismatchCnt / coreTotal) * 100}%` }} />}
+                      {unknownCnt > 0 && <span className="is-unknown" style={{ width: `${(unknownCnt / coreTotal) * 100}%` }} />}
+                    </div>}
+                    {candidate.scoring?.needsReview && <p className="air-sourcing-score-warn">重要条件或核心证据不足，未达标。</p>}
+                  </div>
+                })()}
+                {(() => {
+                  const { points, matchedAny } = buildAnalysisPoints(candidate, displayedDetail?.requirements)
+                  const showList = points.length > 1 || (points.length === 1 && matchedAny)
+                  const hasMore = points.length > 3
+                  return <div className="air-sourcing-analysis">
+                    <h4>AI 匹配要点</h4>
+                    <div className="air-sourcing-analysis-card">
+                      {showList ? <>
+                        <ul className="air-sourcing-analysis-list air-sourcing-analysis-preview">{points.slice(0, 3).map(renderAnalysisPoint)}</ul>
+                        {hasMore && <details className="air-sourcing-analysis-more"><summary><span className="air-sourcing-expand">查看完整分析（共 {points.length} 条）</span><span className="air-sourcing-collapse">收起分析</span><ChevronDownIcon aria-hidden="true" /></summary><ul className="air-sourcing-analysis-list">{points.map(renderAnalysisPoint)}</ul></details>}
+                      </> : <>
+                        <p className="air-sourcing-analysis-text air-sourcing-analysis-preview">{candidate.analysis || '暂无综合分析'}</p>
+                        {!!candidate.analysis && candidate.analysis.length > 120 && <details className="air-sourcing-analysis-more"><summary><span className="air-sourcing-expand">查看完整分析</span><span className="air-sourcing-collapse">收起分析</span><ChevronDownIcon aria-hidden="true" /></summary><p className="air-sourcing-analysis-text">{candidate.analysis}</p></details>}
+                      </>}
+                    </div>
+                  </div>
+                })()}
                 {!!displayedDetail?.requirements?.supplementCoverage?.length && <details className="air-sourcing-analysis"><summary>本轮补充要求的评估方式</summary><ul>{displayedDetail.requirements.supplementCoverage.map((item, index) => <li key={index}><b>{item.quote}</b><p>{item.reason || [...item.criterionIds.map(id => displayedDetail.requirements?.criteria.find(criterion => criterion.id === id)?.label), ...item.listFields.map(field => ({ age: '年龄', education: '学历', experience: '工作年限', city: '工作城市', company: '任职公司', salary: '薪资' })[field])].filter(Boolean).join('、')}</p></li>)}</ul></details>}
-                <div className="air-sourcing-section-title"><h4>逐项匹配</h4><span className="air-sourcing-caption">展开查看证据与职位依据</span></div>
-                <div className="air-sourcing-assessments">{candidate.assessments.map(row => { const criterion = displayedDetail?.requirements?.criteria.find(c => c.id === row.criterionId)
-                  const tier = criterion?.tier, unscored = tier === 'must' || tier === 'verify' || !!tier && row.state === 'unknown'
-                  const points = sourcingCriterionScore(criterion?.weight ?? 0, row.state === 'match' && (row.evidenceKind === 'inferred' || row.confidence === 'low') ? 'partial' : row.state)
-                  const evidence = row.evidenceQuotes?.length ? row.evidenceQuotes : row.quote ? [row.quote] : []
-                  return <details className="air-sourcing-assessment" key={row.criterionId}>
-                  <summary><span><b>{criterion?.label || row.criterionId}</b>{tier ? <small>{sourcingTierLabels[tier]}</small> : criterion?.must && <small>必须</small>}</span><span className="air-sourcing-assessment-result"><span className={`air-sourcing-match is-${row.state}`}>{row.state === 'unknown' ? tier ? '材料未说明' : '未计分' : matches[row.state]}</span>{criterion ? unscored ? <span className="air-sourcing-caption">{tier === 'verify' ? '不影响评分' : tier === 'must' ? '独立核验' : tier === 'bonus' ? '暂未加分' : '不计入分母'}</span> : <span className="air-sourcing-assessment-score" aria-label={`本项得分 ${points}，满分 ${criterion.weight} 分`}><strong>{tier === 'bonus' ? '+' : ''}{points}</strong><span> / {criterion.weight} 分{tier === 'core' ? '权重' : ''}</span></span> : <span className="air-sourcing-caption">分值未保存</span>}</span><ChevronDownIcon aria-hidden="true" /></summary>
-                  <div><p>{row.reason || '暂无说明'}</p>{row.evidenceKind && row.state !== 'unknown' && <p className="air-sourcing-caption">{row.evidenceKind === 'inferred' ? '间接证据 · 基于相关经历推断' : '直接证据'}{row.confidence && ` · ${row.confidence === 'high' ? '高' : row.confidence === 'medium' ? '中' : '低'}置信度`}</p>}{evidence.map((quote, index) => <blockquote key={index}><small>候选人证据</small>{quote}</blockquote>)}{criterion?.quote && <p className="air-sourcing-evidence"><b>{tier ? '要求依据' : '职位依据'}</b>{criterion.quote}</p>}{criterion && <p className="air-sourcing-caption">{tier === 'verify' ? '此项留待面试核实，不占基础分。' : tier === 'must' ? '缺少必要证据或明确冲突时跳过。' : tier === 'bonus' ? '仅奖励已证实的优势，未满足不扣基础分。' : row.state === 'unknown' && tier ? '现有材料不足，不代表不具备；暂不计入评分分母。' : `本项满分 ${criterion.weight} 分${row.state === 'unknown' ? '，缺少证据，暂未计分。' : row.state === 'partial' ? '，部分符合按一半计分。' : ''}`}</p>}{(row.verificationQuestion || tier && row.state === 'unknown') && <p><b>建议核实：</b>{row.verificationQuestion || `请结合具体工作或项目说明“${criterion?.label}”的实践。`}</p>}</div>
-                </details> })}</div>
+                <div className="air-sourcing-section-title"><h4>{candidate.assessments.length > 0 ? `逐项匹配（${candidate.assessments.length} 项）` : '逐项匹配'}</h4><span className="air-sourcing-caption">展开查看证据与职位依据</span></div>
+                {renderAssessments(candidate.assessments, displayedDetail?.requirements)}
                 {!candidate.assessments.length && <p className="air-sourcing-caption">暂无逐项匹配依据，请结合已读简历核实。</p>}
               </> : <div className="air-sourcing-resume-section"><div className="air-sourcing-caption air-resume-meta"><span>{candidate.scope === 'summary' ? '仅取得列表摘要' : '平台在线简历'}</span><div className="air-resume-attachments"><span>{candidate.resumeAttachments?.length ? `已取得 ${candidate.resumeAttachments.length} 份附件` : '尚未取得附件'}</span>{selected && attachmentDownload({ ...selected, resumeAttachments: candidate.resumeAttachments })}</div>{candidate.resumeTruncated && <span>原文仅保留前 30,000 字符</span>}<time>{stamp(candidate.collectedAt)}</time></div><pre className="air-sourcing-resume">{candidate.resumeText || '暂无已读简历原文'}</pre></div>}
             </div>
-            <footer className="air-sourcing-detail-footer"><span>{candidateIndex + 1} / {candidates.length} 条评估</span><div><button type="button" className="air-sourcing-icon-button" aria-label="上一位候选人" disabled={candidateIndex <= 0} onClick={() => selectCandidate(candidates[candidateIndex - 1].resultKey)}><ArrowLeftIcon aria-hidden="true" /></button><button type="button" className="air-sourcing-icon-button" aria-label="下一位候选人" disabled={candidateIndex >= candidates.length - 1} onClick={() => selectCandidate(candidates[candidateIndex + 1].resultKey)}><ArrowRightIcon aria-hidden="true" /></button></div></footer>
+            <footer className="air-sourcing-detail-footer"><span>{candidateIndex + 1} / {candidates.length} 条评估</span><div><button type="button" className="air-detail-pager-btn" aria-label="上一位候选人" disabled={candidateIndex <= 0} onClick={() => selectCandidate(candidates[candidateIndex - 1].resultKey)}><ArrowLeftIcon aria-hidden="true" /><span>上一位</span></button><button type="button" className="air-detail-pager-btn" aria-label="下一位候选人" disabled={candidateIndex >= candidates.length - 1} onClick={() => selectCandidate(candidates[candidateIndex + 1].resultKey)}><span>下一位</span><ArrowRightIcon aria-hidden="true" /></button></div></footer>
           </article> : <div className="air-sourcing-detail-placeholder"><p>{selected ? detailLoading ? '正在读取候选人详情…' : '详情暂未读取完成。' : '选中候选人后，在这里查看基本信息、匹配分析和已读简历。'}</p>{selected && !detailLoading && <button type="button" className="air-text-button" onClick={() => setReload(value => value + 1)}>重试读取详情</button>}</div>}
         </div>
       </> : <div className="air-sourcing-empty" aria-busy={loading}><h3>{loading ? '正在读取寻聘记录…' : '候选人将保存在这里'}</h3><p>{executionId !== undefined ? '这里仅展示当前对话本次寻聘找到的候选人。' : '按职位要求开始寻聘后，即可查看候选人和匹配分析。'}</p>{executionId === undefined && roundId !== 'all' && <button type="button" className="air-text-button" onClick={() => changeRound('all')}>查看全部轮次</button>}{!loading && <button type="button" className="air-button air-button-primary" onClick={() => changeView('requirements')}>设置本轮寻聘</button>}</div>}
@@ -594,11 +802,42 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
         </fieldset>
         <div className="air-sourcing-settings-field">
           <div className="air-sourcing-setting-row"><label className="air-label" htmlFor="air-sourcing-limit">目标打招呼人数</label><div className={`air-number-field${validLimit ? '' : ' is-invalid'}`}><input id="air-sourcing-limit" type="number" min={1} max={SOURCING_MAX_LIMIT} step={1} disabled={locked || positionLoading || position?.id !== jobId} value={Number.isNaN(limit) ? '' : limit} aria-invalid={!validLimit} aria-describedby="air-sourcing-limit-help" onChange={e => { const next = e.target.value ? Number(e.target.value) : NaN; setLimit(next); if (Number.isInteger(next) && next >= 1 && next <= SOURCING_MAX_LIMIT) persistSettings({ limit: next }) }} /><span>人</span></div></div>
-          <p id="air-sourcing-limit-help" className={`air-sourcing-caption${validLimit ? '' : ' is-invalid'}`}>{validLimit ? `每个平台分别计算，单轮最多 ${SOURCING_MAX_LIMIT} 人，超量可能触发账号封控。达标后自动打招呼，已沟通的不重复发送。` : `请输入 1–${SOURCING_MAX_LIMIT} 之间的整数。`}</p>
+          <p id="air-sourcing-limit-help" className={`air-sourcing-caption${validLimit ? '' : ' is-invalid'}`}>{validLimit ? `每个平台分别计算，单轮最多 ${SOURCING_MAX_LIMIT} 人，超量可能触发账号封控。达标后自动打招呼，已沟通的不重复发送。${limit > 50 ? ' 超过 50 人建议分批错峰运行，并注意平台账号自身每日额度；长任务期间每 20–40 分钟会自动休息 2–10 分钟。' : ''}` : `请输入 1–${SOURCING_MAX_LIMIT} 之间的整数。`}</p>
         </div>
         <div className="air-sourcing-settings-field">
-          <div className="air-sourcing-setting-row"><label className="air-label" htmlFor="air-sourcing-minimum-score">最低匹配分</label><div className="air-number-field"><input id="air-sourcing-minimum-score" type="number" min={0} max={100} step={1} disabled={locked || positionLoading || position?.id !== jobId} value={Number.isNaN(minimumScore) ? '' : minimumScore} aria-describedby="air-sourcing-minimum-score-help" onChange={e => { const next = e.target.value === '' ? NaN : Number(e.target.value); setMinimumScore(next); if (Number.isInteger(next) && next >= 0 && next <= 100) persistSettings({ minimumScore: next }) }} /><span>分</span></div></div>
-          <p id="air-sourcing-minimum-score-help" className="air-sourcing-caption">百分制（0–100 分），仅保留达到此分数的人选。</p>
+          <div className="air-sourcing-setting-row">
+            <label className="air-label" id="air-sourcing-minimum-stars-label">最低达标星级</label>
+            <span className="air-sourcing-caption">达到即保存并自动打招呼</span>
+          </div>
+          {(() => {
+            const currentStars = minimumScoreToStars(Number.isInteger(minimumScore) ? minimumScore : DEFAULT_MINIMUM_SCORE)
+            const activePreset = STAR_THRESHOLD_PRESETS.find(p => p.stars === currentStars) ?? STAR_THRESHOLD_PRESETS[1]
+            const disabled = locked || positionLoading || position?.id !== jobId
+            return <>
+              <div className="air-star-tier-grid" role="radiogroup" aria-labelledby="air-sourcing-minimum-stars-label">
+                {STAR_THRESHOLD_PRESETS.map(preset => {
+                  const selectedPreset = activePreset.stars === preset.stars
+                  return <button
+                    key={preset.stars}
+                    type="button"
+                    role="radio"
+                    aria-checked={selectedPreset}
+                    disabled={disabled}
+                    className={`air-star-tier-opt${selectedPreset ? ' is-selected' : ''}`}
+                    onClick={() => { setMinimumScore(preset.minimumScore); persistSettings({ minimumScore: preset.minimumScore }) }}
+                  >
+                    <span className="air-star-tier-head">
+                      <strong>{preset.label}</strong>
+                      <span className={`air-star-tier-badge${preset.badge === '推荐' ? ' is-rec' : ''}`}>{preset.badge}</span>
+                    </span>
+                    {renderStarIcons(preset.stars, 13)}
+                    <small>{preset.desc}</small>
+                  </button>
+                })}
+              </div>
+              <p id="air-sourcing-minimum-score-help" className="air-star-tier-hint"><b>{activePreset.label}：</b>{activePreset.detail}</p>
+            </>
+          })()}
         </div>
         <footer className="air-sourcing-settings-actions">{actionButton(true)}</footer>
       </div>

@@ -13,9 +13,11 @@ export interface SourcingPosition {
   settings?: import('./sourcing-settings.js').SourcingSettings
 }
 export interface SourcingSearchFilters { city?: string; experience?: string; education?: string }
+export type SourcingRubricVersion = 2 | 3 | 4
 export interface SourcingCriterion {
   id: string; label: string; quote: string; must: boolean; weight: number
   /** Absent on historical rubrics, which retain their original scoring. */
+  guide?: { full: string; half: string; zero: string }
   tier?: 'must' | 'core' | 'bonus' | 'verify'
 }
 export interface SourcingSupplementCoverage { quote: string; criterionIds: string[]; listFields: SourcingListField[]; reason?: string }
@@ -24,7 +26,7 @@ export interface SourcingListCriterion { field: SourcingListField; requirement: 
 export interface SourcingListAssessment { field: SourcingListField; state: 'match' | 'mismatch' | 'unknown'; quote: string; reason: string }
 export interface SourcingRequirements {
   keyword: string; criteria: SourcingCriterion[]
-  rubricVersion?: 2
+  rubricVersion?: SourcingRubricVersion
   supplementCoverage?: SourcingSupplementCoverage[]
   /** Host-resolved basic conditions, shared by extraction, preview and detail. */
   basicFilters?: SourcingSearchFilters
@@ -33,10 +35,12 @@ export interface SourcingRequirements {
 }
 export interface SourcingAssessment {
   criterionId: string; state: 'match' | 'partial' | 'mismatch' | 'unknown'; quote: string; reason: string
+  points?: number
+  partialLevel?: 'limited' | 'moderate' | 'substantial'
   evidenceKind?: 'direct' | 'inferred'; confidence?: 'high' | 'medium' | 'low'
   evidenceQuotes?: string[]; verificationQuestion?: string
 }
-export interface SourcingScoring { version: 2; baseScore: number; bonusScore: number; assessedWeight: number; needsReview: boolean }
+export interface SourcingScoring { version: SourcingRubricVersion; baseScore: number; bonusScore: number; assessedWeight: number; needsReview: boolean }
 export interface CandidateHistorySummary {
   organization: string; description?: string; period?: string
 }
@@ -46,7 +50,9 @@ export interface CandidateListProfile {
   work: CandidateHistorySummary[]
   education: CandidateHistorySummary[]
 }
+export type BossFeed = '推荐' | '精选' | '最新'
 export interface SourcingCandidate {
+  sourceTab?: BossFeed
   key: string; name: string; platform: Platform; profileUrl: string; sourceUrl: string; collectedAt: string
   /** Verified previous text-key formats, excluding mutable UI contact state. */
   identityAliases?: string[]
@@ -87,7 +93,7 @@ export interface SourcingRound {
 }
 export type SourcingRun = Pick<SourcingJob, 'id' | 'jobId' | 'status' | 'phase' | 'createdAt' | 'updatedAt' | 'limit' | 'limitScope' | 'platforms' | 'sourceMode' | 'searchFilters' | 'detail' | 'channels' | 'position' | 'requirements' | 'supplement' | 'minimumScore' | 'autoGreet' | 'greetings' | 'scanned' | 'evaluatedCount' | 'listRejectedCount' | 'skippedHardConditions' | 'skippedLowScore' | 'skippedByFilters' | 'skippedUnverified' | 'events'> & { candidateCount: number }
 /** Lists carry identity/score metadata only; a selected evaluation loads its own evidence. */
-export type SourcingResultCandidate = Pick<SourcingCandidate, 'key' | 'name' | 'platform' | 'fields' | 'score' | 'coverage' | 'collectedAt' | 'communication' | 'resumeReceived' | 'resumeReceivedAt' | 'resumeAttachments' | 'scoring' | 'listProfile'> & {
+export type SourcingResultCandidate = Pick<SourcingCandidate, 'key' | 'name' | 'platform' | 'sourceTab' | 'fields' | 'score' | 'coverage' | 'collectedAt' | 'communication' | 'resumeReceived' | 'resumeReceivedAt' | 'resumeAttachments' | 'scoring' | 'listProfile'> & {
   minimumScore?: number; resultKey: string; roundId: string; roundNumber: number; roundCreatedAt: string
 }
 export interface SourcingResults {
@@ -120,3 +126,19 @@ export interface DataStorageUsage { tasks: { bytes: number }; talents: { bytes: 
 
 export interface SourcingGreeting extends TaskResult { candidateKey: string; platform: Platform; knownContacted?: boolean }
 export interface PositionOverview extends JobOption { viewedCount: number; candidateCount: number; greetedCount: number; resumeCount: number; importedCount: number; activeKind?: WorkbenchJob['kind'] }
+
+/** Kept separate from talent results and greeting eligibility. */
+export type ScreeningOutcome = 'pending' | 'list_mismatch' | 'list_unknown' | 'unreadable' | 'assessment_timeout' | 'assessment_failed' | 'filter_mismatch'
+  | 'filter_unknown' | 'hard_conflict' | 'insufficient' | 'core_cutoff' | 'low_score' | 'qualified'
+export interface ScreeningSummary {
+  sourceTab?: BossFeed
+  key: string; name: string; platform: Platform; outcome: ScreeningOutcome
+  score?: number; coverage?: number; historical?: boolean; reason?: string
+}
+export interface ScreeningReview extends ScreeningSummary {
+  listAssessments?: SourcingListAssessment[]
+  filterAssessments?: SourcingCandidate['filterAssessments']
+  assessments?: SourcingAssessment[]
+  scoring?: SourcingScoring
+  note?: string
+}

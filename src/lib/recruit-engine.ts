@@ -54,6 +54,8 @@ export interface IngestItem {
   headhunterSupplierId?: string
   /** 覆盖上传文件名；不传则用采集到的文件名。 */
   name?: string
+  /** 预上传检测到薪人薪事已存在重复简历时跳过最终提交。 */
+  skipIfRepeat?: boolean
 }
 
 export type IngestStage = 'pending' | 'uploaded' | 'preuploaded' | 'saved' | 'unknown' | 'failed'
@@ -374,6 +376,11 @@ export class RecruitEngine {
           await save({ stage: 'preuploaded', preuploadResumeId: parsed.data.resumeId,
             isRepeat: parsed.data.isRepeat, repeatLevel: parsed.data.repeatLevel,
             repeatResumeId: parsed.data.repeatResumeId, error: undefined })
+        }
+        if (item.skipIfRepeat && state.isRepeat) {
+          await save({ stage: 'saved', resumeId: state.repeatResumeId, error: undefined })
+          results.push(state)
+          continue
         }
         // 写请求前先落盘「结果未知」，崩溃后不会被当成未发送而重放。
         await save({ stage: 'unknown', error: '简历提交已开始，结果需核对' })

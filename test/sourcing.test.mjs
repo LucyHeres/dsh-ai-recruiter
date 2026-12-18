@@ -19,6 +19,7 @@ const position = { id: 'job-1', name: 'Java 后端工程师', platforms: ['liepi
 const criteria = [{ id: 'java', label: 'Java 后端开发', quote: 'Java 后端开发', must: true, weight: 60 }, { id: 'pay', label: '支付经验', quote: '支付经验优先', must: false, weight: 40 }]
 const assessments = [{ criterionId: 'java', state: 'match', quote: 'Java 后端开发', reason: '有明确项目职责' }, { criterionId: 'pay', state: 'unknown', quote: '', reason: '未提及支付项目' }]
 // New task definitions separate the preferred payment experience from core ability.
+const withGuides = rows => rows.map(row => ({ ...row, guide: { full: '独立负责'+row.label, half: '协助'+row.label, zero: '明确未参与'+row.label } }))
 const modelCriteria = [{ ...criteria[0], tier: 'core', must: false, weight: 100 }, { ...criteria[1], tier: 'bonus', weight: 10 }]
 const defineCriteria = rows => rows === criteria ? modelCriteria : rows.map(row => ({ ...row, tier: row.tier ?? 'core', must: row.tier === 'must' }))
 test('criterion contributions preserve half-points and round only the final total', () => {
@@ -122,10 +123,11 @@ async function fixture(action, options = {}) {
   let evaluationPlan, listEvaluationPlan
   const runner = async opts => {
     if (opts.tools.length === 1 && opts.tools[0].name === 'sourcing_define_requirements') {
-      await opts.tools[0].execute({ keyword: 'Java', criteria: options.criteria ?? modelCriteria, listCriteria, supplementCoverage: options.supplementCoverage ?? [] }, opts.signal)
+      await opts.tools[0].execute({ keyword: 'Java', criteria: withGuides(options.criteria ?? modelCriteria), listCriteria, supplementCoverage: options.supplementCoverage ?? [] }, opts.signal)
       return { status: 'completed', message: 'defined', turns: 1, modelMs: 0, toolMs: 0 }
     }
     if (opts.tools[0]?.name === 'sourcing_submit_assessments') {
+      if (options.detailTimeout && opts.goal.mode === 'detail') return { status: 'budget', message: 'BROWSER_AGENT_DURATION_BUDGET', turns: 1, modelMs: 180000, toolMs: 0 }
       const planned = evaluationPlan ?? { assessments }
       await opts.tools[0].execute({ candidates: opts.goal.candidates.map(source => ({ sourceId: source.sourceId,
         ...(opts.goal.mode === 'detail' ? { fields: planned.fields ?? [] } : {}),
@@ -134,7 +136,7 @@ async function fixture(action, options = {}) {
           const planned = listEvaluationPlan?.find(row => row.field === criterion.field)
           const state = planned?.state ?? options.listState ?? options.filterState ?? 'match'
           return { field: criterion.field, state, reason: planned?.reason ?? 'Explicit list evidence', evidenceId: state === 'unknown' ? null : planned?.quote ? source.evidence.find(e => normalized(e.text).includes(normalized(planned.quote)))?.id ?? 999 : 0 }
-        }) } : { assessments: planned.assessments.map(({ quote, ...row }) => ({ ...row, ...(opts.goal.rubricVersion === 2 ? { evidenceKind: row.evidenceKind ?? 'direct', confidence: row.confidence ?? (row.state === 'unknown' ? 'low' : 'high') } : {}),
+        }) } : { assessments: planned.assessments.map(({ quote, ...row }) => ({ ...row, ...(opts.goal.rubricVersion >= 2 ? { evidenceKind: row.evidenceKind ?? 'direct', confidence: row.confidence ?? (row.state === 'unknown' ? 'low' : 'high') } : {}),
           evidenceId: row.state === 'unknown' ? null : source.evidence.find(e => e.text.includes(quote))?.id ?? 999,
         })) }),
       })) }, opts.signal)
@@ -142,7 +144,7 @@ async function fixture(action, options = {}) {
     }
     const execute = (name, args = {}) => {
       const tool = opts.tools.find(row => row.name === name); assert.ok(tool, name)
-      if (name === 'sourcing_define_requirements') return tool.execute({ listCriteria, ...args, criteria: options.criteria ?? defineCriteria(args.criteria ?? criteria), supplementCoverage: options.supplementCoverage ?? [] }, opts.signal)
+      if (name === 'sourcing_define_requirements') return tool.execute({ listCriteria, ...args, criteria: withGuides(options.criteria ?? defineCriteria(args.criteria ?? criteria)), supplementCoverage: options.supplementCoverage ?? [] }, opts.signal)
       if (['sourcing_select_candidate', 'sourcing_record_candidate'].includes(name)) {
         evaluationPlan = { assessments: args.assessments ?? assessments, fields: args.fields ?? [] }
         if (name === 'sourcing_select_candidate') listEvaluationPlan = args.listAssessments
@@ -161,7 +163,7 @@ async function fixture(action, options = {}) {
   const logger = options.logging ? new DeveloperLog(dir, 'info', 'test') : undefined
   const executor = new SourcingAgent(store, call, async () => {}, async () => options.resumeId ? [...infos, info('browser_inspect_element', true, props, ['tabId', 'snapshotId', 'ref'])] : infos, () => runner, async () => options.position ?? position, logger, { loadPlatformJobs: options.loadPlatformJobs })
   const create = async platforms => { const job = executor.create({ id: randomUUID(), jobId: position.id, platforms, limit: options.limit ?? 1, sourceMode, autoGreet: !!options.autoGreet, supplement: options.supplement ?? '', ...(options.minimumScore === undefined ? {} : {minimumScore:options.minimumScore}), confirmed: true }); await executor.prepare(job, control.signal); await store.put('sourcing-' + job.id, job); return job }
-  try { if (options.run) return await options.run({ executor, store, create, control, calls, released: () => released }); return await (async () => { const job = await create(options.platforms ?? ['liepin']); await executor.run(job, control.signal); const log = await logger?.read(); return { job, calls, released, diagnostics: log?.lines.map(line => JSON.parse(line)) } })() }
+  try { if (options.run) return await options.run({ executor, store, create, control, calls, released: () => released }); return await (async () => { const job = await create(options.platforms ?? ['liepin']); await executor.run(job, control.signal); const log = await logger?.read(); return { job, calls, released, screening: await store.find('screening-' + job.id), diagnostics: log?.lines.map(line => JSON.parse(line)) } })() }
   finally { for (const { adapter, factory } of adapters) adapter.createSourcingDriver = factory; await rm(dir, { recursive: true, force: true }) }
 }
 async function search({ execute, identity, opts }) {
@@ -437,6 +439,23 @@ test('new batches deduplicate previously captured identities without merging dis
     },
   })
 })
+test('new batches skip previously viewed and rejected candidates under the same requirement version', async () => {
+  await fixture(async tools => {
+    await search(tools)
+    const selected = await select(tools)
+    if (!selected.duplicate) await tools.execute('sourcing_skip_candidate', { reason: '列表快速初筛未通过', listQuickReject: true })
+    await finishExhausted(tools, '平台确认没有更多人选')
+  }, {
+    run: async ({ executor, create, control }) => {
+      const first = await create(['liepin']); await executor.run(first, control.signal)
+      const second = await create(['liepin']); await executor.run(second, control.signal)
+      assert.equal(first.candidates.length, 0)
+      assert.equal(first.listRejectedCount, 1)
+      assert.equal(first.viewedCandidates.length, 1)
+      assert.equal(second.scanned, 0, 'second round must skip the already-viewed candidate without re-scanning')
+    },
+  })
+})
 test('cancellation stops recording and releases browser ownership while retaining completed results', async () => {
   const out = await fixture(async tools => { await search(tools); await select(tools); tools.control.abort(); await record(tools) }, {logging:true})
   assert.equal(out.job.status, 'stopped'); assert.equal(out.job.candidates.length, 0); assert.equal(out.released, 1)
@@ -653,13 +672,13 @@ test('minimum score defaults to 80 and greetings default on while explicit task 
  for(const minimumScore of [0,30,100])assert.equal(sourcingStartSpec.parse({...input,minimumScore}).minimumScore,minimumScore)
  for(const minimumScore of [-1,101,30.5,'30',null,NaN])assert.equal(sourcingStartSpec.safeParse({...input,minimumScore}).success,false)
 })
-test('sourcing task targets allow 1 to 100 per platform and reject larger or non-integer values',()=>{
+test('sourcing task targets allow 1 to 200 per platform and reject larger or non-integer values',()=>{
  const input={id:randomUUID(),jobId:'job',platforms:['liepin','boss'],confirmed:true}
- for(const limit of [1,51,100])assert.equal(sourcingStartSpec.parse({...input,limit}).limit,limit)
- for(const limit of [0,101,1.5,'100',NaN])assert.equal(sourcingStartSpec.safeParse({...input,limit}).success,false)
+ for(const limit of [1,51,100,200])assert.equal(sourcingStartSpec.parse({...input,limit}).limit,limit)
+ for(const limit of [0,201,1.5,'200',NaN])assert.equal(sourcingStartSpec.safeParse({...input,limit}).success,false)
 })
 for(const minimumScore of [30,6]) test(`configured threshold ${minimumScore} governs detail persistence and greeting without changing list screening`,async()=>{
- const partial=[{...assessments[0],state:'partial'},assessments[1]]
+ const partial=[{...assessments[0],state:'partial',points:50},assessments[1]]
  const out=await fixture(async tools=>{
   assert.equal(tools.opts.goal.minimumScore,minimumScore);assert.ok(!tools.opts.system.includes('低于60分'))
   await search(tools)
@@ -696,12 +715,21 @@ test('fixed fields fill an omitted experience check before opening details even 
  assert.match(out.job.detail,/已初筛 1 人，详情评估 0 人，已保存 0 人/)
 })
 test('raising the detail threshold never blocks a qualified list card, but rejects its low final score',async()=>{
- const high=await fixture(async tools=>{await search(tools);assert.equal((await select(tools)).qualified,true);await tools.openResume();const saved=await tools.execute('sourcing_record_candidate',{...tools.identity(),identityRef:'card',resumeRefs:['card'],scope:'online',fields:[],assessments:[{...assessments[0],state:'partial'},assessments[1]],analysis:'部分符合'});assert.equal(saved.skipped,true);await finishExhausted(tools, '平台确认没有更多结果')},{minimumScore:80})
+ const high=await fixture(async tools=>{await search(tools);assert.equal((await select(tools)).qualified,true);await tools.openResume();const saved=await tools.execute('sourcing_record_candidate',{...tools.identity(),identityRef:'card',resumeRefs:['card'],scope:'online',fields:[],assessments:[{...assessments[0],state:'partial',points:50},assessments[1]],analysis:'部分符合'});assert.equal(saved.skipped,true);await finishExhausted(tools, '平台确认没有更多结果')},{minimumScore:80})
  assert.equal(high.job.candidates.length,0);assert.equal(high.job.skippedLowScore,1)
+ assert.equal(high.screening.length, 1)
+ const [review] = high.screening
+ assert.equal(review.outcome, 'low_score')
+ assert.equal(review.score, 50)
+ assert.ok(review.assessments[0].quote.includes(assessments[0].quote))
+ assert.equal(review.assessments[0].reason, assessments[0].reason)
+ assert.equal(review.assessments[0].state, 'partial')
+ assert.equal(review.coverage, 100)
+ assert.doesNotMatch(JSON.stringify(review), /resumeText|profileUrl|sourceUrl|imageHashes/)
  const lower=await fixture(async tools=>{
   await search(tools);await select(tools)
   await tools.openResume()
-  const saved=await tools.execute('sourcing_record_candidate',{...tools.identity(),identityRef:'card',resumeRefs:['card'],scope:'online',fields:[],assessments:[{...assessments[0],state:'partial'},assessments[1]],analysis:'部分符合'})
+  const saved=await tools.execute('sourcing_record_candidate',{...tools.identity(),identityRef:'card',resumeRefs:['card'],scope:'online',fields:[],assessments:[{...assessments[0],state:'partial',points:50},assessments[1]],analysis:'部分符合'})
   assert.equal(saved.skipped,true);await finishExhausted(tools, '平台确认没有更多结果')
  },{minimumScore:55,autoGreet:true})
  assert.equal(lower.job.candidates.length,0);assert.equal(lower.calls.includes('greeting_click'),false)
@@ -713,6 +741,8 @@ test('raising the detail threshold never blocks a qualified list card, but rejec
   await tools.execute('sourcing_record_candidate',{...tools.identity(),identityRef:'card',resumeRefs:['card'],scope:'online',fields:[],assessments:unknown,analysis:'尚无已证实匹配项'})
  },{minimumScore:0})
  assert.equal(zero.job.candidates.length,0);assert.equal(zero.job.skippedUnverified,1)
+ assert.equal(zero.screening[0].outcome, 'insufficient')
+ assert.equal(zero.screening[0].score, 0)
 })
 test('unknown required list evidence logs the candidate name but retains no resume or result and cannot open details',async()=>{
  const out=await fixture(async tools=>{
@@ -727,6 +757,9 @@ test('unknown required list evidence logs the candidate name but retains no resu
  assert.equal(out.job.candidates.length,0);assert.equal(out.job.results.length,0);assert.equal(out.job.skippedUnverified,1)
  const {events,...record}=out.job
  assert.doesNotMatch(JSON.stringify(record),/陈先生|订单服务/)
+ assert.equal(out.screening[0].outcome, 'list_unknown')
+ assert.equal(out.screening[0].score, undefined)
+ assert.equal(out.screening[0].listAssessments[0].reason, '列表未展示期望城市')
  assert.doesNotMatch(JSON.stringify(events),/订单服务/)
  assert.ok(events.some(event=>/候选人\[陈先生\]列表初筛.*尚无法确认/.test(event.message)))
 })
@@ -1033,19 +1066,53 @@ test('supplement coverage is enforced before navigation and previous-role stabil
     assert.ok(tools.opts.system.includes(recruitmentMatchingSkill().content))
     assert.deepEqual(tools.opts.goal.supplementParts, [supplement])
     const define = tools.opts.tools.find(tool => tool.name === 'sourcing_define_requirements')
-    await assert.rejects(define.execute({ keyword: 'Java', criteria: standard, listCriteria: [], supplementCoverage: [] }, tools.control.signal), /SUPPLEMENT_UNCOVERED/)
+    await assert.rejects(define.execute({ keyword: 'Java', criteria: withGuides(standard), listCriteria: [], supplementCoverage: [] }, tools.control.signal), /SUPPLEMENT_UNCOVERED/)
     await search(tools)
     assert.deepEqual(tools.opts.goal.searchFilters, { city: '上海' })
     tools.setBody('陈先生 Java 后端开发 本科 上海 工作经历：上家公司2020.01—2024.06，负责Java 后端开发及订单服务。')
     await select(tools); await tools.openResume()
     const saved = await tools.execute('sourcing_record_candidate', { ...tools.identity(), identityRef: 'resume', resumeRefs: ['resume'], scope: 'online', fields: [],
-      assessments: [{ ...assessments[0], state: 'partial' }, assessments[1], { criterionId: 'tenure', state: 'match', quote: '上家公司2020.01—2024.06', reason: '上一段任职超过4年', evidenceKind: 'direct', confidence: 'high' }], analysis: '核心能力部分符合，上一段任职稳定性加分' })
+      assessments: [{ ...assessments[0], state: 'partial', points: 50 }, assessments[1], { criterionId: 'tenure', state: 'match', quote: '上家公司2020.01—2024.06', reason: '上一段任职超过4年', evidenceKind: 'direct', confidence: 'high' }], analysis: '核心能力部分符合，上一段任职稳定性加分' })
     assert.equal(saved.recorded, 1)
     assert.equal(saved.needsGreeting, false)
   }, { supplement, criteria: standard, supplementCoverage: coverage, minimumScore: 50 })
   assert.equal(out.job.status, 'completed', out.job.detail)
   assert.equal(out.job.candidates[0].score, 55)
   assert.equal(out.job.candidates[0].scoring.bonusScore, 5)
-  assert.equal(out.job.requirements.rubricVersion, 2)
+  assert.equal(out.job.requirements.rubricVersion, 4)
   assert.deepEqual(out.job.requirements.supplementCoverage, coverage)
+})
+
+test('v4 keeps a 77.5% direct partial below 80 and preserves supporting evidence without greeting', async () => {
+  const out = await fixture(async tools => {
+    await search(tools)
+    await select(tools)
+    await tools.openResume()
+    const decision = await tools.execute('sourcing_record_candidate', { ...tools.identity(), identityRef:'resume', resumeRefs:['resume'],
+      scope:'online', fields:[], assessments:[{...assessments[0],state:'partial',points:77.5},assessments[1]],analysis:'大部分有直接证据' })
+    assert.equal(decision.skipped,true)
+    await finishExhausted(tools,'平台确认没有更多结果')
+  }, {minimumScore:80,autoGreet:true})
+  assert.equal(out.screening[0].score,78)
+  assert.equal(out.screening[0].scoring.version,4)
+  assert.equal(out.screening[0].assessments[0].points,77.5)
+  assert.equal(out.job.skippedLowScore,1)
+  assert.equal(out.job.candidates.length,0)
+  assert.equal(out.calls.includes('greeting_click'),false)
+})
+
+test('recovery detail timeout saves an explicit unscored skip and no greeting',async()=>{
+  const out = await fixture(async tools=>{
+    await search(tools)
+    await select(tools)
+    const result = await record(tools)
+    assert.equal(result.skipped,true)
+    await finishExhausted(tools,'平台确认没有更多结果')
+  },{autoGreet:true,detailTimeout:true})
+  assert.equal(out.job.status,'completed',out.job.detail)
+  assert.equal(out.screening[0].outcome,'assessment_timeout')
+  assert.equal(out.screening[0].score,undefined)
+  assert.equal(out.job.events.filter(e=>e.message.includes('评分超时，正在重试一次')).length,1)
+  assert.equal(out.job.skippedLowScore,0)
+  assert.equal(out.calls.includes('greeting_click'),false)
 })

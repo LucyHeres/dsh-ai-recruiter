@@ -462,7 +462,7 @@ export class LiepinSourcingDriver implements SourcingDriver {
     // evidence have the same shape as preflight, then use the sole write hook.
     await this.returnToList()
     const cards = await this.cards()
-    const card = requireSingle(cards.filter(c => c.sourceId === this.openedSource && c.name === name), 'greeting_card_ambiguous')
+    const card = requireSingle(cards.filter(c => c.sourceId === this.openedSource && (c.name === name || normalized(c.text).includes(normalized(name)))), 'greeting_card_ambiguous')
     const page = this.page()
     const target = requireSingle<any>(page.items.filter((i: any) => i.ref === card.ref), 'greeting_target_missing')
     // returnToList already revalidated all search filters. The DOM card tree

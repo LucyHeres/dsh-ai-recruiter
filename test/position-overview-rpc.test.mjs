@@ -6,10 +6,10 @@ import { buildSync } from 'esbuild'
 import { randomUUID } from 'node:crypto'
 import { Workbench } from '../lib/lib/workbench.js'
 const require = createRequire(import.meta.url)
-function moduleOf(entry, react) {
+function moduleOf(entry, react, globals = {}) {
   const source = buildSync({ entryPoints:[entry], bundle:true, write:false, format:'cjs', platform:'node', jsx:'automatic', define:{'process.env.NODE_ENV':'"production"'}, loader:{'.css':'text'}, external:['react','react/*'] }).outputFiles[0].text
   const module = {exports:{}}
-  runInNewContext(source, {module,exports:module.exports,require:name=>name==='react'?react:require(name),AbortController,AbortSignal,setTimeout,clearTimeout,crypto:{randomUUID}})
+  runInNewContext(source, {module,exports:module.exports,require:name=>name==='react'?react:require(name),AbortController,AbortSignal,setTimeout,clearTimeout,crypto:{randomUUID},...globals})
   return module.exports
 }
 
@@ -26,8 +26,9 @@ test('position cards show only the five recruitment platforms, all inline withou
  assert.deepEqual(labels,['未关联招聘平台','猎聘','BOSS直聘','拉勾 BOSS直聘 智联招聘 前程无忧 猎聘','未关联招聘平台'])
  const tags=nodes(cards[3]).filter(node=>node?.props?.className?.includes('air-position-platform-tag'))
  assert.equal(tags.length,5);assert.ok(tags.every(node=>node.type==='span'))
- assert.equal(nodes(cards[3]).filter(node=>node?.type==='button').length,1,'the only card button is the recruit action')
- assert.deepEqual(nodes(cards[3]).filter(node=>node?.type==='dt').flatMap(node=>nodes(node.props.children)),['已浏览','已沟通','已有简历'])
+ assert.equal(nodes(cards[3]).filter(node=>node?.type==='button').length,2,'each card has only the pin and recruit actions')
+ assert.ok(!nodes(tree).some(node=>typeof node==='string'&&node.includes('已置顶')))
+ assert.deepEqual(nodes(cards[3]).filter(node=>node?.type==='dt').flatMap(node=>nodes(node.props.children)),['已浏览','已沟通','有简历','已入库'])
  assert.ok(!nodes(tree).includes('在线简历'))
 })
 
@@ -115,4 +116,62 @@ test('normal startup never shows reconciliation; a lost response retains the sam
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(calls.length, 2); assert.equal(calls[0].id, calls[1].id)
   assert.equal(render().pending, false)
+})
+
+test('position pinning toggles directly via one-click pin button and persists to localStorage', () => {
+  const metrics = { viewedCount: 0, candidateCount: 0, greetedCount: 0, resumeCount: 0, importedCount: 0 }
+  const jobs = [
+    { ...metrics, id: 'a', name: '前端工程师', platforms: ['boss'] },
+    { ...metrics, id: 'b', name: '算法工程师', platforms: ['liepin'] },
+    { ...metrics, id: 'c', name: '产品经理', platforms: ['boss'] },
+  ]
+  const storage = new Map()
+  const localStorage = {
+    getItem: key => storage.has(key) ? storage.get(key) : null,
+    setItem: (key, value) => storage.set(key, String(value)),
+  }
+  const state = [jobs, false, '', '', 0, 2]
+  let index = 0
+  const react = { ...require('react'), useEffect() {}, useState: initial => {
+    const i = index++
+    if (!(i in state)) state[i] = typeof initial === 'function' ? initial() : initial
+    return [state[i], value => { state[i] = typeof value === 'function' ? value(state[i]) : value }]
+  } }
+  const { PositionHome } = moduleOf('src/client/features/position-home.tsx', react, { localStorage })
+  const nodes = tree => Array.isArray(tree) ? tree.flatMap(nodes) : tree && typeof tree === 'object' ? [tree, ...nodes(tree.props?.children)] : []
+  const render = () => { index = 0; return PositionHome({ rpc: async () => [], onRecruit() {} }) }
+  const cardTitles = tree => nodes(tree).filter(n => n?.type === 'article').map(card => nodes(card).find(n => n?.type === 'h3').props.children)
+  const pinBtn = (tree, name) => nodes(tree).find(n => n?.type === 'button' && n.props?.className?.includes('air-position-pin-btn') && n.props?.['aria-label']?.includes(name))
+  const togglePinFor = name => {
+    const currentTree = render()
+    pinBtn(currentTree, name).props.onClick()
+    return render()
+  }
+
+  let tree = render()
+  assert.deepEqual(cardTitles(tree), ['前端工程师', '算法工程师', '产品经理'])
+  assert.equal(pinBtn(tree, '产品经理').props['aria-pressed'], false)
+
+  tree = togglePinFor('产品经理')
+  assert.deepEqual(cardTitles(tree), ['产品经理', '前端工程师', '算法工程师'])
+  assert.equal(storage.get('dsh-ai-recruiter:pinned-positions:v1'), JSON.stringify(['c']))
+  assert.equal(pinBtn(tree, '产品经理').props['aria-pressed'], true)
+
+  tree = togglePinFor('算法工程师')
+  assert.deepEqual(cardTitles(tree), ['算法工程师', '产品经理', '前端工程师'])
+  const cards = nodes(tree).filter(n => n?.type === 'article')
+  assert.ok(cards[0].props.className.includes('is-pinned') && !cards[0].props.className.includes('is-last-pinned'))
+  assert.ok(cards[1].props.className.includes('is-pinned') && cards[1].props.className.includes('is-last-pinned'))
+  assert.ok(!cards[2].props.className.includes('is-pinned'))
+
+  // Reloading reads persisted pins from localStorage
+  state.length = 6
+  tree = render()
+  assert.deepEqual(cardTitles(tree), ['算法工程师', '产品经理', '前端工程师'])
+
+  // Unpin restores original order
+  togglePinFor('算法工程师')
+  tree = togglePinFor('产品经理')
+  assert.deepEqual(cardTitles(tree), ['前端工程师', '算法工程师', '产品经理'])
+  assert.equal(storage.get('dsh-ai-recruiter:pinned-positions:v1'), '[]')
 })

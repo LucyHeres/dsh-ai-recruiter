@@ -2,15 +2,16 @@ import type { BrowserAgentOptions, BrowserAgentResult, BrowserAgentTool, Browser
 import type { BrowserAgentRunner } from '../host-browser-agent.js'
 import type { RecruitmentPlatform } from '../platforms/types.js'
 import type { ResumeLocator, SourcingCard, SourcingDriverContext, SourcingOperations } from './types.js'
-import { evaluateSources, judgementAnalysis } from './evaluator.js'
+import { AssessmentRetryFailed, evaluateSources, judgementAnalysis, screenListRelevance } from './evaluator.js'
 import { hash } from '../store.js'
-import { recoverablePageError } from '../page-actions.js'
+import { normalized, recoverablePageError } from '../page-actions.js'
 import { SourcingHandoff } from './browser.js'
 import { browserFailureCode } from '../browser-errors.js'
 import { sourcingMode } from './source.js'
 import { LIST_REQUIREMENTS_PROMPT } from './list-screening.js'
 import { matchingInstructions, requirementsGoal } from './matching-skill.js'
 import { assertPlatformPageLogin, isPlatformLoginRequired, isPlatformRiskControl } from '../platform-login.js'
+import { sourcingMinimumScore } from '../../shared/sourcing-score.js'
 import { isSourcingSafetyLimit, SourcingSafetyLimitError } from './safety-pacing.js'
 
 /** Platform code runs first. Navigation inference starts only at an unexpected
@@ -18,14 +19,10 @@ import { isSourcingSafetyLimit, SourcingSafetyLimitError } from './safety-pacing
  * receive immutable business evidence, never browser tools. */
 export async function runSourcingWorkflow(platform: RecruitmentPlatform, context: SourcingDriverContext,
   operations: SourcingOperations, agent: BrowserAgentRunner, fallback: BrowserAgentOptions): Promise<BrowserAgentResult> {
-  const started = Date.now(), budget = fallback.maxDurationMs ?? 20 * 60 * 1000
+  const started = Date.now(), budget = fallback.maxDurationMs ?? Math.max(60 * 60 * 1000, (context.job.limit ?? 20) * 4 * 60 * 1000)
   const deadline = new AbortController(), timer = setTimeout(() => deadline.abort(new Error('SOURCING_DURATION_BUDGET')), budget)
   const signal = AbortSignal.any([context.signal, deadline.signal])
-  const onSlowModel = (info: { model: string; elapsedSeconds: number; reason: 'slow' | 'max-tokens-retry' }) => operations.progress?.(
-    info.reason === 'max-tokens-retry'
-      ? `当前模型（${info.model}）输出超长被截断，正在重试一次；若持续较慢建议在薪灵切换更快的模型`
-      : `当前模型（${info.model}）响应较慢（已等待 ${info.elapsedSeconds} 秒），建议在薪灵切换更快的模型提升寻聘速度`,
-  )
+  const onSlowModel = fallback.onSlowModel
   const baseCandidateFilters = sourcingMode(context.job) === 'recommend' ? context.job.searchFilters : undefined
   const activeUiFilters = () => new Set(driver?.appliedUiFilters?.() ?? [])
   const activeCandidateFilters = () => {
@@ -41,12 +38,17 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
   }
   let modelMs = 0, turns = 0
   let progressRevision = 0
+  let confirmedSearch = false
   let failedState: string | undefined
   let lastHandoff: string | undefined
   let obstructionFrame: number | undefined
   let unreadableResumes = 0
+  let invalidAssessments = 0
   const seen = new Set<string>()
-  const driver = platform.createSourcingDriver?.({ ...context, signal, progress: operations.progress })
+  const log = (event: string, fields: Record<string, unknown>) => {
+    try { fallback.logger?.write('info', `sourcing.fast_${event}`, fields) } catch {}
+  }
+  const driver = platform.createSourcingDriver?.({ ...context, signal, progress: operations.progress, log })
   let prepared = false
   const scopedAgent: BrowserAgentRunner = async options => {
     const result = await agent({ ...options, signal: AbortSignal.any([signal, options.signal]),
@@ -54,9 +56,6 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
     modelMs += result.modelMs; turns += result.turns
     if (/OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE/.test(result.message)) throw new Error(result.message)
     return result
-  }
-  const log = (event: string, fields: Record<string, unknown>) => {
-    try { fallback.logger?.write('info', `sourcing.fast_${event}`, fields) } catch {}
   }
   const finish = (result: BrowserAgentResult) => {
     log('execution_finished', { durationMs: Date.now() - started, navigationTurns: result.turns - turns,
@@ -79,7 +78,7 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
       ...(context.broker.inputRevision === undefined ? { items: page?.items?.map((item: any) => [item.role, item.name, item.value, item.states]) } : {}) })
   }
   const recoverable = (error: unknown) => !isPlatformLoginRequired(error) && !isPlatformRiskControl(error) && !isSourcingSafetyLimit(error)
-    && !/OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE|SOURCING_ASSESSMENT_INCOMPLETE|BROWSER_AGENT_MODEL_(?:TURN_TIMEOUT|INCOMPLETE|FAILED)/.test(String(error))
+    && !/OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE|SOURCING_ASSESSMENT_INCOMPLETE|SOURCING_ASSESSMENT_REPEATED_INVALID|BROWSER_AGENT_MODEL_(?:TURN_TIMEOUT|INCOMPLETE|FAILED)/.test(String(error))
     && (error instanceof SourcingHandoff || recoverablePageError(error)
       || /^(?:SOURCING_|SEARCH_CONDITIONS_UNVERIFIED|SEMANTIC_DETAILS_UNAVAILABLE)/.test(error instanceof Error ? error.message : ''))
   const collection: BrowserAgentTool = {
@@ -147,7 +146,7 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
           const defineResult = await scopedAgent({ system: matchingInstructions() + '\n当前阶段：提炼要求。quote逐字引用职位或补充原文，关键词出自职位名或要求。已有criteria时原样保留。' + LIST_REQUIREMENTS_PROMPT + '只调用 sourcing_define_requirements 一次。',
             goal: requirementsGoal(context.job.position, context.job.supplement ?? '', context.job.requirements), signal, tools: [{ ...define, execute: async (args, s) => {
               const result = await define.execute(args, s); defined = true; return result
-            } }], maxTurns: 2, modelPurpose: 'assessment', maxOutputTokens: 8192, onSlowModel, isComplete: () => defined, logger: fallback.logger })
+            } }], maxTurns: 2, modelPurpose: 'assessment', maxOutputTokens: 8192, slowModelThresholdMs: 0, onSlowModel, isComplete: () => defined, logger: fallback.logger })
           if (!defined) {
             if (/BROWSER_AGENT_MODEL_(?:TURN_TIMEOUT|INCOMPLETE|FAILED)/.test(defineResult.message)) throw new Error(defineResult.message)
             throw new SourcingHandoff('requirements_incomplete')
@@ -160,35 +159,79 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
           await context.pacer?.afterCloseResume(signal)
         }
         const finishSelected = async (name: string, candidateSource: string, locator: ResumeLocator) => {
-          try { await execute('sourcing_read_resume', locator) }
-          catch (error) {
-            // A known, owned detail whose transcription is incomplete can be
-            // abandoned safely. Provider failures and uncertain inputs remain fatal.
-            if (!driver.hasOpenResume?.(name) || !/^RESUME_IMAGE_(?:UNREADABLE|TRANSCRIPTION_INVALID|INCOMPLETE)(?::|$)/.test(error instanceof Error ? error.message : '')) throw error
-            await execute('sourcing_skip_candidate', { reason: '简历图片未完整识别，未保存，继续寻找下一位候选人' })
+          const skipImage = async (reason: string) => {
+            await execute('sourcing_skip_candidate', { reason: reason + '，未保存，继续寻找下一位候选人' })
             await returnToList()
             unreadableResumes++
             log('resume_unreadable', { consecutive: unreadableResumes, skipped: true })
-            if (unreadableResumes >= 3) throw new Error('RESUME_IMAGE_REPEATED_UNREADABLE: 连续 3 位候选人的简历图片未完整识别，已停止；请检查图片读取能力，已有结果保留')
-            await operations.progress?.(`候选人[${name}]简历图片未完整识别，已跳过，正在继续寻聘`)
-            return
+            if (unreadableResumes >= 3) throw new Error('RESUME_IMAGE_REPEATED_UNREADABLE: 连续 3 位候选人的简历图片未能识别或核验，已停止，已有结果保留')
+            await operations.progress?.(`候选人[${name}]${reason}，已跳过，正在继续寻聘`)
           }
-          unreadableResumes = 0
+          const changed = (error: unknown) => error instanceof Error && /^CANDIDATE_EVIDENCE_CHANGED(?::|$)/.test(error.message)
+          try { await execute('sourcing_read_resume', locator) }
+          catch (error) {
+            if (!driver.hasOpenResume?.(name)) throw error
+            if (changed(error)) return skipImage('简历图片变化，复核未通过')
+            if (!/^RESUME_IMAGE_(?:UNREADABLE|TRANSCRIPTION_INVALID|INCOMPLETE)(?::|$)/.test(error instanceof Error ? error.message : '')) throw error
+            return skipImage('简历图片未完整识别')
+          }
           const captured = operations.captured()
           if (!captured?.text || captured.scope !== 'online') throw new SourcingHandoff('resume_detail_incomplete')
           const sourceId = hash({ candidate: operations.state().selectedCandidate?.candidateKey ?? candidateSource, text: captured.text })
-          const [full] = await evaluateSources(scopedAgent, context.job.requirements!, [{ sourceId, name, text: captured.text }], signal, fallback.logger, 'detail', activeCandidateFilters(), onSlowModel)
+          const cityPolicy = driver.cityFilterPolicy?.() ?? 'expected_only'
+          operations.setCityFilterPolicy?.(cityPolicy)
+          let full
+          try {
+            const results = await evaluateSources(scopedAgent, context.job.requirements!, [{ sourceId, name, text: captured.text }],
+              signal, fallback.logger, 'detail', activeCandidateFilters(), onSlowModel, cityPolicy,
+              () => operations.progress?.(`候选人[${name}]评分超时，正在重试一次`, 'evaluating'),
+              sourcingMinimumScore(context.job))
+            full = results[0]
+          } catch (error) {
+            if (!(error instanceof AssessmentRetryFailed)) throw error
+            const validation = error.kind === 'validation'
+            await execute('sourcing_skip_candidate', validation ? { reason: error.message, assessmentFailed: true } : { reason: error.message, assessmentTimeout: true })
+            unreadableResumes = 0
+            progressRevision++
+            await returnToList()
+            if (validation) {
+              invalidAssessments++
+              log('assessment_validation_skipped', { consecutive: invalidAssessments, skipped: true })
+              if (invalidAssessments >= 3) throw new Error('SOURCING_ASSESSMENT_REPEATED_INVALID: 连续 3 位候选人的 AI 评分未通过核验，已停止，已有结果保留')
+            } else invalidAssessments = 0
+            return
+          }
           const fresh = await driver.resume(name)
-          const recorded = await execute('sourcing_record_candidate', { ...fresh, scope: captured.scope, fields: full!.fields,
-            assessments: full!.assessments, filterAssessments: full!.filterAssessments, analysis: judgementAnalysis(full!, context.job.requirements!) })
+          operations.setDetailIdentity?.(driver.detailIdentity?.(full!.candidateName || name, captured.text))
+          let recorded
+          try {
+            recorded = await execute('sourcing_record_candidate', { ...fresh, scope: captured.scope, ...(full!.candidateName ? { candidateName: full!.candidateName } : {}), fields: full!.fields,
+              assessments: full!.assessments, filterAssessments: full!.filterAssessments, analysis: judgementAnalysis(full!, context.job.requirements!) })
+          } catch (error) {
+            if (!changed(error) || !driver.hasOpenResume?.(name)) throw error
+            return skipImage('简历图片变化，复核未通过')
+          }
+          unreadableResumes = 0
+          invalidAssessments = 0
           progressRevision++
-          if (recorded.needsGreeting) await execute('sourcing_greet_candidate', await driver.greeting(name, recorded.candidateKey))
+          if (recorded.needsGreeting) await greetCandidate(full!.candidateName || name, recorded.candidateKey)
           await returnToList()
+        }
+        const greetCandidate = async (name: string, candidateKey: string) => {
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              await execute('sourcing_greet_candidate', await driver.greeting(name, candidateKey))
+              return
+            } catch (error) {
+              const code = browserFailureCode(error)
+              if (attempt >= 2 || !['ELEMENT_NOT_FOUND', 'ELEMENT_NOT_IN_VIEWPORT', 'ELEMENT_OCCLUDED', 'ELEMENT_HIDDEN'].includes(code ?? '')) throw error
+            }
+          }
         }
         const state = operations.state(), selected = state.selectedCandidate
         if (state.needsGreeting) {
           if (!selected) throw new SourcingHandoff('unfinished_candidate')
-          await execute('sourcing_greet_candidate', await driver.greeting(selected.name, selected.candidateKey))
+          await greetCandidate(selected.name, selected.candidateKey)
           await returnToList()
         } else if (state.pending) {
           if (!selected) throw new SourcingHandoff('unfinished_candidate')
@@ -201,7 +244,7 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
           if (!locator) {
             const cards = await driver.cards()
             const matching: SourcingCard[] = []
-            for (const card of cards.filter(card => card.name === selected.name)) {
+            for (const card of cards.filter(card => card.name === selected.name || normalized(card.text).includes(normalized(selected.name)))) {
               // Driver text is a raw card view; selection uses verified source
               // parts and its own key. Compare those same sources on recovery.
               const preview = await operations.preview(card, signal)
@@ -230,23 +273,37 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
           prepared = true
           log('search_ready', { durationMs: Date.now() - started, appliedUiFilters: [...activeUiFilters()] })
         }
-        for (let step = 0; step < 150 && !operations.complete(); step++) {
+        const maxSteps = Math.min(3000, Math.max(150, (context.job.limit ?? 20) * 12))
+        for (let step = 0; step < maxSteps && !operations.complete(); step++) {
           signal.throwIfAborted()
           const state = operations.state()
           if (state.pending || state.needsGreeting) throw new SourcingHandoff('unfinished_candidate')
+          const confirmation = await driver.prepareBatch?.()
+          if (confirmation) {
+            operations.setAppliedUiFilters?.(driver.appliedUiFilters?.() ?? [])
+            await execute('sourcing_confirm_search', confirmation)
+          }
           const cards: SourcingCard[] = []
+          const batchKeys = new Set<string>()
           const visible = await driver.cards({ refresh: false })
+          const unseen = visible.filter(c => !seen.has(c.sourceId))
+          const deferred = !!driver.shouldDeferCards?.(unseen)
           // Remaining quota limits accepted resumes, not screening throughput.
           // Even the final vacancy can require rejecting many visible cards.
-          for (const card of visible.filter(c => !seen.has(c.sourceId)).slice(0, 3)) {
-            const preview = await operations.preview(card, signal)
-            if (preview.duplicate) seen.add(card.sourceId)
-            else cards.push({ ...card, text: preview.text })
+          if (!deferred) {
+            for (const card of unseen.slice(0, driver.batchLimit?.() ?? 3)) {
+              const preview = await operations.preview(card, signal)
+              if (preview.duplicate) seen.add(card.sourceId)
+              else if (!preview.candidateKey || !batchKeys.has(preview.candidateKey)) {
+                if (preview.candidateKey) batchKeys.add(preview.candidateKey)
+                cards.push({ ...card, text: preview.text })
+              }
+            }
           }
           if (!cards.length) {
             // Duplicates may precede unseen cards on this same page; consume
             // those before advancing the browser or asking the model again.
-            if (visible.some(c => !seen.has(c.sourceId))) continue
+            if (!deferred && visible.some(c => !seen.has(c.sourceId))) continue
             try {
               await context.pacer?.beforeAdvance(signal, operations.progress)
             } catch (error) {
@@ -257,8 +314,12 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
               }
               throw error
             }
-            await operations.progress?.('当前可见人选已处理，正在滚动查找下一批候选人')
+            await operations.progress?.(deferred ? '当前可见人选与岗位关键词相关性较低，正在向下寻找更匹配的候选人' : '当前可见人选已处理，正在滚动查找下一批候选人')
             const next = await driver.advance()
+            if (next.confirmation) {
+              operations.setAppliedUiFilters?.(driver.appliedUiFilters?.() ?? [])
+              await execute('sourcing_confirm_search', next.confirmation)
+            }
             if (next.exhaustion) {
               await execute('sourcing_finish', { status: 'completed', reason: '平台已无更多结果', exhaustion: next.exhaustion })
               break
@@ -268,7 +329,13 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
           const listReq = activeListRequirements()
           if (listReq.listCriteria?.length) await operations.progress?.(`正在对当前可见的 ${cards.length} 位候选人进行列表初筛：${cards.map(card => `候选人[${card.name}]`).join('、')}`)
           log('preview_batch', { count: cards.length, remaining: operations.remaining(), skippedByUiFilters: !listReq.listCriteria?.length })
-          const assessments = await evaluateSources(scopedAgent, listReq, cards, signal, fallback.logger, 'preview', activeCandidateFilters(), onSlowModel)
+          const cityPolicy = driver.cityFilterPolicy?.() ?? 'expected_only'
+          operations.setCityFilterPolicy?.(cityPolicy)
+          const assessments = await evaluateSources(scopedAgent, listReq, cards, signal, fallback.logger, 'preview', activeCandidateFilters(), onSlowModel, cityPolicy)
+          const lowRelevanceCards = !listReq.listCriteria?.length ? cards.filter(card => driver.isLowRelevanceCard?.(card)) : []
+          const quickRejects = lowRelevanceCards.length
+            ? await screenListRelevance(scopedAgent, listReq, lowRelevanceCards, signal, fallback.logger, onSlowModel)
+            : new Map<string, string>()
           for (const capturedCard of cards) {
             if (operations.complete()) break
             let card: SourcingCard | undefined, ready = false, assessedText = capturedCard.text
@@ -276,7 +343,7 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
             for (let refresh = 0; refresh < 3; refresh++) {
               // Rebind by stable identity after inference or returning from a
               // resume. A different visible window is left for the next batch.
-              card = (await driver.cards()).find(c => c.sourceId === capturedCard.sourceId)
+              card = (await driver.cards()).find(c => c.sourceId === capturedCard.sourceId && c.sourceTab === capturedCard.sourceTab)
               if (!card) break
               const preview = await operations.preview(card, signal)
               if (preview.duplicate) { seen.add(card.sourceId); card = undefined; break }
@@ -285,17 +352,24 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
               // browser navigation model. Renew refs again after that call.
               if (refresh === 2) break
               assessedText = preview.text
-              judgement = (await evaluateSources(scopedAgent, activeListRequirements(), [{ ...card, text: assessedText }], signal, fallback.logger, 'preview', activeCandidateFilters(), onSlowModel))[0]!
+              judgement = (await evaluateSources(scopedAgent, activeListRequirements(), [{ ...card, text: assessedText }], signal, fallback.logger, 'preview', activeCandidateFilters(), onSlowModel, driver.cityFilterPolicy?.() ?? 'expected_only'))[0]!
               log('preview_reassessed', { refresh: refresh + 1, reason: 'source_text_changed' })
             }
             if (!card) continue
             if (!ready) throw new SourcingHandoff('candidate_evidence_unstable')
             const page = context.broker.currentPage()
+            const resolvedName = judgement!.candidateName || card.name
             const selected = await execute('sourcing_select_candidate', { tabId: page.tabId, snapshotId: page.snapshotId,
-              name: card.name, ref: card.ref, evidenceRefs: card.evidenceRefs, ...(card.profileRef ? { profileRef: card.profileRef } : {}), listAssessments: judgement!.listAssessments })
+              name: resolvedName, ref: card.ref, evidenceRefs: card.evidenceRefs, ...(card.profileRef ? { profileRef: card.profileRef } : {}), listAssessments: judgement!.listAssessments })
             if (!selected.duplicate) progressRevision++
             seen.add(card.sourceId)
             if (!selected.qualified) continue
+            const quickReason = quickRejects.get(capturedCard.sourceId)
+            if (quickReason) {
+              await execute('sourcing_skip_candidate', { reason: quickReason, listQuickReject: true })
+              log('quick_screen_rejected', { count: 1 })
+              continue
+            }
             try {
               await context.pacer?.beforeOpenResume(signal, operations.progress)
             } catch (error) {
@@ -307,8 +381,8 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
               }
               throw error
             }
-            const locator = await driver.open(card)
-            await finishSelected(card.name, card.sourceId, locator)
+            const locator = await driver.open({ ...card, name: resolvedName })
+            await finishSelected(resolvedName, card.sourceId, locator)
           }
         }
         if (!operations.complete()) throw new SourcingHandoff('step_budget')
@@ -370,7 +444,11 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
       } : fallback.beforeTurn,
       isComplete: operations.complete,
       maxTurns: fallback.maxTurns,
-      ...(driver ? { progressKey: () => `${progressRevision}:${context.job.scanned ?? 0}:${context.job.candidates?.length ?? 0}`, maxTurnsWithoutProgress: 8 } : {}),
+      ...(driver ? { progressKey: () => {
+        // Credit initial verification once. Repeated page changes cannot extend recovery indefinitely.
+        confirmedSearch ||= !!operations.state().searchReady
+        return `${confirmedSearch}:${progressRevision}:${context.job.scanned ?? 0}:${context.job.candidates?.length ?? 0}`
+      }, maxTurnsWithoutProgress: 8 } : {}),
       maxDurationMs: Math.max(1, budget - (Date.now() - started)) })
     if (/OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE/.test(result.message)) throw new Error(result.message)
     return finish({ ...result, ...(result.status === 'budget' && lastHandoff ? { message: `${result.message}；最近固定流程问题：${lastHandoff}` } : {}),

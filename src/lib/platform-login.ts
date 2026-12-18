@@ -102,7 +102,7 @@ async function openPlatformTab(call: Call, platform: Platform, policy: Record<st
 async function detectByChannelSession(call: Call, platform: Platform, signal?: AbortSignal) {
   try {
     const result = await call('browser_channel_login', {
-      platform, policy: { allowedOrigins: [...PLATFORMS[platform].origins], riskLevel: 'read' }
+      channelType: PLATFORMS[platform].channelType, policy: { allowedOrigins: [...PLATFORMS[platform].origins], riskLevel: 'read' }
     }, signal)
     if (typeof result?.loggedIn !== 'boolean') return undefined
     const who = [result.accountName, result.companyName].filter(Boolean).join(' · ')

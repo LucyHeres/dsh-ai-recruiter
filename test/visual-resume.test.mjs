@@ -25,6 +25,8 @@ function fixture(options = {}) {
     assert.equal(args.policy.riskLevel, 'read')
     if (name === 'browser_capture_content') {
       assert.equal(args.frameId, 9); assert.equal(args.documentId, 'resume-document')
+      if (captureSequence) assert.equal(args.replaceImageId, 'capture-' + captureSequence)
+      else assert.equal(args.replaceImageId, undefined)
       offsets.push(y)
       const captureId = 'capture-' + ++captureSequence, png = new PNG({ width: 2, height: 1 })
       png.data.set([0, 0, 0, 0, Math.floor(y / 256), y % 256, imageVersion, 255])
@@ -72,7 +74,7 @@ function fixture(options = {}) {
   }
   const read = visualResumeReader(broker, call, agent, async message => { progress.push(message) })
   return { run: () => read(current, name, signal), offsets, inputs, progress, modelImages, get modelCalls() { return modelCalls },
-    changeImage: () => { imageVersion++ } }
+    move: value => { y = value }, changeImage: () => { imageVersion++ } }
 }
 
 test('visual resume capture covers the actual detail from top to bottom with overlap before transcription', async () => {
@@ -165,4 +167,16 @@ test('transcription capacity cannot silently truncate the final batch', async ()
   const first = '林先生 工作经历：' + '职'.repeat(29991)
   const f = fixture({ total: 5000, transcript: batch => batch === 1 ? first : '末尾正文' })
   await assert.rejects(f.run(), /RESUME_IMAGE_INCOMPLETE/)
+})
+
+test('a displaced canvas restores the original segment and rechecks it before reuse', async () => {
+  const f = fixture()
+  const original = await f.run()
+  f.move(0)
+  assert.equal((await f.run()).text, original.text)
+  assert.equal(f.offsets.at(-1), 1200)
+  assert.equal(f.modelCalls, 1)
+  f.move(0)
+  f.changeImage()
+  await assert.rejects(f.run(), /CANDIDATE_EVIDENCE_CHANGED/)
 })

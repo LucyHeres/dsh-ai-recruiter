@@ -355,3 +355,21 @@ test('incomplete browser capture reports the actual failure and never retries th
   assert.equal(f.calls.filter(call => call.name === 'browser_acquire_file').length, 1)
   assert.equal(f.calls.some(call => call.name === 'artifact_read'), false)
 }))
+
+test('Liepin sync finds non-label 有简历 tab and ignores non-blocking unread notification toast', async () => withStore(async store => {
+  const f = fixture({ initialFilterSelected: false })
+  const snapTool = f.broker.tools.find(tool => tool.name === 'browser_snapshot'), runSnap = snapTool.execute
+  snapTool.execute = async args => {
+    const page = await runSnap(args)
+    page.dialogs = [{ ref: 'toast-unread', text: '你有 2 条未读通知 点击查看' }]
+    page.items = page.items.flatMap(item => item.ref === 'received'
+      ? [{ ...item, role: 'div', states: [] }, { ref: 'received-text', role: 'span', name: '有简历', parentRef: 'received', states: [] }]
+      : [item])
+    return page
+  }
+  const result = await syncLiepinResumes(f.broker, f.people, store, AbortSignal.timeout(15000))
+  assert.equal(result.status, 'completed')
+  assert.equal(result.matched, 1)
+  assert.equal(result.updated, 1)
+  assert.ok(f.calls.some(call => call.name === 'browser_click' && call.args.ref === 'received'))
+}))

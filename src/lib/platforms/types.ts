@@ -8,6 +8,7 @@ import type { PositionTitleAlias } from '../position-controls.js'
 import type { VisualResume } from '../sourcing/visual-resume.js'
 import type { ReceivedResumeRecord } from '../received-resume-store.js'
 import type { CapturedFile } from '../file-transfer.js'
+import type { SyncPageAssistant } from '../sync-page-assistant.js'
 
 export type ResumeCaptureContext = {
   broker: AgentBrowserTools; page: any; candidate: { name: string; listText: string }
@@ -28,6 +29,12 @@ export interface PlatformCommunication {
   identity?(node: any, source: CommunicationSource): string[]
   /** 平台实际展示的列表筛选；空数组表示不支持该视图，不能借用其它筛选的语义。 */
   filters?: Partial<Record<'all' | 'greeted' | 'resume_received', readonly string[]>>
+  /** 筛选选项收纳在展开面板（如「更多」）时，允许先点击的只读展开按钮文案。 */
+  filterTriggers?: readonly string[]
+  /** 通用同步读取页面自身 JSON 响应时额外允许的同平台接口域名。 */
+  apiOrigins?: readonly string[]
+  /** 平台自有的网络 JSON 响应解析：返回识别到的候选人 token 列表与分页标记；非目标接口返回 undefined。 */
+  extractNetwork?(url: string, payload: unknown): { items: { identityTokens: string[]; name?: string; summary?: string }[]; hasMore?: boolean } | undefined
   /** 沟通卡片没有年龄或资料链接时，提供可 inspect 的记录锚点。 */
   recordSeed?(item: any): boolean
   /** 标记「收到简历」卡片的外层类名，用于区分接收记录与普通会话。 */
@@ -37,7 +44,7 @@ export interface PlatformCommunication {
 export interface PlatformCommunicationSync {
   origins?: readonly string[]
   hostTools?: string[]
-  sync(broker: AgentBrowserTools, candidates: SourcingCandidate[], store: Store, signal: AbortSignal): Promise<CommunicationSyncRow>
+  sync(broker: AgentBrowserTools, candidates: SourcingCandidate[], store: Store, signal: AbortSignal, assist?: SyncPageAssistant): Promise<CommunicationSyncRow>
 }
 /** 打招呼的平台差异：是否只允许点击当前候选人的单人招呼按钮。 */
 export interface PlatformGreeting {
@@ -101,6 +108,8 @@ export interface RecruitmentPlatform {
       capture?: boolean): Promise<ReceivedResumeRecord | { record: ReceivedResumeRecord; file: CapturedFile }>
   }
   candidateIdentity?(page: any, refs: string[], broker: AgentBrowserTools): PlatformCandidateIdentity | undefined
+  /** 列表页无稳定 ID、但独立详情页 URL 携带稳定 ID 时，在保存候选人阶段提取平台身份。 */
+  detailCandidateIdentity?(page: any): PlatformCandidateIdentity | undefined
   /** Normalize known UI state within a verified single card; never join names. */
   candidateTextIdentity?(text: string): { canonical: string; aliases: string[] }
   sourcingEntry: string

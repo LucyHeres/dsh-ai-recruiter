@@ -52,5 +52,16 @@ export function selectedResumePosition(page: any, name: string, ref?: string) {
   // 兜底：可见文案在容器上、值在容器内的空 search input 里（rc-select 常见形态）。
   // 容器必须包含一个未展开的下拉控件，否则同名的标题或卡片会被误判。
   const containers = candidates.filter(item => text(item).includes(expected) && enclosesClosedCombobox(item))
-  return containers.length === 1 ? containers[0] : undefined
+  if (containers.length) return containers.length === 1 ? containers[0] : undefined
+  // 部分平台（如 Vue/Element 自定义下拉）没有暴露 combobox role，而是以 button/div/span/StaticText 展示当前选中职位文案；
+  // 嵌套父子节点共享同一文案时去重，只保留最外层节点。
+  if (ref || expected === '全部职位') {
+    const exact = candidates.filter(item => !statesOf(item).includes('expanded')
+      && ['button', 'div', 'span', 'textbox', 'StaticText'].includes(item.role)
+      && normalized(item.name).toLocaleLowerCase() === expected)
+    const exactRefs = new Set(exact.map(item => item.ref))
+    const uniqueExact = exact.filter(item => !parentChain(items, item).some(parent => exactRefs.has(parent.ref)))
+    if (uniqueExact.length === 1) return uniqueExact[0]
+  }
+  return undefined
 }

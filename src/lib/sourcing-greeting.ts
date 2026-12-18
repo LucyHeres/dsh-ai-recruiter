@@ -34,11 +34,15 @@ export class SourcingGreeting {
     && call.args.tabId === this.authorized.tabId && call.args.snapshotId === this.authorized.snapshotId && call.args.ref === this.authorized.ref }
   queue(candidate: SourcingCandidate, identity: string, page?: any, foregroundSource?: string) {
     if (!this.job.autoGreet) return
-    const textIdentity = recruitmentPlatform(candidate.platform).candidateTextIdentity?.(identity)
+    const adapter = recruitmentPlatform(candidate.platform)
+    const textIdentity = adapter.candidateTextIdentity?.(identity)
     const legacyKey = hash([candidate.platform, candidate.profileUrl || textIdentity?.canonical || normalized(identity)])
+    const cardIdentityBacked = candidate.platformIdentity?.source === 'card_class' || candidate.platformIdentity?.source === 'card_attr'
+    const includeTextAliases = (!candidate.platformIdentity || !adapter.candidateIdentity || !cardIdentityBacked) && !candidate.profileUrl && textIdentity
     const row = { key: candidate.platformIdentity ? platformIdentityKey(candidate.platform, candidate.platformIdentity) : legacyKey,
       platformIdentity: candidate.platformIdentity, identityAliases: [...new Set([
-        ...greetingIdentityAliases(candidate.platform, candidate.profileUrl, identity), ...(!candidate.platformIdentity && !candidate.profileUrl && textIdentity
+        ...(candidate.platformIdentity && (!adapter.candidateIdentity || !cardIdentityBacked) ? [legacyKey] : []),
+        ...greetingIdentityAliases(candidate.platform, candidate.profileUrl, identity), ...(includeTextAliases
           ? textIdentity.aliases.map(text => hash([candidate.platform, text])) : [])])], candidateKey: candidate.key, platform: candidate.platform,
       name: candidate.name, identityKind: candidate.platformIdentity ? 'platform_id' as const : candidate.profileUrl ? 'url' as const : 'text' as const, stage: 'sending' as const, detail: '等待核对页面后打招呼，尚未派发', updatedAt: new Date().toISOString() }
     ;(this.job.greetings ??= []).push(row); this.awaiting = candidate.key
@@ -75,7 +79,7 @@ export class SourcingGreeting {
     const searchEvidence = recruitmentPlatform(this.platform).createSearchEvidence(this.broker)
     await searchEvidence.inspect(page, [input.position.ref], signal)
     const positionJob = { ...this.job, kind: 'greeting', platform: this.platform, platformJobs: this.job.platformJobs?.[this.platform] } as unknown as GreetingJob
-    const detailPosition = detailMatches ? searchEvidence.position(page, positionJob, { ref: page.dialogs[0].ref }) : undefined
+    const detailPosition = detailMatches && page.dialogs?.length === 1 ? searchEvidence.position(page, positionJob, { ref: page.dialogs[0].ref }) : undefined
     const position = detailPosition ?? searchEvidence.position(page, positionJob, input.position) ?? verifyPositionEvidence(page, positionJob, input.position)
     if (!position.ok) throw new Error(`POSITION_EVIDENCE_INVALID: ${position.error}`)
     const target = readableIdentityRef(page, input.ref)

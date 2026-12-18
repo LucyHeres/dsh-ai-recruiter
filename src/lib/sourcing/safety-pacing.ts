@@ -23,6 +23,9 @@ export interface SourcingSafetyPolicy {
   maxOpenedResumes: number
   /** 单轮最多翻页/滚动次数。 */
   maxAdvances: number
+  /** 宏观工作—休息节律：连续工作若干分钟后自动休息一段时间，再继续执行。 */
+  workCycleMs: [number, number]
+  restCycleMs: [number, number]
 }
 
 export class SourcingSafetyLimitError extends Error {
@@ -53,8 +56,10 @@ export function defaultSourcingSafetyPolicy(platform: Platform, quota: number): 
       greetingIntervalMs: [10000, 20000],
       greetingBatchSize: [5, 7],
       greetingBatchPauseMs: [35000, 60000],
-      maxOpenedResumes: Math.min(45, Math.max(20, safeQuota * 3)),
-      maxAdvances: 25,
+      maxOpenedResumes: Math.min(300, Math.max(25, safeQuota * 3)),
+      maxAdvances: Math.min(150, Math.max(25, safeQuota)),
+      workCycleMs: [20 * 60_000, 40 * 60_000],
+      restCycleMs: [2 * 60_000, 10 * 60_000],
     }
   }
   return {
@@ -67,8 +72,10 @@ export function defaultSourcingSafetyPolicy(platform: Platform, quota: number): 
     greetingIntervalMs: [8000, 15000],
     greetingBatchSize: [6, 8],
     greetingBatchPauseMs: [25000, 45000],
-    maxOpenedResumes: Math.min(60, Math.max(25, safeQuota * 3)),
-    maxAdvances: 35,
+    maxOpenedResumes: Math.min(400, Math.max(30, safeQuota * 4)),
+    maxAdvances: Math.min(200, Math.max(35, Math.ceil(safeQuota * 1.5))),
+    workCycleMs: [20 * 60_000, 40 * 60_000],
+    restCycleMs: [2 * 60_000, 10 * 60_000],
   }
 }
 
@@ -101,6 +108,9 @@ export class SourcingPacer {
   private advances = 0
   private greetedSincePause = 0
   private greetBatchTarget: number
+  private workCycleStartedAt = 0
+  private workCycleTargetMs: number
+  private restCycles = 0
 
   constructor(
     readonly platform: Platform,
@@ -114,6 +124,7 @@ export class SourcingPacer {
     this.rand = timing.random ?? ((min, max) => (max <= min ? min : randomInt(min, max + 1)))
     this.openBatchTarget = this.pick(this.policy.openResumeBatchSize)
     this.greetBatchTarget = this.pick(this.policy.greetingBatchSize)
+    this.workCycleTargetMs = this.pick(this.policy.workCycleMs)
   }
 
   stats() {
@@ -122,6 +133,7 @@ export class SourcingPacer {
       maxOpenedResumes: this.policy.maxOpenedResumes,
       advances: this.advances,
       maxAdvances: this.policy.maxAdvances,
+      restCycles: this.restCycles,
     }
   }
 
@@ -146,11 +158,36 @@ export class SourcingPacer {
     if (ms > 0) await this.sleepFn(ms, signal)
   }
 
+  private async maybeRest(signal: AbortSignal, progress?: (message: string) => Promise<void>) {
+    signal.throwIfAborted()
+    if (this.policy.workCycleMs[0] <= 0 || this.policy.restCycleMs[1] <= 0) return
+    const current = this.clock()
+    if (!this.workCycleStartedAt) {
+      this.workCycleStartedAt = current
+      return
+    }
+    const elapsed = current - this.workCycleStartedAt
+    if (elapsed < this.workCycleTargetMs) return
+    const restMs = this.pick(this.policy.restCycleMs)
+    if (restMs > 0) {
+      const label = PLATFORMS[this.platform].label
+      const workMinutes = Math.max(1, Math.round(elapsed / 60_000))
+      const restText = restMs >= 60_000 ? `${Math.max(1, Math.round(restMs / 60_000))} 分钟` : `${Math.ceil(restMs / 1000)} 秒`
+      await progress?.(`已在${label}连续寻聘 ${workMinutes} 分钟，为保护账号安全，自动休息 ${restText}后继续`)
+      await this.sleepFn(restMs, signal)
+      signal.throwIfAborted()
+      this.restCycles++
+    }
+    this.workCycleStartedAt = this.clock()
+    this.workCycleTargetMs = this.pick(this.policy.workCycleMs)
+  }
+
   async beforeOpenResume(signal: AbortSignal, progress?: (message: string) => Promise<void>) {
     signal.throwIfAborted()
     if (this.openedResumes >= this.policy.maxOpenedResumes) {
       throw new SourcingSafetyLimitError('opened_resumes', this.policy.maxOpenedResumes, this.platform)
     }
+    await this.maybeRest(signal, progress)
     const label = PLATFORMS[this.platform].label
     await this.waitUntil(
       this.nextOpenAt,
@@ -180,6 +217,7 @@ export class SourcingPacer {
     if (this.advances >= this.policy.maxAdvances) {
       throw new SourcingSafetyLimitError('advances', this.policy.maxAdvances, this.platform)
     }
+    await this.maybeRest(signal, progress)
     const label = PLATFORMS[this.platform].label
     await this.waitUntil(
       this.nextAdvanceAt,
@@ -193,6 +231,7 @@ export class SourcingPacer {
 
   async beforeGreeting(lastClickAtMs: number, minFloorMs: number, signal: AbortSignal, progress?: (message: string) => Promise<void>) {
     signal.throwIfAborted()
+    await this.maybeRest(signal, progress)
     const floorTarget = lastClickAtMs > 0 ? lastClickAtMs + minFloorMs : 0
     const targetAt = Math.max(this.nextGreetAt, floorTarget)
     const label = PLATFORMS[this.platform].label

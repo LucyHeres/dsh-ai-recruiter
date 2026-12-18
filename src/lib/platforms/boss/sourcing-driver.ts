@@ -1,3 +1,6 @@
+import type { BossFeed } from '../../../shared/sourcing.js'
+import { platformIdentityKey } from '../../candidate-identity.js'
+import { feedControls, feedDebugCandidates, feedPriority, selectedFeed } from './feeds.js'
 import { setTimeout as delay } from 'node:timers/promises'
 import { SourcingBrowser, SourcingHandoff, requireSingle } from '../../sourcing/browser.js'
 import type { SourcingCard, SourcingDriver, SourcingDriverContext, ResumeLocator, SearchConfirmation } from '../../sourcing/types.js'
@@ -13,16 +16,18 @@ import { bossDefinition } from './definition.js'
 import { isSourcingDocument, isSourcingEntry } from '../../sourcing/source.js'
 import type { GreetingJob } from '../../../shared/workbench.js'
 import { BossResumeDriver } from './resume-driver.js'
-import { bossCandidateTextIdentity } from './candidate-identity.js'
+import { bossProfileId, bossCandidateTextIdentity, extractBossNetworkCandidates, matchBossNetworkIdentity, type BossNetworkCandidate } from './candidate-identity.js'
 
 const readable = (item: any) => item.ref && !statesOf(item).some(state => ['hidden', 'invisible', 'blocked_by_dialog'].includes(state))
 const visible = (item: any, page: any) => readable(item) && (!item.bounds || !page.viewport
   || item.bounds.width > 0 && item.bounds.height > 0 && item.bounds.y < page.viewport.height && item.bounds.y + item.bounds.height > 0)
-const endLabel = /^(?:没有更多|暂无.*(?:人才|牛人|简历|结果)|没有符合|已.*最后一页)/
+// Fast-path bottom/empty hints only; unrecognized copy falls back to AI via boss_list_no_progress / boss_card_structure_changed.
+const endLabel = /^(?:没有更多|无更多|暂无.*(?:数据|记录|推荐|人才|牛人|简历|结果)|没有.*(?:数据|记录|推荐|人才|牛人|简历|结果)|没有符合|已经?到底|到底了|已到.*(?:末尾|底部|最后)|已.*最后一页)/
 const labels = new Set([...bossDefinition.greetingLabels, '继续沟通', '已沟通'])
 const positionTriggers = /^(?:切换职位|选择职位|全部职位|更多职位|招聘职位|职位)$/
 const BOSS_EDUCATION_OPTIONS = new Set(['初中及以下', '中专/中技', '高中', '大专', '本科', '硕士', '博士'])
 const BOSS_EXPERIENCE_OPTIONS = new Set(['在校/应届', '1年以内', '1-3年', '3-5年', '5-10年', '10年以上'])
+const BOSS_FEED_ORDER: BossFeed[] = ['推荐', '精选', '最新']
 const shortCity = (city: string) => normalized(city.split(/[\/／]/).pop()!.replace(/^.*(?:省|自治区|自治州)/, '').replace(/市$/, ''))
 const clickable = (item: any, page: any) => visible(item, page) && !statesOf(item).includes('occluded')
 
@@ -40,6 +45,7 @@ export class BossSourcingDriver implements SourcingDriver {
   private stalled = 0
   private readonly positionAttempts = new Set<string>()
   private readonly uiAppliedFilters = new Set<'city' | 'education' | 'experience'>()
+  private readonly networkCandidates = new Map<string, BossNetworkCandidate>()
   private filtersPrepared = false
   constructor(private readonly context: SourcingDriverContext) {
     this.browser = new SourcingBrowser(context.broker, context.signal)
@@ -198,6 +204,12 @@ export class BossSourcingDriver implements SourcingDriver {
         await this.browser.click((extra ?? missing).ref)
       }
     }
+    const recentPanel = this.filterPanelControls(this.page())
+    const recentViewed = recentPanel?.items.find((item: any) => /^(?:过滤近14天查看|过滤近14天已看)$/.test(normalized(item.name)) && !statesOf(item).includes('selected'))
+    if (recentViewed) {
+      await this.context.pacer?.beforeFilterClick(this.context.signal)
+      await this.browser.click(recentViewed.ref)
+    }
     const finalPanel = this.filterPanelControls(this.page())
     if (finalPanel) {
       await this.context.pacer?.beforeFilterClick(this.context.signal)
@@ -279,6 +291,8 @@ export class BossSourcingDriver implements SourcingDriver {
   }
   private resolveCards(page: any): SourcingCard[] {
     if (page.dialogs?.length) throw new SourcingHandoff('boss_list_has_dialog')
+    const sourceTab = selectedFeed(page) ?? this.feed
+    if (this.feed && sourceTab !== this.feed) throw new SourcingHandoff('boss_feed_changed')
     const cards: SourcingCard[] = []
     for (const button of page.items.filter((item: any) => visible(item, page) && labels.has(normalized(item.name)))) {
       const candidate = readCandidate(button.context?.text, 'button').candidate
@@ -299,25 +313,175 @@ export class BossSourcingDriver implements SourcingDriver {
         try { const url = new URL(item.href); return url.origin === 'https://www.zhipin.com' && /\/(?:geek|resume|candidate|profile)(?:\/|\?|$)/.test(url.pathname) } catch { return false }
       })())
       const profile = links.length === 1 ? links[0] : undefined
-      const sourceId = hash({ platform: 'boss', identity: profile?.href ?? bossCandidateTextIdentity(text).canonical })
+      const profileId = profile && bossProfileId(profile.href)
+      const platformIdentity = profileId ? { kind: 'geek' as const, id: profileId, source: 'card_attr' as const }
+        : matchBossNetworkIdentity(this.networkCandidates.values(), candidate.name, text)
+      // A network ID can first appear after opening the detail. Do not change
+      // the locator mid-greeting. Session dedup also checks verified IDs.
+      const sourceId = profileId && platformIdentity ? platformIdentityKey('boss', platformIdentity)
+        : hash({ platform: 'boss', identity: profile?.href ?? bossCandidateTextIdentity(text).canonical })
       if (cards.some(card => card.sourceId === sourceId)) continue
       const anchor = anchors[0].item
       assertCandidateQuote(page, { ref: button.ref, name: candidate.name, evidenceRefs: [anchor.ref] })
-      cards.push({ sourceId, name: candidate.name, text, ref: button.ref, openRef: anchor.ref,
-        evidenceRefs: [anchor.ref], ...(profile ? { profileRef: profile.ref } : {}) })
+      cards.push({ sourceTab, sourceId, name: candidate.name, text, ref: button.ref, openRef: anchor.ref,
+        evidenceRefs: [anchor.ref], ...(profile ? { profileRef: profile.ref } : {}), ...(platformIdentity ? { platformIdentity } : {}) })
     }
     return cards
+  }
+  private feed?: BossFeed
+  private feedsInitialized = false
+  private remainingFeeds: BossFeed[] = []
+  private lowRelevanceSkips = 0
+
+  private async activeFeed(page: any) {
+    const selected = selectedFeed(page)
+    if (selected) return selected
+    const controls = [...feedControls(page)]
+    if (!controls.length) return
+    const broker = this.context.broker
+    await broker.inspectRefs(page, controls.map(([, item]) => item.ref), this.context.signal, true, true)
+    const isActiveNode = (node: any) => {
+      const attrs = node?.attributes
+      return attrs?.['aria-selected'] === 'true' || /(?:^|[ _-])(?:active|selected|current|curr|cur)(?:$|[ _-])/.test(attrs?.class ?? '')
+    }
+    const direct = controls.filter(([, item]) => isActiveNode(broker.getInspection(page, item.ref)?.element))
+    if (direct.length === 1) return direct[0]![0]
+    const ancestorRefs = controls.map(([, item]) => new Set(
+      (broker.getInspection(page, item.ref)?.ancestors ?? []).slice(0, 2).map((n: any) => n?.ref).filter(Boolean)
+    ))
+    const byAncestor = controls.filter(([, item], index) =>
+      (broker.getInspection(page, item.ref)?.ancestors ?? []).slice(0, 2).some((node: any) =>
+        isActiveNode(node) && (!node?.ref || !ancestorRefs.some((set, other) => other !== index && set.has(node.ref)))
+      )
+    )
+    return byAncestor.length === 1 ? byAncestor[0]![0] : undefined
+  }
+
+  private feedSignature(page: any) {
+    return hash(page.items.filter((item: any) => visible(item, page) && (labels.has(normalized(item.name)) || endLabel.test(normalized(item.name))))
+      .map((item: any) => item.context?.text ?? item.name))
+  }
+
+  private async switchFeed(target: BossFeed) {
+    const page = this.page()
+    const control = feedControls(page).get(target)
+    if (!control || page.dialogs?.length) throw new SourcingHandoff('boss_feed_missing')
+    const before = this.feedSignature(page)
+    await this.context.pacer?.beforeFilterClick(this.context.signal)
+    await this.browser.click(control.ref)
+    this.view = undefined
+    this.uiAppliedFilters.clear()
+    this.filtersPrepared = false
+    this.previous = undefined
+    this.stalled = 0
+    this.lowRelevanceSkips = 0
+    this.feed = undefined
+    for (let attempt = 0; attempt < 12; attempt++) {
+      await delay(250, undefined, { signal: this.context.signal })
+      const current = await this.browser.snapshot('dom', true)
+      if (current.dialogs?.length) throw new SourcingHandoff('boss_feed_dialog')
+      const selected = selectedFeed(current) ?? (attempt >= 3 ? await this.activeFeed(current) : undefined)
+      if (selected && selected !== target) continue
+      const changed = this.feedSignature(current) !== before
+      if (!changed && (!selected && attempt < 6 || selected && attempt < 3)) continue
+      if (!current.items.some((item: any) => visible(item, current) &&
+        (labels.has(normalized(item.name)) && item.context?.text || endLabel.test(normalized(item.name))))) continue
+      this.proof()
+      this.feed = target
+      await this.applyRecommendationFilters()
+      this.proof()
+      return
+    }
+    throw new SourcingHandoff('boss_feed_unconfirmed')
+  }
+
+  // Stay on the current feed without pre-switching tabs; advance() moves to the
+  // next available feed in order only after the current list reaches the bottom.
+  async prepareBatch() {
+    if (this.feedsInitialized) {
+      const page = this.page()
+      const current = selectedFeed(page) ?? (this.stalled >= 2 ? await this.activeFeed(page) : undefined)
+      if (current && current !== this.feed && this.remainingFeeds.includes(current)) {
+        this.remainingFeeds = this.remainingFeeds.filter(tab => tab !== this.feed)
+        this.feed = current
+        this.view = undefined
+        this.previous = undefined
+        this.stalled = 0
+        this.lowRelevanceSkips = 0
+        return this.proof()
+      }
+      return undefined
+    }
+    this.feedsInitialized = true
+    const page = this.page()
+    const controls = feedControls(page)
+    this.feed = await this.activeFeed(page)
+    const inspectedClasses = [...controls].map(([feed, item]) => ({
+      feed, ref: item.ref,
+      cls: this.context.broker.getInspection(page, item.ref)?.element?.attributes?.class ?? null,
+    }))
+    this.context.log?.('boss_feeds_detected', {
+      feeds: [...controls.keys()],
+      activeFeed: this.feed ?? null,
+      inspectedClasses,
+      ...(controls.size < 2 ? { headerCandidates: feedDebugCandidates(page) } : {}),
+    })
+    if (controls.size >= 2) {
+      this.remainingFeeds = BOSS_FEED_ORDER
+        .filter(tab => controls.has(tab))
+        .sort((a, b) => Number(b === this.feed) - Number(a === this.feed))
+    }
+    return undefined
+  }
+  shouldDeferCards(unseen: SourcingCard[]) {
+    if (!unseen.length || this.lowRelevanceSkips >= 2) return false
+    const req = this.context.job.requirements
+    if (!req?.criteria?.length) return false
+    const page = this.page()
+    if (page.items.some((item: any) => visible(item, page) && endLabel.test(normalized(item.name)))) return false
+    const hasRelevant = unseen.some(card => feedPriority(card.text, req) > 0)
+    if (hasRelevant) {
+      this.lowRelevanceSkips = 0
+      return false
+    }
+    // Keep sparse cards eligible; only scroll past full cards with zero keyword relevance.
+    if (!unseen.every(card => card.text.length >= 60)) return false
+    this.lowRelevanceSkips++
+    this.context.log?.('boss_low_relevance_deferred', { feed: this.feed ?? null, count: unseen.length, consecutiveSkips: this.lowRelevanceSkips })
+    return true
+  }
+  isLowRelevanceCard(card: SourcingCard) {
+    const req = this.context.job.requirements
+    return card.text.length >= 80 && !!req?.criteria?.some(c => c.tier !== 'verify') && feedPriority(card.text, req) <= 0
+  }
+  private async syncNetworkCandidates(tabId: number) {
+    if (!this.context.readNetworkJson) return
+    const responses = await this.context.readNetworkJson(tabId, /zhipin\.com\/wapi\/.*(?:geek|recommend|resume)/i).catch(() => [])
+    for (const resp of responses) {
+      for (const entry of extractBossNetworkCandidates(resp.data)) {
+        const key = entry.geekId ?? entry.encryptGeekId
+        if (!key) continue
+        const existing = this.networkCandidates.get(key)
+        this.networkCandidates.set(key, existing
+          ? { ...existing, geekId: existing.geekId ?? entry.geekId, encryptGeekId: existing.encryptGeekId ?? entry.encryptGeekId, signals: [...new Set([...existing.signals, ...entry.signals])] }
+          : entry)
+      }
+    }
   }
   async cards(options: { refresh?: boolean } = {}) {
     const current = this.page()
     if (options.refresh === false && this.view && this.view.page === current) return this.view.cards
     if (options.refresh !== false || current.format !== 'dom') await this.browser.snapshot('dom', true)
+    await this.syncNetworkCandidates(this.page().tabId)
     let cards = this.resolveCards(this.page())
     if (!cards.length && !this.page().items.some((item: any) => visible(item, this.page()) && endLabel.test(normalized(item.name)))) {
       await this.browser.snapshot('dom', true)
+      await this.syncNetworkCandidates(this.page().tabId)
       cards = this.resolveCards(this.page())
       if (!cards.length && !this.page().items.some((item: any) => visible(item, this.page()) && endLabel.test(normalized(item.name)))) throw new SourcingHandoff('boss_card_structure_changed')
     }
+    const ranks = new Map(cards.map(card => [card.sourceId, feedPriority(card.text, this.context.job.requirements)]))
+    cards.sort((a, b) => ranks.get(b.sourceId)! - ranks.get(a.sourceId)!)
     this.view = { page: this.page(), cards }
     return cards
   }
@@ -326,7 +490,12 @@ export class BossSourcingDriver implements SourcingDriver {
     return this.resumes.open(card)
   }
   async resume(name: string): Promise<ResumeLocator> {
-    return this.resumes.resume(name)
+    const locator = await this.resumes.resume(name)
+    await this.syncNetworkCandidates(locator.tabId)
+    return locator
+  }
+  detailIdentity(name: string, resumeText: string) {
+    return matchBossNetworkIdentity(this.networkCandidates.values(), name, `${this.opened?.text ?? ''} ${resumeText}`)
   }
   hasOpenResume(name?: string) { return this.resumes.hasOpen(name) }
   async returnToList() {
@@ -336,7 +505,21 @@ export class BossSourcingDriver implements SourcingDriver {
   async advance() {
     const cards = await this.cards({ refresh: false }), page = this.page()
     const ends = page.items.filter((item: any) => visible(item, page) && endLabel.test(normalized(item.name)))
-    if (ends.length === 1) return { exhaustion: { tabId: page.tabId, snapshotId: page.snapshotId, ref: ends[0].ref, quote: normalized(ends[0].name).slice(0, 300) } }
+    if (ends.length > 0 && this.feed) {
+      const currentFeed = this.feed
+      this.remainingFeeds = this.remainingFeeds.filter(tab => tab !== currentFeed)
+      while (this.remainingFeeds.length) {
+        const nextFeed = this.remainingFeeds[0]!
+        if (!feedControls(this.page()).has(nextFeed)) {
+          this.remainingFeeds.shift()
+          continue
+        }
+        await this.context.progress?.(`「${currentFeed}」已滑到底，正在切换至「${nextFeed}」列表`)
+        await this.switchFeed(nextFeed)
+        return { confirmation: this.proof() }
+      }
+    }
+    if (ends.length > 0) return { exhaustion: { tabId: page.tabId, snapshotId: page.snapshotId, ref: ends[0]!.ref, quote: normalized(ends[0]!.name).slice(0, 300) } }
     const signature = hash(cards.map(card => card.sourceId).sort())
     this.stalled = signature === this.previous ? this.stalled + 1 : 0
     if (this.stalled >= 2) throw new SourcingHandoff('boss_list_no_progress')
@@ -362,9 +545,15 @@ export class BossSourcingDriver implements SourcingDriver {
     return {}
   }
   async greeting(name: string, candidateKey: string) {
-    if (!this.opened || this.opened.name !== name) throw new SourcingHandoff('boss_greeting_owner_missing')
+    if (!this.opened) throw new SourcingHandoff('boss_greeting_owner_missing')
+    const targetName = normalized(name)
+    const sameName = this.opened.name === name || normalized(this.opened.name) === targetName
+    // 详情评估可能将列表解析的称呼/噪声修正为真实姓名；若新姓名确实出现在当前已打开卡片原文中且已与本次 candidateKey 绑定，允许继续。
+    const refinedFromOpened = !sameName && targetName.length >= 2 && normalized(this.opened.text).includes(targetName)
+      && this.context.job.candidates.some(row => row.key === candidateKey && normalized(row.name) === targetName)
+    if (!sameName && !refinedFromOpened) throw new SourcingHandoff('boss_greeting_owner_missing')
     await this.returnToList()
-    const card = requireSingle((await this.cards()).filter(card => card.sourceId === this.opened!.sourceId), 'boss_greeting_card_changed')
+    const card = requireSingle((await this.cards()).filter(card => card.sourceTab === this.opened!.sourceTab && card.sourceId === this.opened!.sourceId), 'boss_greeting_card_changed')
     const page = this.page(), position = this.proof()
     return { tabId: page.tabId, snapshotId: page.snapshotId, candidateKey, ref: card.ref, identityRef: card.ref,
       evidenceRefs: card.evidenceRefs, ...(card.profileRef ? { profileRef: card.profileRef } : {}), position: { ref: position.ref } }

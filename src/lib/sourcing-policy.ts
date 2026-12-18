@@ -2,9 +2,9 @@ import { z } from 'zod'
 import { hash } from './store.js'
 import { identityObservation, itemText, normalized, readableIdentityRef, statesOf } from './page-actions.js'
 import type { AgentBrowserCall } from './agent-browser-tools.js'
-import type { SourcingAssessment, SourcingCandidate, SourcingCriterion, SourcingPosition, SourcingRequirements } from '../shared/sourcing.js'
+import type { SourcingRubricVersion, SourcingAssessment, SourcingCandidate, SourcingCriterion, SourcingPosition, SourcingRequirements } from '../shared/sourcing.js'
 import { PLATFORM_KEYS } from '../shared/workbench.js'
-import { DEFAULT_MINIMUM_SCORE, SOURCING_MAX_BONUS, SOURCING_MAX_CRITERIA, SOURCING_RUBRIC_VERSION, sourcingCriterionScore, sourcingRubricScore } from '../shared/sourcing-score.js'
+import { DEFAULT_MINIMUM_SCORE, SOURCING_MAX_BONUS, SOURCING_MAX_CRITERIA, sourcingCriterionScore, sourcingRubricScore } from '../shared/sourcing-score.js'
 import { supplementParts } from './sourcing/matching-skill.js'
 import { isSourcingFilterControl } from './sourcing-search.js'
 import { resumeDetailContent } from './resume-detail-identity.js'
@@ -15,14 +15,16 @@ export const sourcingStartSpec = z.object({ id: z.string().uuid(), jobId: z.stri
   jobDescription: z.string().max(20000).optional().describe('本轮编辑后的职位描述；省略则读取当前职位描述，硬性条件仍采用职位固定字段'),
   sourceMode: z.enum(['recommend', 'search']).default('recommend').describe('默认从人才推荐寻聘；只有用户明确要求主动搜索时才传 search，不能因推荐不足自动切换'),
   platforms: z.array(z.enum(PLATFORM_KEYS)).min(1).max(PLATFORM_KEYS.length).refine(rows => new Set(rows).size === rows.length).describe('仅从所选职位的 jobs[].platforms 中选择已对接同步的平台，不默认同时选择两个平台'),
-  minimumScore: z.number().int().min(0).max(100).default(DEFAULT_MINIMUM_SCORE), autoGreet: z.boolean().default(true), supplement: z.string().trim().max(4000).default(''), limit: z.number().int().min(1).max(SOURCING_MAX_LIMIT).describe('每个平台独立目标打招呼人数，范围1至100，例如选择两个平台、limit=5表示每平台5人，共10人'), confirmed: z.literal(true),
+  minimumScore: z.number().int().min(0).max(100).default(DEFAULT_MINIMUM_SCORE), autoGreet: z.boolean().default(true), supplement: z.string().trim().max(4000).default(''), limit: z.number().int().min(1).max(SOURCING_MAX_LIMIT).describe(`每个平台独立目标打招呼人数，范围1至${SOURCING_MAX_LIMIT}，例如选择两个平台、limit=5表示每平台5人，共10人`), confirmed: z.literal(true),
 }).strict()
 export const sourcingSource = (position: SourcingPosition, supplement: string) => {
   const fixed = fixedSourcingFields(position)
   return [position.name, position.city, position.description, ...Object.entries(fixed).filter(([, value]) => value)
     .map(([field, value]) => `${({ city: '工作地点', experience: '工作经验', education: '学历要求' } as Record<string, string>)[field]}：${value}`), supplement].filter(Boolean).join('\n')
 }
-export const sourcingVersion = (position: SourcingPosition, supplement: string) => hash({ salaryPolicyVersion: 1, listScreeningVersion: 1, fixedFieldPriorityVersion: 1, rubricVersion: SOURCING_RUBRIC_VERSION, id: position.id, name: position.name, city: position.city, description: position.description, basicRequirements: position.basicRequirements, searchFields: position.searchFields, supplement })
+// Keep the existing full-input fingerprint for cross-round duplicate prevention.
+// The independent rubric cache has its own version in sourcing/rubric.ts.
+export const sourcingVersion = (position: SourcingPosition, supplement: string) => hash({ salaryPolicyVersion: 1, listScreeningVersion: 1, fixedFieldPriorityVersion: 1, rubricVersion: 2, id: position.id, name: position.name, city: position.city, description: position.description, basicRequirements: position.basicRequirements, searchFields: position.searchFields, supplement })
 export function validateCriteria(criteria: SourcingCriterion[], source: string) {
   const tiered = criteria.some(row => row.tier !== undefined)
   if (criteria.length < 1 || criteria.length > (tiered ? SOURCING_MAX_CRITERIA : 8) || new Set(criteria.map(row => row.id)).size !== criteria.length) throw new Error('匹配维度须唯一且数量在允许范围内')
@@ -53,13 +55,29 @@ export function validateSupplementCoverage(requirements: SourcingRequirements, s
       || !linked.length && !normalized(row.reason)) throw new Error('SOURCING_SUPPLEMENT_UNCOVERED: 补充要求须引用对应标准及其原文，无法评估时说明原因')
   }
 }
-export function assessCandidate(criteria: SourcingCriterion[], assessments: SourcingAssessment[], resumeText: string): Pick<SourcingCandidate, 'score' | 'coverage' | 'verdict' | 'scoring'> {
+function validateV4Assessment(criterion: SourcingCriterion, row: SourcingAssessment) {
+  const scored = criterion.tier === 'core' || criterion.tier === 'bonus'
+  const invalid = (why: string) => new Error(`SOURCING_POINTS_INVALID: ${criterion.id} ${why}`)
+  if (!normalized(row.reason) || !row.evidenceKind || !row.confidence || row.partialLevel !== undefined)
+    throw invalid('请提供评分理由、证据类型和置信度，省略partialLevel')
+  if (row.state === 'match' && (row.evidenceKind !== 'direct' || row.confidence === 'low'))
+    throw invalid('间接证据或低置信度不能判满分')
+  if (scored && row.state === 'partial') {
+    if (row.points === undefined || !Number.isInteger(row.points * 2) || row.points <= 0 || row.points >= criterion.weight)
+      throw invalid(`部分符合须给出大于0且小于${criterion.weight}的points，步长0.5`)
+  } else if (row.points !== undefined && (!scored || row.state === 'unknown' || row.points !== (row.state === 'match' ? criterion.weight : 0))) {
+    throw invalid('points与判断不符，仅部分符合的计分项需要填写')
+  }
+}
+
+export function assessCandidate(criteria: SourcingCriterion[], assessments: SourcingAssessment[], resumeText: string, version?: SourcingRubricVersion): Pick<SourcingCandidate, 'score' | 'coverage' | 'verdict' | 'scoring'> {
   if (assessments.length !== criteria.length || new Set(assessments.map(row => row.criterionId)).size !== criteria.length) throw new Error('必须逐项评估全部匹配维度')
   let score = 0, coverage = 0, unknownMust = false, conflict = false
   for (const criterion of criteria) {
     const row = assessments.find(item => item.criterionId === criterion.id)
     if (!row) throw new Error('存在未知或遗漏的匹配维度')
     if (!['match', 'partial', 'mismatch', 'unknown'].includes(row.state)) throw new Error('存在无效的匹配判断')
+    if (version === 4) validateV4Assessment(criterion, row)
     if (row.state !== 'unknown') {
       if (!normalized(row.quote) || ![row.quote, ...(row.evidenceQuotes ?? [])].every(quote => normalized(quote) && normalized(resumeText).includes(normalized(quote)))) throw new Error(`SOURCING_ASSESSMENT_EVIDENCE_MISSING: ${criterion.id} 的分析证据引用不在当前候选人的已读简历中，请从宿主已采集原文引用，未提及应填 unknown`)
       coverage += criterion.weight
@@ -68,7 +86,7 @@ export function assessCandidate(criteria: SourcingCriterion[], assessments: Sour
     if (criterion.must && row.state === 'unknown') unknownMust = true
     if (criterion.must && row.state === 'mismatch') conflict = true
   }
-  if (criteria.some(row => row.tier)) return sourcingRubricScore(criteria, assessments)
+  if (criteria.some(row => row.tier)) return sourcingRubricScore(criteria, assessments, version)
   return { score: Math.round(score), coverage, verdict: conflict ? 'unqualified' as const : unknownMust || score < 70 ? 'review' as const : 'recommended' as const }
 }
 

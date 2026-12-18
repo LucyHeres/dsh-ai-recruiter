@@ -2,7 +2,7 @@ import type { Platform } from './workbench.js'
 import type { SourcingPosition } from './sourcing.js'
 import { DEFAULT_MINIMUM_SCORE } from './sourcing-score.js'
 
-export const SOURCING_MAX_LIMIT = 100
+export const SOURCING_MAX_LIMIT = 200
 
 /** An omitted platform selection means the job's connected platforms on first use.
  * An explicit empty selection is a saved user choice. */

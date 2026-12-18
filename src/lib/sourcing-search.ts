@@ -118,5 +118,5 @@ export function verifySourcingSearchPosition(page: any, job: SourcingJob, platfo
 }
 export function verifySourcingExhaustion(page: any, proof: { ref: string; quote: string }) {
   const item = readableIdentityRef(page, proof.ref), quote = normalized(proof.quote)
-  if (!itemText(item).includes(quote) || !/没有更多|暂无.*(?:人才|简历|结果)|没有.*(?:人才|简历|结果)|无更多|已到.*(?:末尾|底部|最后)|没有符合|已.*最后一页/.test(quote)) throw new Error('SOURCING_EXHAUSTION_UNVERIFIED: 未达到人数时，结束必须有平台无更多结果的明确证据')
+  if (!itemText(item).includes(quote) || !/没有更多|暂无.*(?:数据|记录|推荐|人才|牛人|简历|结果)|没有.*(?:数据|记录|推荐|人才|牛人|简历|结果)|无更多|已经?到底|到底了|已到.*(?:末尾|底部|最后)|没有符合|已.*最后一页/.test(quote)) throw new Error('SOURCING_EXHAUSTION_UNVERIFIED: 未达到人数时，结束必须有平台无更多结果的明确证据')
 }

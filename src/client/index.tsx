@@ -19,6 +19,8 @@ import { registerSessionPanel } from './session-panel.js'
 import { TaskRecords } from './features/task-records.js'
 import { DataManagement } from './features/data-management.js'
 import { PositionHome } from './features/position-home.js'
+import { BatchResumeImport } from './features/batch-resume-import.js'
+import { SourcingDashboard } from './features/sourcing-dashboard.js'
 import { SidePanel } from './components/side-panel.js'
 import type { JobOption } from '../shared/workbench.js'
 import { SourcingPanel } from './features/sourcing-panel.js'
@@ -65,6 +67,7 @@ function WorkbenchPage({ rpc, navigation }: PropsRuntime<'main'> & { rpc: Rpc; n
   const [recordsOpen, setRecordsOpen] = useState(false)
   const [inspectedTask, setInspectedTask] = useState<WorkbenchJob>()
   const [position, setPosition] = useState<JobOption | undefined>(() => navigation?.current())
+  const [homeTab, setHomeTab] = useState<'sourcing' | 'import' | 'dashboard'>('sourcing')
   const [activityOpen, setActivityOpen] = useState(false)
   const [dataOpen, setDataOpen] = useState(false)
   const [dataRevision, setDataRevision] = useState(0)
@@ -72,7 +75,7 @@ function WorkbenchPage({ rpc, navigation }: PropsRuntime<'main'> & { rpc: Rpc; n
   const mounted = useRef(true)
   const actionInFlight = useRef(false)
   const startObserver = useRef<SourcingStartObserver>()
-  useEffect(() => navigation?.subscribe(next => { setPosition(next); setInspectedTask(undefined); setSelectedKind('talent_sourcing'); setSelected({}); setActivityOpen(false) }), [navigation])
+  useEffect(() => navigation?.subscribe(next => { setPosition(next); setInspectedTask(undefined); setSelectedKind('talent_sourcing'); setSelected({}); setActivityOpen(false); if (next) setHomeTab('sourcing') }), [navigation])
 
   useEffect(() => {
     mounted.current = true
@@ -116,8 +119,9 @@ function WorkbenchPage({ rpc, navigation }: PropsRuntime<'main'> & { rpc: Rpc; n
     ?? featureJobs[0]
   const results = current ? taskResultRows(current) : []
   const success = results.filter(item => current?.kind === 'greeting' ? hasGreeted(item) : item.stage === 'succeeded').length
-  const locked = !state || !!busy || !!state?.activeJobId || !!connection?.busy || !!connectionError || !!connection?.activeWorkflow
-  const occupied = !!state?.activeJobId || !!connection?.busy || !!connection?.activeWorkflow
+  const locked = !state || !!busy || !!state?.activeJobId || !!state?.activeOperation || !!connection?.busy || !!connectionError || !!connection?.activeWorkflow
+  const occupied = !!state?.activeJobId || !!state?.activeOperation || !!connection?.busy || !!connection?.activeWorkflow
+  const releasableLock = !state?.activeJobId && !state?.activeOperation && !!(connection?.activeWorkflow || connection?.busy) && connection?.executionOwner !== 'remote'
   const connectionStatus = browserConnectionStatus(state, connectionError)
   const ready = connectionStatus === '已连接'
   const connecting = !setup.required && (busy === '连接中' || !!connection?.connecting)
@@ -131,6 +135,7 @@ function WorkbenchPage({ rpc, navigation }: PropsRuntime<'main'> & { rpc: Rpc; n
     : [...new Set(position?.platforms ?? [])].map(platform => ({ platform, title: PLATFORMS[platform].label }))
   const blockingReason = needsReconcile ? '任务启动结果暂未确认，请刷新任务状态'
     : state?.activeJobId ? '当前任务结束后可发起下一次任务'
+    : state?.activeOperation ? `${state.activeOperation}，请稍候`
     : connectionError ? '连接状态更新失败，请重试读取'
     : !state ? '正在读取工作台状态'
     : occupied ? '浏览器被其他任务占用' : ''
@@ -162,6 +167,26 @@ function WorkbenchPage({ rpc, navigation }: PropsRuntime<'main'> & { rpc: Rpc; n
       setSelectedKind(kind)
       if (kind === 'resume_import') setActivityOpen(true)
       setSelected(previous => ({ ...previous, [job.kind]: job.id })); setState(await rpc('state'))
+    })
+  }
+
+  async function startLocalUpload(payload: {
+    id: string
+    jobId: string
+    destination: string
+    channel: string
+    delivery: string
+    recommenderId?: string
+    headhunterSupplierId?: string
+    files: { name: string; mimeType: string; base64: string }[]
+  }) {
+    await act('上传本地简历', async () => {
+      const job = await rpc<WorkbenchJob>('uploadLocalResumes', payload)
+      setInspectedTask(undefined)
+      setSelectedKind('resume_import')
+      setActivityOpen(true)
+      setSelected(previous => ({ ...previous, resume_import: job.id }))
+      setState(await rpc('state'))
     })
   }
 
@@ -204,7 +229,14 @@ function WorkbenchPage({ rpc, navigation }: PropsRuntime<'main'> & { rpc: Rpc; n
     <style>{styles}</style>
     <header className="air-header">
       <div className="air-header-inner">
-        <div className="air-job-page-title">{position ? <button type="button" className="air-sourcing-icon-button" aria-label="返回AI寻聘" onClick={() => { navigation?.clear(); setPosition(undefined); setInspectedTask(undefined) }}><ArrowLeftIcon aria-hidden="true" /></button> : <AiRecruiterLogo size={28} />}<div><h1>{position?.name || 'AI寻聘'}</h1>{position && <div className="air-job-page-meta"><p>{[position.department, position.city].filter(Boolean).join(' · ') || '职位招聘'}</p>{positionPlatforms.length > 0 && <span className="air-job-page-platforms" aria-label="关联招聘平台">{positionPlatforms.map(({ platform, title }) => renderPlatformTag(platform, { key: platform, title, className: 'air-position-platform-tag' }))}</span>}</div>}</div></div>
+        <div className="air-header-left">
+          <div className="air-job-page-title">{position ? <button type="button" className="air-sourcing-icon-button" aria-label="返回AI寻聘" onClick={() => { navigation?.clear(); setPosition(undefined); setInspectedTask(undefined) }}><ArrowLeftIcon aria-hidden="true" /></button> : <AiRecruiterLogo size={26} />}<div><h1>{position?.name || 'AI 招聘工作台'}</h1>{position && <div className="air-job-page-meta"><p>{[position.department, position.city].filter(Boolean).join(' · ') || '职位招聘'}</p>{positionPlatforms.length > 0 && <span className="air-job-page-platforms" aria-label="关联招聘平台">{positionPlatforms.map(({ platform, title }) => renderPlatformTag(platform, { key: platform, title, className: 'air-position-platform-tag' }))}</span>}</div>}</div></div>
+          {!position && <nav className="air-top-nav" aria-label="工作台功能导航">
+            <button type="button" className={`air-top-nav-tab ${homeTab === 'sourcing' ? 'is-active' : ''}`} aria-current={homeTab === 'sourcing' ? 'page' : undefined} onClick={() => setHomeTab('sourcing')}>人才寻聘</button>
+            <button type="button" className={`air-top-nav-tab ${homeTab === 'import' ? 'is-active' : ''}`} aria-current={homeTab === 'import' ? 'page' : undefined} onClick={() => setHomeTab('import')}>简历入库</button>
+            <button type="button" className={`air-top-nav-tab ${homeTab === 'dashboard' ? 'is-active' : ''}`} aria-current={homeTab === 'dashboard' ? 'page' : undefined} onClick={() => setHomeTab('dashboard')}>数据看板</button>
+          </nav>}
+        </div>
         <div className="air-header-actions"><button type="button" className="air-text-button air-records-trigger" onClick={() => setDataOpen(true)}><DesktopIcon aria-hidden="true" />数据管理</button><button type="button" className="air-text-button air-records-trigger" onClick={() => setRecordsOpen(true)}><CounterClockwiseClockIcon aria-hidden="true" />任务记录</button><BrowserConnectionPopover status={connectionStatus}>
           <section id="air-browser-connection" className="air-connection-panel" aria-labelledby="air-connection-title" aria-busy={!state && !connectionError}>
             <div className="air-connection-top">
@@ -213,6 +245,7 @@ function WorkbenchPage({ rpc, navigation }: PropsRuntime<'main'> & { rpc: Rpc; n
                 <h2 id="air-connection-title">浏览器扩展</h2>
               </div>
               <div className="air-connection-actions">
+                {releasableLock && <button type="button" className="air-button air-button-outline air-button-small" disabled={!!busy} onClick={() => void act('释放占用', async () => { await rpc('releaseBrowser'); setState(await rpc('state')) })}><ReloadIcon aria-hidden="true" />{busy === '释放占用' ? '释放中…' : '释放占用'}</button>}
                 {(setup.required || installation?.status === 'unknown') && <button type="button" className="air-button air-button-outline air-button-small" onClick={setup.show}>{installation?.status === 'disabled' ? '启用指引' : installation?.status === 'outdated' ? '升级指引' : '安装指引'}</button>}
                 <button type="button" className="air-button air-button-outline air-button-small" disabled={locked || ready || !installation} onClick={() => {
                   if (setup.required) { setup.show(); return }
@@ -236,6 +269,11 @@ function WorkbenchPage({ rpc, navigation }: PropsRuntime<'main'> & { rpc: Rpc; n
 
     <div className="air-page">
       {setup.banner}
+      {releasableLock && <div className="air-alert" role="status">
+        <ExclamationTriangleIcon aria-hidden="true" />
+        <div><strong>浏览器执行权未释放</strong><p>当前工作台没有运行中的任务，但浏览器仍处于占用状态（通常是上次中断或旧版本残留）。可点击右侧释放后继续。</p></div>
+        <button type="button" className="air-button air-button-outline" disabled={!!busy} onClick={() => void act('释放占用', async () => { await rpc('releaseBrowser'); setState(await rpc('state')) })}><ReloadIcon aria-hidden="true" />{busy === '释放占用' ? '释放中…' : '释放占用'}</button>
+      </div>}
       {(error || connectionError) && <div className="air-alert" role="alert">
         <ExclamationTriangleIcon aria-hidden="true" />
         <div><strong>{error ? '操作未完成' : '连接状态暂时无法更新'}</strong><p>{error || connectionError}</p></div>
@@ -244,11 +282,11 @@ function WorkbenchPage({ rpc, navigation }: PropsRuntime<'main'> & { rpc: Rpc; n
       </div>}
 
       {position && knownJobs.some(job => job.id === state?.activeJobId && job.kind === 'resume_import' && (job as WorkbenchJob & {jobId?: string}).jobId === position.id) && <div className="air-resume-live"><span><span className="air-status-dot" />简历正在入库到当前职位</span><button className="air-text-button" type="button" onClick={() => { setSelectedKind('resume_import'); setSelected(previous => ({...previous,resume_import:state?.activeJobId || ''})); setActivityOpen(true) }}>查看入库进度<ArrowRightIcon aria-hidden="true" /></button></div>}
-      {position ? <SourcingPanel key={`${position.id}:${dataRevision}`} positionId={position.id} rpc={rpc} state={state} locked={locked} pending={needsReconcile} busy={busy} blockingReason={blockingReason} onStart={(settings, observer) => startTask(settings, 'talent_sourcing', observer)} onReconcile={reconcileTask} onRequireExtension={setup.show} selectedTaskId={selected.talent_sourcing} selectedRecord={inspectedTask?.kind === 'talent_sourcing' ? inspectedTask : undefined} /> : <PositionHome key={dataRevision} rpc={rpc} onRecruit={job => { setPosition(job); setInspectedTask(undefined); setSelectedKind('talent_sourcing') }} />}
+      {position ? <SourcingPanel key={`${position.id}:${dataRevision}`} positionId={position.id} rpc={rpc} state={state} locked={locked} pending={needsReconcile} busy={busy} blockingReason={blockingReason} onStart={(settings, observer) => startTask(settings, 'talent_sourcing', observer)} onReconcile={reconcileTask} onRequireExtension={setup.show} selectedTaskId={selected.talent_sourcing} selectedRecord={inspectedTask?.kind === 'talent_sourcing' ? inspectedTask : undefined} /> : homeTab === 'import' ? <BatchResumeImport key={`import:${dataRevision}`} rpc={rpc} state={state} locked={locked} busy={busy} pending={needsReconcile} blockingReason={blockingReason} onStartChannel={settings => startTask(settings, 'resume_import')} onStartLocal={startLocalUpload} onStop={id => void act('停止任务', async () => { await rpc('stop', { id }) })} onInspect={inspectTask} /> : homeTab === 'dashboard' ? <SourcingDashboard key={`dashboard:${dataRevision}`} rpc={rpc} onStartSourcing={() => setHomeTab('sourcing')} onOpenPosition={job => { setPosition(job); setInspectedTask(undefined); setSelectedKind('talent_sourcing') }} /> : <PositionHome key={dataRevision} rpc={rpc} onRecruit={job => { setPosition(job); setInspectedTask(undefined); setSelectedKind('talent_sourcing') }} />}
     </div>
     {activityOpen && <SidePanel title={current?.kind === 'resume_import' ? '简历入库进度' : '任务详情'} onClose={() => setActivityOpen(false)} className="air-task-activity-panel">
         <section className="air-activity" aria-labelledby="air-activity-title">
-          <div className="air-section-heading air-activity-heading"><div><h2 id="air-activity-title">执行进度</h2>{current && <p className="air-task-meta">{resultFeature.label} · {PLATFORMS[current.platform].label}<time dateTime={current.createdAt}>{formatTime(current.createdAt)}</time></p>}</div>
+          <div className="air-section-heading air-activity-heading"><div><h2 id="air-activity-title">执行进度</h2>{current && <p className="air-task-meta">{resultFeature.label} · {current.resumeSource === 'local_files' ? '本地文件' : current.platforms?.length ? current.platforms.map(p => PLATFORMS[p].label).join(' + ') : PLATFORMS[current.platform].label}<time dateTime={current.createdAt}>{formatTime(current.createdAt)}</time></p>}</div>
             {current && <div className="air-task-actions"><JobStatus status={current.status === 'unknown' && current.kind === 'greeting' ? 'stopped' : current.status} />{isActiveJob && <button type="button" className="air-button air-button-outline air-button-small" disabled={!!busy} onClick={() => void act('停止任务', async () => { await rpc('stop', { id: current.id }) })}><StopIcon aria-hidden="true" />{busy === '停止任务' ? '停止中…' : '停止任务'}</button>}</div>}
           </div>
           {!state && connectionError ? <div className="air-result-empty"><p>任务记录暂时无法读取。</p></div> : !state ? <ActivitySkeleton /> : current ? <>

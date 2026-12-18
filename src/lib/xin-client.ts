@@ -82,7 +82,7 @@ export const XIN_OPERATIONS = {
   /** 系统职位管理列表；CLI 文档的 pageNum/pageSize 在原接口中对应 p/pn。 */
   jobList: { path: '/recruitment/service/ajax-get-new-job-list', method: 'POST', encoding: 'form', kind: 'read', auth: 'session', fields: { p: int(true), pn: int(true), hireStatus: int(true, [0, 1, 2, 3, 4]), keyword: text(200) } },
   jobDetail: { path: '/recruitment/service/ajax-get-job-detail', method: 'POST', encoding: 'form', kind: 'read', auth: 'session', fields: { jobId: id() } },
-  jobAds: { path: '/recruitment/service/ajax-list-job-ad', method: 'GET', encoding: 'none', kind: 'read', auth: 'session', fields: { jobId: id(), channelType: int(true, [4, 11]) } },
+  jobAds: { path: '/recruitment/service/ajax-list-job-ad', method: 'GET', encoding: 'none', kind: 'read', auth: 'session', fields: { jobId: id(), channelType: int(true, [3, 4, 11]) } },
   /** 按手机号/邮箱查重。注意：该接口不接受 fileKey。 */
   checkSimilar: {
     path: '/recruitment/service/ajax-extension-check-similar-resume', method: 'POST', encoding: 'form', kind: 'read', auth: 'extension',

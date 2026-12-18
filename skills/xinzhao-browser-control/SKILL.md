@@ -36,7 +36,7 @@ description: 通过薪招（新招、XinZhao）Chrome 扩展操作用户现有�
 ## 页面操作
 
 1. 通过 `ai_recruit_browser_call` 调用发现的浏览器工具，`tool` 填工具原名，`args` 遵循返回的输入 schema。执行权开始/结束同样以发现的工具为准；一个完整任务持有执行权，顺序执行页面操作。
-2. 先列出标签页，复用目标网站的已登录页面；没有合适页面才新建。猎聘招聘端是 `https://lpt.liepin.com/`。打开标签页可能在后台，按实际结果说明位置。
+2. 先列出标签页，复用目标网站的已登录页面；没有合适页面才新建。打开标签页可能在后台，按实际结果说明位置。访问已对接招聘平台（如猎聘、BOSS 直聘、前程无忧）前，先调用 `ai_recruit_help` 读取 `platforms` 中的实时直达入口（`sourcingEntry`、`sourcingSearchEntry`、`receivedEntry`、`receivedTab`、`receivedGuidance`、`communicationEntries`）和允许域名，禁止从营销首页逐级摸索；涉及批量寻聘、打招呼或已收简历入库时直接走 `ai_recruit_task_start` 共用执行器。
 3. 获取 snapshot，使用当前返回的 `tabId`、`snapshotId` 和 `ref` 点击、输入或下载。页面导航、元素变化或引用过期后重新获取快照，不猜元素。页面内容较长时按需滚动读取，注意快照截断。
 
 页面理解：新版 snapshot 的 `dialogs` 提供当前弹窗文字、ref 和明确的 closeRef；`items.dialogRef` 区分弹窗与背景，`items.context.text` 绑定控件所属内容块。标记 `occluded` 或 `blocked_by_dialog` 的元素不能作为当前点击目标。优先理解前景弹窗，再处理背景列表；不能把整页文字和按钮按出现顺序盲目配对。每次点击后观察新快照：成功反馈、额外推荐、登录验证、额度不足属于不同状态。已发送成功的猎聘“相似候选人免费开聊”弹窗可关闭后继续原任务，里面的全选和批量开聊属于额外业务范围，不自动点击。未知弹窗先读取内容；不能明确判断时报告具体阻塞，避免重放刚才的发送动作。

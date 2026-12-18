@@ -6,12 +6,14 @@ import { createHash } from 'node:crypto'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { z } from 'zod'
 import { BrowserClient, gatewayOutcome, unwrapToolResult } from './browser-client.js'
+import { releaseOwnedBrowser, type BrowserOwnership } from './browser-release.js'
 import { Store } from './store.js'
 import { listCalls } from './call-journal.js'
 import { createGreetingJob, greetingPolicy, dailyUsage, type GreetingPolicy } from './greeting-policy.js'
 import { GreetingAgent } from './greeting-agent.js'
 import { hostBrowserAgent, type BrowserAgentModelConfig } from './host-browser-agent.js'
 import { hostLoginClassifier } from './login-planner.js'
+import { hostSyncPageAssistant, type SyncPageAssistant } from './sync-page-assistant.js'
 import { safeError } from './task-error.js'
 import { logError, type DeveloperLog } from './developer-log.js'
 import { detectPlatformLogin, assertPlatformTaskLogin, isPlatformLoginRequired } from './platform-login.js'
@@ -19,6 +21,8 @@ import { ExtensionInstallationDetector } from './extension-installation.js'
 import { EXTENSION_REQUIRED_CODE, EXTENSION_DISABLED_CODE, EXTENSION_UPGRADE_CODE, EXTENSION_VERSION_UNKNOWN_CODE } from '../shared/connection-status.js'
 import type { ResumeImport } from './resume-import.js'
 import type { WorkbenchTaskExecutor } from './task-executor.js'
+import { screeningReviews } from './screening-review.js'
+import { buildSourcingDashboard } from './sourcing-dashboard.js'
 import { candidateCommunication, communicationIndex, sourcingResults, taskHistoryPage } from './sourcing-review.js'
 import { SourcingAgent } from './sourcing-agent.js'
 import { readSourcingSettings, saveSourcingSettings, sourcingSettingsPatchSpec } from './sourcing-settings.js'
@@ -26,6 +30,7 @@ import { AgentBrowserTools } from './agent-browser-tools.js'
 import { candidateContactKeys, candidateResumeReceipt, readCandidateContacts } from './candidate-contact.js'
 import { assertCommunicationRead, syncPlatformCommunication } from './communication-sync.js'
 import { recruitmentPlatform } from './platforms/registry.js'
+import { platformDefinition } from './platforms/catalog.js'
 import { candidateAttachments, receivedResumes, selectReceivedResumes, receivedResumeStorage, clearReceivedResumeCache } from './received-resume-store.js'
 import { ReceivedResumeDownloads } from './received-resume-download.js'
 import { dataStorage, clearData } from './data-management.js'
@@ -43,6 +48,7 @@ export class Workbench extends TypertRemoteService {
   private readonly executors = new Map<TaskKind, WorkbenchTaskExecutor>()
   private active: { id: string; controller: AbortController; task?: Promise<void> } | null = null
   private operation = false
+  private operationLabel: string | null = null
   private disposed = false
   private initialized?: Promise<void>
   private statusRead?: Promise<ConnectionState>
@@ -52,6 +58,7 @@ export class Workbench extends TypertRemoteService {
   private readonly extensionDetector = new ExtensionInstallationDetector()
   private readonly greetingConfig: GreetingPolicy
   private readonly classifyLogin: ReturnType<typeof hostLoginClassifier>
+  private readonly syncAssistant?: SyncPageAssistant
   private sourcing?: SourcingAgent
   constructor(ctx: Context, private readonly browser: BrowserClient, private readonly store: Store,
     private readonly native: () => { registered: boolean; error: string }, private readonly resume: ResumeImport,
@@ -61,6 +68,7 @@ export class Workbench extends TypertRemoteService {
     super(ctx, 'aiRecruitWorkbench', { namespace: 'aiRecruitWorkbench' })
     this.greetingConfig = greetingPolicy(greetingConfig)
     this.classifyLogin = hostLoginClassifier(ctx, logger)
+    this.syncAssistant = hostSyncPageAssistant(ctx, logger)
     const greeting = new GreetingAgent(store, (tool, args, signal) => this.call(tool, args, signal), signal => this.begin(signal), signal => browser.listTools(signal), hostBrowserAgent(ctx, logger, browserAgentConfig), logger, this.greetingConfig)
     this.registerTask({ kind: 'greeting', storagePrefix: 'greeting-', create: request => createGreetingJob(request, this.greetingConfig),
       run: (job, signal) => greeting.run(job as GreetingJob, signal) })
@@ -97,11 +105,12 @@ export class Workbench extends TypertRemoteService {
     return `${executor.storagePrefix}${job.id}`
   }
   /** Shared with chat tools so a workstation task cannot interleave with another caller. */
-  reserve() {
+  reserve(label = '正在操作浏览器') {
     if (this.disposed) throw new Error('插件已卸载')
     if (this.active || this.operation) throw new Error('BROWSER_AGENT_BUSY: 工作台正在操作浏览器，请等待或停止任务')
     this.operation = true
-    return () => { this.operation = false }
+    this.operationLabel = label
+    return () => { this.operation = false; this.operationLabel = null }
   }
   private async call(tool: string, args: Record<string, unknown> = {}, signal?: AbortSignal) {
     const outcome = gatewayOutcome(unwrapToolResult(await this.browser.call(tool, args, undefined, signal)))
@@ -132,7 +141,10 @@ export class Workbench extends TypertRemoteService {
     const task = (async () => {
       const base: ConnectionState = { gateway: false, connected: false, authenticated: false, ready: false, available: false, busy: !!this.active || this.operation, connecting: this.connecting === true, requiresBegin: false, executionOwner: null, activeWorkflow: false, detail: '网关未运行，请点击启动连接' }
       try {
-        const raw = await this.call('browser_status')
+        let raw = await this.call('browser_status')
+        if (!this.active && !this.operation && raw?.workflowTaskId && raw.executionOwner !== 'remote' && !raw.busy && !raw.queueLength) {
+          if (await this.reclaimOrphanedWorkflow(raw)) raw = await this.call('browser_status')
+        }
         return { ...base, gateway: true, connected: raw.connected === true, authenticated: raw.authenticated === true,
           extensionVersion: typeof raw.extensionVersion === 'string' ? raw.extensionVersion : undefined,
           ready: raw.connected === true && raw.authenticated === true && raw.ready === true,
@@ -168,6 +180,36 @@ export class Workbench extends TypertRemoteService {
     return positionOverview(options, tasks, this.active?.id, contacts, resumes)
   }
   @Remote
+  async sourcingDashboard(request?: unknown, signal?: AbortSignal) {
+    const parsed = request === undefined
+      ? { range: '7d' as const, jobId: undefined }
+      : z.object({
+        range: z.enum(['7d', '30d', 'all']).default('7d'),
+        jobId: z.string().min(1).max(64).optional(),
+      }).strict().parse(request)
+    await this.initialize()
+    const [tasks, contacts, resumes, jobOptions] = await Promise.all([
+      this.listJobs(true),
+      readCandidateContacts(this.store),
+      receivedResumes(this.store),
+      this.loadJobOptions(signal, 0).catch(() => [] as JobOption[]),
+    ])
+    const sourcingJobs = tasks.filter((task): task is SourcingJob => task.kind === 'talent_sourcing' && !task.talentCleared)
+    const screeningEntries = await Promise.all(sourcingJobs.map(async job => {
+      const rows = await screeningReviews(this.store, job).catch(() => [])
+      return [job.id, Array.isArray(rows) ? rows : []] as const
+    }))
+    return buildSourcingDashboard({
+      tasks,
+      contacts,
+      resumes,
+      screenings: new Map(screeningEntries),
+      jobOptions,
+      range: parsed.range,
+      jobId: parsed.jobId,
+    })
+  }
+  @Remote
   async sourcingHistory(request: unknown) {
     const { jobId } = z.object({ jobId: z.string().min(1).max(64) }).strict().parse(request)
     await this.initialize()
@@ -189,6 +231,13 @@ export class Workbench extends TypertRemoteService {
     await this.initialize()
     const [jobs, greetings, contacts, attachments] = await Promise.all([this.store.list<SourcingJob>('sourcing-'), this.store.list<WorkbenchJob>('greeting-'), readCandidateContacts(this.store), receivedResumes(this.store)])
     return sourcingResults(jobs, jobId, roundId, communicationIndex([...greetings, ...jobs], contacts), contacts, attachments)
+  }
+  @Remote
+  async sourcingScreening(request: unknown) {
+    const { jobId, id, key } = z.object({ jobId: z.string().min(1).max(64), id: idSpec, key: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict().parse(request)
+    const job = await this.store.find<SourcingJob>(`sourcing-${id}`)
+    if (!job || job.id !== id || job.kind !== 'talent_sourcing' || job.jobId !== jobId || job.talentCleared) throw new Error('该职位下没有这轮寻访明细')
+    return screeningReviews(this.store, job, this.logger, key)
   }
   @Remote
   async sourcingCandidate(request: unknown) {
@@ -248,10 +297,52 @@ export class Workbench extends TypertRemoteService {
     return this.startTask({ ...input, kind: 'resume_import', resumeSource: 'platform_received', confirmed: true })
   }
   @Remote
+  async uploadLocalResumes(request: unknown) {
+    const MAX_FILE_BYTES = 20 * 1024 * 1024
+    const input = z.object({
+      id: idSpec,
+      jobId: z.string().min(1).max(64),
+      destination: z.string().min(1).max(80).default('1:10'),
+      channel: z.string().min(1).max(16).default('0'),
+      delivery: z.string().min(1).max(8).default('1'),
+      recommenderId: z.string().max(64).optional(),
+      headhunterSupplierId: z.string().max(64).optional(),
+      files: z.array(z.object({
+        name: z.string().trim().min(1).max(260),
+        mimeType: z.string().max(120).default('application/octet-stream'),
+        base64: z.string().min(1),
+      }).strict()).min(1).max(50),
+    }).strict().parse(request)
+    const staged = input.files.map(file => {
+      const bytes = Buffer.from(file.base64, 'base64')
+      if (!bytes.length || bytes.length > MAX_FILE_BYTES) throw new Error(`文件「${file.name}」大小超出 20MB 限制或为空`)
+      return { blob: new Blob([new Uint8Array(bytes)], { type: file.mimeType || 'application/octet-stream' }), fileName: file.name }
+    })
+    this.resume.stageLocalFiles(input.id, staged)
+    try {
+      return await this.startTask({
+        id: input.id,
+        jobId: input.jobId,
+        destination: input.destination,
+        channel: input.channel,
+        delivery: input.delivery,
+        recommenderId: input.recommenderId,
+        headhunterSupplierId: input.headhunterSupplierId,
+        fileNames: staged.map(item => item.fileName),
+        kind: 'resume_import',
+        resumeSource: 'local_files',
+        confirmed: true,
+      })
+    } catch (error) {
+      this.resume.clearStagedLocalFiles(input.id)
+      throw error
+    }
+  }
+  @Remote
   async syncCommunication(request: unknown, requestedSignal?: AbortSignal): Promise<CommunicationSyncResult> {
     const { jobId, roundId } = z.object({ jobId: z.string().min(1).max(64), roundId: z.union([z.literal('all'), idSpec]).default('all') }).strict().parse(request)
     await this.initialize()
-    const release = this.reserve(); let owned = false
+    const release = this.reserve('正在同步平台简历'); let owned: BrowserOwnership | undefined
     const signal = requestedSignal ? AbortSignal.any([requestedSignal, AbortSignal.timeout(180000)]) : AbortSignal.timeout(180000)
     try {
       const [jobs, greetings, contacts] = await Promise.all([this.store.list<SourcingJob>('sourcing-'), greetingHistory(this.store), readCandidateContacts(this.store)])
@@ -264,20 +355,21 @@ export class Workbench extends TypertRemoteService {
       }
       const result: CommunicationSyncResult = { checked: candidates.size, matched: 0, updated: 0, platforms: [] }
       if (!candidates.size) return result
-      await this.begin(signal); owned = true
+      owned = await this.begin(signal)
       const tools = await this.browser.listTools(signal)
       for (const platform of [...new Set([...candidates.values()].map(candidate => candidate.platform))]) {
         // 平台差异只来自注册表：缺省走通用 DOM 读取，声明了专有同步则直接用。
         const sync = recruitmentPlatform(platform).communicationSync
+        const apiOrigins = platformDefinition(platform).communication?.apiOrigins ?? []
         const broker = new AgentBrowserTools(tools, (name, args, toolSignal) => this.call(name, args, toolSignal), {
-          origins: sync?.origins ?? PLATFORMS[platform].origins, signal, confirmationId: `communication-read-${jobId}-${Date.now()}`,
-          hostTools: sync?.hostTools,
+          origins: sync?.origins ?? [...new Set([...PLATFORMS[platform].origins, ...apiOrigins])], signal, confirmationId: `communication-read-${jobId}-${Date.now()}`,
+          hostTools: sync?.hostTools ?? ['browser_network_response'],
           observationFormat: 'dom', observationViewportOnly: true, observationWait: 'none', logger: this.logger })
         broker.setBeforeCall(async call => { assertCommunicationRead(call, broker.currentPage()) })
         try {
           await assertPlatformTaskLogin((tool, args, checkSignal) => this.call(tool, args, checkSignal), platform, '同步平台简历', signal)
-          const synced = sync?.sync ? await sync.sync(broker, [...candidates.values()], this.store, signal)
-            : await syncPlatformCommunication(broker, platform, [...candidates.values()], this.store, signal)
+          const synced = sync?.sync ? await sync.sync(broker, [...candidates.values()], this.store, signal, this.syncAssistant)
+            : await syncPlatformCommunication(broker, platform, [...candidates.values()], this.store, signal, this.syncAssistant)
           result.matched += synced.matched; result.updated += synced.updated
           result.platforms.push({ platform, matched: synced.matched, detail: synced.detail, status: synced.status, scanned: synced.scanned, unidentified: synced.unidentified })
         } catch (error) {
@@ -290,7 +382,7 @@ export class Workbench extends TypertRemoteService {
       this.logger?.write('info', 'communication.synced', { checked: result.checked, matched: result.matched, updated: result.updated,
         platforms: result.platforms.map(({ platform, status, scanned, unidentified }) => ({ platform, status, scanned, unidentified })) })
       return result
-    } finally { try { if (owned) await this.call('browser_finish') } finally { release() } }
+    } finally { try { if (owned) await this.finishOwned(owned) } finally { release() } }
   }
   @Remote
   async taskHistory(request: unknown) {
@@ -320,12 +412,12 @@ export class Workbench extends TypertRemoteService {
     const { id } = z.object({ id: idSpec }).strict().parse(request)
     const job = await this.store.find<WorkbenchJob>(`${this.resume.storagePrefix}${id}`)
     if (!job || job.kind !== 'resume_import') throw new Error('简历入库任务不存在')
-    const release = this.reserve(); let owned = false
+    const release = this.reserve(); let owned: BrowserOwnership | undefined
     const inspect = async () => {
       try {
-        await this.begin(signal); owned = true
+        owned = await this.begin(signal)
         return await this.store.locked('workbench-browser', () => this.resume.inspectPage(job, signal))
-      } finally { try { if (owned) await this.call('browser_finish') } finally { release() } }
+      } finally { try { if (owned) await this.finishOwned(owned) } finally { release() } }
     }
     return this.logger ? this.logger.withContext({ taskId: id, kind: job.kind, platform: job.platform },
       () => this.logger!.trace('resume.page_check', {}, inspect, diagnosis => ({ candidateCount: diagnosis.candidateCount, elementCount: diagnosis.elementCount, reasons: diagnosis.reasons }))) : inspect()
@@ -336,7 +428,7 @@ export class Workbench extends TypertRemoteService {
     const allJobs = await this.listJobs(true)
     const jobs = allJobs.filter(job => !job.historyCleared).map(job => job.kind === 'talent_sourcing' ? { ...job, candidates: [] } : job)
     const connection = await this.connection()
-    return { features: TASK_FEATURES.map(feature => ({ ...feature, available: this.executors.has(feature.kind) })), connection, extensionInstallation: await this.extensionDetector.read(connection.connected && connection.authenticated, false, connection.extensionVersion), jobs: jobs.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 30), activeJobId: this.active?.id ?? null, nativeConnection: this.native(), dailyUsage: dailyUsage(allJobs), dailyLimit: this.greetingConfig.dailyLimit }
+    return { features: TASK_FEATURES.map(feature => ({ ...feature, available: this.executors.has(feature.kind) })), connection, extensionInstallation: await this.extensionDetector.read(connection.connected && connection.authenticated, false, connection.extensionVersion), jobs: jobs.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 30), activeJobId: this.active?.id ?? null, activeOperation: this.operation ? (this.operationLabel ?? '正在操作浏览器') : null, nativeConnection: this.native(), dailyUsage: dailyUsage(allJobs), dailyLimit: this.greetingConfig.dailyLimit }
   }
   @Remote
   async checkExtension(request: unknown) {
@@ -387,48 +479,93 @@ export class Workbench extends TypertRemoteService {
       return { pairingUrl: link.href, expiresAt: raw.expiresAt }
     } finally { release() }
   }
-  private async begin(signal?: AbortSignal) {
+  private async rememberOwned(owned?: BrowserOwnership) {
+    if (!owned?.workflowTaskId && !owned?.taskId) return
+    await this.store.put('workbench-browser-owner', { ...owned, updatedAt: date() }).catch(() => {})
+  }
+  private async clearOwned() {
+    await this.store.put('workbench-browser-owner', { updatedAt: date() }).catch(() => {})
+  }
+  private async finishOwned(owned?: BrowserOwnership) {
+    try { await releaseOwnedBrowser((tool, args, releaseSignal) => this.call(tool, args, releaseSignal), owned) }
+    finally { await this.clearOwned() }
+  }
+  private async reclaimOrphanedWorkflow(raw: any): Promise<boolean> {
+    const lastOwned = await this.store.find<BrowserOwnership>('workbench-browser-owner').catch(() => null)
+    if (!lastOwned?.workflowTaskId || lastOwned.workflowTaskId !== raw?.workflowTaskId) return false
+    try {
+      await releaseOwnedBrowser((tool, args, releaseSignal) => this.call(tool, args, releaseSignal), lastOwned, { timeoutMs: 5000 })
+      await this.clearOwned()
+      this.logger?.write('info', 'browser.orphan_released', { workflowTaskId: lastOwned.workflowTaskId })
+      return true
+    } catch { return false }
+  }
+  @Remote
+  async releaseBrowser() {
+    if (this.active || this.operation) throw new Error('当前工作台仍有运行中的任务，请先停止任务')
+    const release = this.reserve()
+    try {
+      const raw = await this.call('browser_status')
+      if (raw?.executionOwner === 'remote') throw new Error('浏览器正被远程任务占用，无法在本地释放')
+      if (raw?.workflowTaskId || raw?.busy || raw?.queueLength) {
+        const owned: BrowserOwnership = {
+          workflowTaskId: typeof raw.workflowTaskId === 'string' ? raw.workflowTaskId : undefined,
+          taskId: typeof raw.taskId === 'string' ? raw.taskId : undefined,
+        }
+        await releaseOwnedBrowser((tool, args, releaseSignal) => this.call(tool, args, releaseSignal), owned, { timeoutMs: 10000 })
+      }
+      await this.clearOwned()
+    } finally { release() }
+    return this.connection()
+  }
+  private async begin(signal?: AbortSignal): Promise<BrowserOwnership> {
     await this.ensureConnection(signal)
     const state = await this.connection()
     if (!state.ready || (!state.available && !state.requiresBegin) || state.activeWorkflow || state.executionOwner === 'remote') throw new Error('BROWSER_AGENT_BUSY: 浏览器未就绪或已有任务持有执行权')
-    await this.call('browser_begin', {}, signal)
+    const raw = await this.call('browser_begin', {}, signal)
+    const owned: BrowserOwnership = {
+      workflowTaskId: typeof raw?.workflowTaskId === 'string' ? raw.workflowTaskId : undefined,
+      taskId: typeof raw?.taskId === 'string' ? raw.taskId : undefined,
+    }
+    await this.rememberOwned(owned)
+    return owned
   }
   /** Standalone discovery must not leave an implicit workflow locking the drawer.
    * An existing workflow still owns its lifetime, including any probes. */
   async browserProbe<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     const state = await this.connection()
     if (state.activeWorkflow) return read()
-    await this.begin(signal)
+    const owned = await this.begin(signal)
     try { return await read() }
-    finally { await this.call('browser_finish') }
+    finally { await this.finishOwned(owned) }
   }
   @Remote
   async tabs(request: unknown, signal?: AbortSignal) {
     const platform = z.object({ platform: platformSpec }).strict().parse(request).platform
-    const release = this.reserve(); let owned = false
+    const release = this.reserve(); let owned: BrowserOwnership | undefined
     try {
-      await this.begin(signal); owned = true
+      owned = await this.begin(signal)
       const output = await this.call('browser_list_tabs', { policy: { allowedOrigins: [...PLATFORMS[platform].origins] } }, signal)
       return { tabs: (Array.isArray(output?.tabs) ? output.tabs : []).filter((tab: any) => { try { return new URL(tab.url).origin === new URL(PLATFORMS[platform].url).origin } catch { return false } }).map((tab: any) => ({ tabId: tab.tabId, title: String(tab.title ?? ''), url: String(tab.url ?? '') })) }
-    } finally { try { if (owned) await this.call('browser_finish') } finally { release() } }
+    } finally { try { if (owned) await this.finishOwned(owned) } finally { release() } }
   }
   @Remote
   async open(request: unknown, signal?: AbortSignal) {
     const platform = z.object({ platform: platformSpec }).strict().parse(request).platform
-    const release = this.reserve(); let owned = false
+    const release = this.reserve(); let owned: BrowserOwnership | undefined
     try {
-      await this.begin(signal); owned = true
+      owned = await this.begin(signal)
       return await this.call('browser_open_tab', { url: PLATFORMS[platform].url, policy: { allowedOrigins: [...PLATFORMS[platform].origins] } }, signal)
-    } finally { try { if (owned) await this.call('browser_finish') } finally { release() } }
+    } finally { try { if (owned) await this.finishOwned(owned) } finally { release() } }
   }
   @Remote
   async platformLogin(request: unknown, signal?: AbortSignal) {
     const { platform, open } = z.object({ platform: platformSpec, open: z.boolean().default(false) }).strict().parse(request)
-    const release = this.reserve(); let owned = false
+    const release = this.reserve(); let owned: BrowserOwnership | undefined
     try {
-      await this.begin(signal); owned = true
+      owned = await this.begin(signal)
       return await detectPlatformLogin((tool, args, checkSignal) => this.call(tool, args, checkSignal), platform, open, signal, this.classifyLogin)
-    } finally { try { if (owned) await this.call('browser_finish') } finally { release() } }
+    } finally { try { if (owned) await this.finishOwned(owned) } finally { release() } }
   }
   @Remote
   async start(request: unknown) {
@@ -482,7 +619,7 @@ export class Workbench extends TypertRemoteService {
     const active = { id: job.id, controller, task: undefined as Promise<void> | undefined }
     try {
       // Reject missing prerequisites before accepting, preparing or saving a new task.
-      if (!(job.kind === 'resume_import' && job.resumeSource === 'platform_received')) await this.assertExtensionInstalled(controller.signal)
+      if (!(job.kind === 'resume_import' && (job.resumeSource === 'platform_received' || job.resumeSource === 'local_files'))) await this.assertExtensionInstalled(controller.signal)
       this.active = active
       this.logger?.write('info', 'task.accepted', { taskId: job.id, kind, platform: job.platform, limit: job.limit })
       if (job.kind === 'talent_sourcing') await this.sourcing!.prepare(job as SourcingJob, controller.signal)

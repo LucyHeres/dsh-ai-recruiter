@@ -196,3 +196,60 @@ test('runSourcingWorkflow stops immediately on risk control without AI recovery 
   assert.equal(finished[0].status, 'stopped')
   assert.match(finished[0].reason, /保护账号安全/)
 })
+
+test('SourcingPacer inserts macro work/rest cycle and scales defaults with quota', async () => {
+  const { defaultSourcingSafetyPolicy } = await import('../lib/lib/sourcing/safety-pacing.js')
+  assert.equal(defaultSourcingSafetyPolicy('boss', 20).maxOpenedResumes, 80)
+  assert.equal(defaultSourcingSafetyPolicy('boss', 200).maxOpenedResumes, 400)
+  assert.equal(defaultSourcingSafetyPolicy('boss', 200).maxAdvances, 200)
+  assert.deepEqual(defaultSourcingSafetyPolicy('boss', 20).workCycleMs, [20 * 60_000, 40 * 60_000])
+  assert.deepEqual(defaultSourcingSafetyPolicy('boss', 20).restCycleMs, [2 * 60_000, 10 * 60_000])
+
+  let now = 1_000_000
+  const sleeps = [], messages = []
+  const pacer = new SourcingPacer('boss', 50, {
+    openResumeIntervalMs: [0, 0],
+    workCycleMs: [20 * 60_000, 20 * 60_000],
+    restCycleMs: [3 * 60_000, 3 * 60_000],
+  }, {
+    now: () => now,
+    sleep: async ms => { sleeps.push(ms); now += ms },
+    random: min => min,
+  })
+  const signal = new AbortController().signal
+  const progress = async msg => { messages.push(msg) }
+
+  await pacer.beforeOpenResume(signal, progress)
+  assert.deepEqual(sleeps, [])
+  now += 20 * 60_000
+  await pacer.beforeOpenResume(signal, progress)
+  assert.deepEqual(sleeps, [3 * 60_000])
+  assert.equal(pacer.stats().restCycles, 1)
+  assert.match(messages.at(-1), /连续寻聘 20 分钟.*自动休息 3 分钟/)
+
+  // Next 19 min does not rest yet
+  now += 19 * 60_000
+  await pacer.beforeAdvance(signal, progress)
+  assert.deepEqual(sleeps, [3 * 60_000])
+})
+
+test('screenListRelevance rejects clearly irrelevant cards and fails open on error', async () => {
+  const { screenListRelevance } = await import('../lib/lib/sourcing/evaluator.js')
+  const req = { keyword: 'B2B软件销售', criteria: [{ id: 'c1', label: 'SaaS企业软件销售经验', quote: 'SaaS', must: true, weight: 100 }], listCriteria: [] }
+  const sources = [
+    { sourceId: 'a', name: '甲', text: '美容院前台接待 3年经验' },
+    { sourceId: 'b', name: '乙', text: '企业服务客户拓展 2年经验' },
+  ]
+  const rejected = await screenListRelevance(async opts => {
+    await opts.tools[0].execute({ decisions: [
+      { sourceId: 'a', relevant: false, reason: '行业与岗位完全无关' },
+      { sourceId: 'b', relevant: true, reason: '具备企业客户拓展经验' },
+    ] }, opts.signal)
+    return { status: 'completed', message: 'ok', turns: 1, modelMs: 0, toolMs: 0 }
+  }, req, sources, new AbortController().signal)
+  assert.equal(rejected.get('a'), '行业与岗位完全无关')
+  assert.equal(rejected.has('b'), false)
+
+  const failOpen = await screenListRelevance(async () => { throw new Error('MODEL_FAILED') }, req, sources, new AbortController().signal)
+  assert.equal(failOpen.size, 0)
+})

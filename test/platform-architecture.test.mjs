@@ -23,7 +23,7 @@ async function sourceFiles(directory) {
  *  注册表是唯一事实来源，平台目录是唯一实现地。 */
 const PLATFORM_VOCABULARY_FILES = new Set(['shared/workbench.ts'])
 const platformVocabulary = [
-  { name: '平台域名', pattern: /(?:liepin|zhipin)\.com/i },
+  { name: '平台域名', pattern: /(?:liepin|zhipin|51job)\.com/i },
   { name: '平台标题后缀', pattern: /高交付/ },
 ]
 
@@ -32,8 +32,8 @@ const platformVocabulary = [
 test('平台判断只出现在 src/lib/platforms，通用代码按能力契约取值', async () => {
   // 只匹配「拿平台身份和平台名比较」；filter.platform === 'all' 这类数据筛选不算。
   const patterns = [
-    { name: 'platform 相等判断', pattern: /(?<![.\w])(?:job\.)?platform\s*(?:===|!==)\s*['"](?:liepin|boss)['"]/ },
-    { name: '平台名 case 分支', pattern: /\bcase\s+['"](?:liepin|boss)['"]\s*:/ },
+    { name: 'platform 相等判断', pattern: /(?<![.\w])(?:job\.)?platform\s*(?:===|!==)\s*['"](?:liepin|boss|job51)['"]/ },
+    { name: '平台名 case 分支', pattern: /\bcase\s+['"](?:liepin|boss|job51)['"]\s*:/ },
   ]
   const offenders = []
   for (const file of await sourceFiles(sourceRoot)) {
@@ -51,7 +51,7 @@ test('平台判断只出现在 src/lib/platforms，通用代码按能力契约�
 
 /** 新增平台需要在注册表补齐定义与驱动；缺失会在构建期或这里失败。 */
 test('每个平台都有 definition、寻聘驱动与沟通列表语义', async () => {
-  assert.deepEqual([...PLATFORM_KEYS].sort(), ['boss', 'liepin'], '词表顺序稳定')
+  assert.deepEqual([...PLATFORM_KEYS].sort(), ['boss', 'job51', 'liepin'], '词表顺序稳定')
   assert.deepEqual(Object.keys(PLATFORMS).sort(), [...PLATFORM_KEYS].sort())
   for (const platform of PLATFORM_KEYS) {
     const definition = platformDefinition(platform)
@@ -75,6 +75,7 @@ test('沟通同步按能力选择实现，未声明专有同步的平台仍走�
   assert.equal(typeof recruitmentPlatform('liepin').communicationSync?.sync, 'function')
   assert.equal(typeof recruitmentPlatform('liepin').communicationSync?.hostTools?.[0], 'string')
   assert.equal(recruitmentPlatform('boss').communicationSync, undefined)
+  assert.equal(recruitmentPlatform('job51').communicationSync, undefined)
   for (const platform of PLATFORM_KEYS) {
     assert.ok(platformDefinition(platform).communication, `${platform} 必须有通用读取所需的页面语义`)
   }
@@ -82,4 +83,6 @@ test('沟通同步按能力选择实现，未声明专有同步的平台仍走�
   assert.deepEqual(platformDefinition('liepin').communication.filters.resume_received, ['有简历'])
   assert.deepEqual(platformDefinition('boss').communication.entries, ['https://www.zhipin.com/web/chat/index'])
   assert.deepEqual(platformDefinition('boss').communication.filters.resume_received, ['已获取简历'])
+  assert.deepEqual(platformDefinition('job51').communication.entries, ['https://ehire.51job.com/Revision/chat'])
+  assert.deepEqual(platformDefinition('job51').communication.filters.resume_received, ['已投递'])
 })

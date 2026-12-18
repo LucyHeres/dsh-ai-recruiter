@@ -67,6 +67,9 @@ test('job selection uses the linked platform job, accepts a closed value and rej
 
 test('early completion needs a real end-of-results message and new per-platform targets do not rewrite historical totals', () => {
   assert.doesNotThrow(() => verifySourcingExhaustion(page([{ ref: 'end', role: 'text', name: '没有更多结果' }]), { ref: 'end', quote: '没有更多结果' }))
+  assert.doesNotThrow(() => verifySourcingExhaustion(page([{ ref: 'end', role: 'text', name: '暂无数据' }]), { ref: 'end', quote: '暂无数据' }))
+  assert.doesNotThrow(() => verifySourcingExhaustion(page([{ ref: 'end', role: 'text', name: '暂无牛人' }]), { ref: 'end', quote: '暂无牛人' }))
+  assert.doesNotThrow(() => verifySourcingExhaustion(page([{ ref: 'end', role: 'text', name: '已经到底了' }]), { ref: 'end', quote: '已经到底了' }))
   assert.throws(() => verifySourcingExhaustion(page([{ ref: 'end', role: 'text', name: '共有3000+份简历' }]), { ref: 'end', quote: '共有3000+份简历' }), /EXHAUSTION_UNVERIFIED/)
   assert.equal(sourcingTotalTarget({ limit: 5, platforms: ['liepin', 'boss'], limitScope: 'per_platform' }), 10)
   assert.equal(sourcingTotalTarget({ limit: 5, platforms: ['liepin', 'boss'] }), 5)

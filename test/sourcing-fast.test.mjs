@@ -112,6 +112,7 @@ function fixture(overrides = {}) {
     sourcing_record_candidate: async args => {
       assert.equal(args.snapshotId, page().snapshotId)
       assert.equal(args.fields.length, 0)
+      if (overrides.changedAtCommit?.(pending)) throw Error('CANDIDATE_EVIDENCE_CHANGED: 图片变化')
       events.push('record:' + pending); recorded++; pending = undefined; needsGreeting = !!overrides.autoGreet
       return { needsGreeting, candidateKey: current.sourceId }
     },
@@ -140,6 +141,10 @@ function fixture(overrides = {}) {
         fallbackCalls++; events.push('fallback')
         return overrides.fallback?.({ ...options, goal: { ...options.goal, ...recovery } }, ops) ?? { ...done, status: 'stopped' }
       }
+    }
+    if (options.goal.mode === 'detail' && overrides.detailResponse) {
+      const response = overrides.detailResponse(options)
+      if (response) return response
     }
     assessmentCalls++
     assessedBatches.push(options.goal.candidates.map(s => s.sourceId))
@@ -443,4 +448,169 @@ test('fixed collection can recover twelve times with new screening progress and 
     { system: 'Recover the list', goal: {}, tools, signal: signal(), maxTurns: 20 })
   assert.equal(result.status, 'completed', result.message)
   assert.equal(screened, 12); assert.equal(recorded, true); assert.equal(pageNumber, 12)
+})
+
+test('changed image at commit abandons only the owned person and never greets them', async () => {
+  const f = fixture({ limit: 1, autoGreet: true, changedAtCommit: name => name === '陈1先生' })
+  ownDetails(f)
+  assert.equal((await f.run()).status, 'completed')
+  assert.deepEqual(f.events.filter(e => /^(skip|record):/.test(e)), ['skip:陈1先生','record:陈2先生'])
+  assert.equal(f.events.filter(e => e.startsWith('greet:')).length, 1)
+})
+test('repeated changes at commit are bounded and an unowned detail cannot be skipped', async () => {
+  const f = fixture({ changedAtCommit: () => true })
+  ownDetails(f)
+  await assert.rejects(f.run(), /RESUME_IMAGE_REPEATED_UNREADABLE/)
+  assert.equal(f.events.filter(e => e.startsWith('skip:')).length, 3)
+  const other = fixture({ changedAtCommit: () => true })
+  await assert.rejects(other.run(), /CANDIDATE_EVIDENCE_CHANGED/)
+  assert.equal(other.events.filter(e => e.startsWith('skip:')).length, 0)
+})
+
+const timedOut = { ...done, status: 'stopped', message: 'BROWSER_AGENT_MODEL_TURN_TIMEOUT: model=demo' }
+test('detail scoring retries once on the same evidence, never reopening or greeting twice', async () => {
+  const attempts = []
+  const f = fixture({ limit: 1, autoGreet: true, detailResponse: opts => {
+    assert.equal(opts.modelTurnTimeoutMs, 180000)
+    assert.equal(opts.maxDurationMs, 180000)
+    assert.equal(opts.slowModelThresholdMs, 0)
+    attempts.push(opts.goal)
+    return attempts.length === 1 ? timedOut : undefined
+  } })
+  assert.equal((await f.run()).status, 'completed')
+  assert.equal(attempts.length, 2)
+  assert.deepEqual(attempts[0], attempts[1])
+  for (const action of ['open:', 'record:', 'greet:']) assert.equal(f.events.filter(e => e.startsWith(action)).length, 1)
+  assert.equal(f.events.filter(e => e.includes('评分超时，正在重试一次')).length, 1)
+})
+
+test('a second detail timeout skips just that candidate and continues with the next', async () => {
+  let attempts = 0
+  const f = fixture({ limit: 1, autoGreet: true, detailResponse: () => ++attempts <= 2 ? timedOut : undefined })
+  assert.equal((await f.run()).status, 'completed')
+  assert.equal(attempts, 3)
+  assert.deepEqual(f.events.filter(e => /^(skip|record|greet):/.test(e)), ['skip:陈1先生','record:陈2先生','greet:2'])
+  assert.equal(f.counts().fallbackCalls, 0)
+})
+
+test('single candidate assessment turn-budget skips that candidate and stops only after three consecutive failures', async () => {
+  const turnBudget = { ...done, status: 'budget', message: 'BROWSER_AGENT_TURN_BUDGET: 已达到本次推理轮数上限' }
+  let seenMaxTurns = 0, calls = 0
+  const f = fixture({ limit: 1, autoGreet: true, detailResponse: opts => {
+    seenMaxTurns = opts.maxTurns
+    return ++calls === 1 ? turnBudget : undefined
+  } })
+  assert.equal((await f.run()).status, 'completed')
+  assert.equal(seenMaxTurns, 3)
+  assert.deepEqual(f.events.filter(e => /^(skip|record|greet):/.test(e)), ['skip:陈1先生','record:陈2先生','greet:2'])
+
+  const broken = fixture({ limit: 2, detailResponse: () => turnBudget })
+  await assert.rejects(broken.run(), /SOURCING_ASSESSMENT_REPEATED_INVALID/)
+  assert.equal(broken.events.filter(e => e.startsWith('skip:')).length, 3)
+})
+
+test('stop during timeout never retries, and invalid evidence or unknown browser results are not treated as timeouts', async () => {
+  const control = new AbortController()
+  let calls = 0
+  await assert.rejects(evaluateSources(async () => {
+    calls++
+    control.abort()
+    return timedOut
+  }, requirements, [{sourceId:'one',name:'候选人',text:'Java开发'}], control.signal), /abort/i)
+  assert.equal(calls, 1)
+  for (const reason of ['SOURCING_ASSESSMENT_EVIDENCE_MISSING','TOOL_CALL_OUTCOME_UNKNOWN']) {
+    let attempted = 0
+    await assert.rejects(evaluateSources(async () => {
+      attempted++
+      throw Error(reason)
+    }, requirements, [{sourceId:'one',name:'候选人',text:'Java开发'}], signal()),new RegExp(reason))
+    assert.equal(attempted,1)
+  }
+})
+
+test('two bounded scoring attempts cancel actual model streams before moving on', async()=>{
+  const streams=[]
+  const llm={async *stream(request){streams.push(request.signal);await new Promise(()=>{});yield {}}}
+  const agent=opts=>runBrowserAgent(llm,{provider:'test',model:'test'},{
+    ...opts,modelTurnTimeoutMs:25,maxDurationMs:25,
+  })
+  await assert.rejects(evaluateSources(agent,requirements,[{sourceId:'one',name:'候选人',text:'Java开发'}],signal()), /评分重试后仍超时/)
+  assert.equal(streams.length,2)
+  assert.ok(streams.every(s=>s.aborted))
+})
+
+test('V4 compact assessment fills omitted k/c on unknown verify rows and ignores extra UI-enforced filter fields', async () => {
+  const v4Req = {
+    keyword: '销售',
+    rubricVersion: 4,
+    criteria: [
+      { id: 'core_sales', label: 'B端销售', quote: 'B端销售', tier: 'core', must: false, weight: 100 },
+      { id: 'soft_verify', label: '沟通逻辑（面试核实）', quote: '沟通逻辑', tier: 'verify', must: false, weight: 0 },
+    ],
+    listCriteria: [],
+    supplementCoverage: [],
+  }
+  let seenCriteriaIds
+  const rows = await evaluateSources(async opts => {
+    seenCriteriaIds = opts.goal.criteria.map(c => c.id)
+    await opts.tools[0].execute({
+      candidates: [{
+        sourceId: 'one',
+        candidateName: '',
+        fields: [{ label: '当前职位', value: 'B端软件销售' }, { label: '年龄', value: '26岁' }],
+        assessments: [
+          { id: 'core_sales', s: 'match', e: 0, r: '有3年B端软件销售', k: 'direct', c: 'high', p: null, q: '', more: [] },
+        ],
+        filterAssessments: [
+          { field: 'city', state: 'match', reason: '北京', evidenceId: 0 },
+          { field: 'education', state: 'match', reason: '本科', evidenceId: 0 },
+        ],
+      }],
+    })
+    return { status: 'completed', message: 'done', turns: 1, modelMs: 0, toolMs: 0 }
+  }, v4Req, [{ sourceId: 'one', name: '田鸿飞', text: '北京 3年 本科 负责B端软件销售' }], signal(), undefined, 'detail', { education: '本科' })
+  assert.deepEqual(seenCriteriaIds, ['core_sales'])
+  assert.equal(rows[0].assessments.length, 2)
+  assert.equal(rows[0].assessments[1].criterionId, 'soft_verify')
+  assert.equal(rows[0].assessments[1].state, 'unknown')
+  assert.equal(rows[0].assessments[1].evidenceKind, 'inferred')
+  assert.equal(rows[0].assessments[1].confidence, 'low')
+  assert.deepEqual(rows[0].filterAssessments.map(f => f.field), ['education'])
+})
+
+test('V4 fast core cutoff skips secondary dimensions when upper bound cannot reach minimumScore', async () => {
+  const v4Req = {
+    keyword: '销售',
+    rubricVersion: 4,
+    criteria: [
+      { id: 'c1', label: 'To B 软件销售', quote: 'To B 软件销售', tier: 'core', must: false, weight: 30 },
+      { id: 'c2', label: '客户开发', quote: '客户开发', tier: 'core', must: false, weight: 25 },
+      { id: 'c3', label: '商务谈判', quote: '商务谈判', tier: 'core', must: false, weight: 15 },
+      { id: 'c4', label: '合同签订', quote: '合同签订', tier: 'core', must: false, weight: 10 },
+      { id: 'c5', label: '回款跟进', quote: '回款跟进', tier: 'core', must: false, weight: 10 },
+      { id: 'c6', label: '客户维护', quote: '客户维护', tier: 'core', must: false, weight: 10 },
+      { id: 'b1', label: 'HR行业背景', quote: 'HR行业背景', tier: 'bonus', must: false, weight: 5 },
+    ],
+    listCriteria: [],
+    supplementCoverage: [],
+  }
+  let calls = 0
+  const [cut] = await evaluateSources(async opts => {
+    calls++
+    assert.deepEqual(opts.goal.criteria.map(c => c.id), ['c1', 'c2'])
+    await opts.tools[0].execute({
+      candidates: [{
+        sourceId: 'low',
+        assessments: [
+          { id: 'c1', s: 'mismatch', e: 0, r: '仅做过门店零售', k: 'direct', c: 'high' },
+          { id: 'c2', s: 'mismatch', e: 0, r: '无B端客户开发', k: 'direct', c: 'high' },
+        ],
+      }],
+    })
+    return { status: 'completed', message: 'done', turns: 1, modelMs: 0, toolMs: 0 }
+  }, v4Req, [{ sourceId: 'low', name: '王思楠', text: '3年门店导购与个人消费品零售' }], signal(), undefined, 'detail', {}, undefined, 'expected_only', undefined, 74)
+  assert.equal(calls, 1, 'should stop after primary core criteria without calling LLM for secondary criteria')
+  assert.equal(cut.fastCutoff, true)
+  assert.equal(cut.assessments.length, 7)
+  assert.equal(cut.assessments.find(a => a.criterionId === 'c3').state, 'unknown')
 })
