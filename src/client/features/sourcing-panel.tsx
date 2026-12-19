@@ -3,12 +3,13 @@ import { ArrowLeftIcon, ArrowRightIcon, GearIcon, ChevronDownIcon, ExternalLinkI
 import { PLATFORMS, type JobOption, type Platform, type WorkbenchJob, type WorkbenchState } from '../../shared/workbench.js'
 import { SelectMenu } from '../components/select-menu.js'
 import { ScreeningButton, renderAssessments } from './screening-review.js'
+import { SourcingStageOverlay } from './sourcing-stage-overlay.js'
 import { SidePanel } from '../components/side-panel.js'
 import { JobDescription } from '../components/job-description.js'
 import type { CommunicationSyncResult, SourcingCandidate, SourcingCandidateDetail, SourcingJob, SourcingRun, SourcingPosition, SourcingRequirements, SourcingResults, SourcingResultCandidate, ReceivedResumeAttachment, ResumeDownloadChunk, CandidateListProfile } from '../../shared/sourcing.js'
 import { readResumeDownload } from '../received-resume-download.js'
 import { sourcingChannelReason, sourcingConclusion, sourcingRunNotice } from '../../shared/sourcing-status.js'
-import { communicationLabels, communicationState, greetingLabel, greetingDetail, greetingNotice, hasGreeted } from '../../shared/communication.js'
+import { communicationLabels, communicationState, greetingNotice, hasGreeted } from '../../shared/communication.js'
 import { DEFAULT_MINIMUM_SCORE, formatStars, minimumScoreToStars, scoreToStars, sourcingMinimumScore, sourcingTotalTarget, STAR_THRESHOLD_PRESETS, starLevelLabel } from '../../shared/sourcing-score.js'
 import { sourcingPlatformsForChannels } from '../../shared/published-channels.js'
 import { renderPlatformTag } from '../components/platform-tag.js'
@@ -210,6 +211,10 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
   const [jobDescription, setJobDescription] = useState<string>()
   const [candidateQuery, setCandidateQuery] = useState('')
   const [launch, setLaunch] = useState<SourcingLaunch>()
+  const [deepThinking, setDeepThinking] = useState(false)
+  const [stageOpen, setStageOpen] = useState(false)
+  const [stageMinimized, setStageMinimized] = useState(false)
+  const [screeningSignal, setScreeningSignal] = useState(0)
   const launchRequest = useRef<string>()
   const candidateSearch = useRef<HTMLInputElement>(null)
   const communicationRequest = useRef<AbortController>()
@@ -284,7 +289,7 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
       if (abort.signal.aborted) return
       const settings = value.settings ?? defaultSourcingSettings()
       const available = value.publishedChannels ? sourcingPlatformsForChannels(value.publishedChannels) : value.platforms ?? []
-      setPosition(value); setSupplement(settings.supplement); setLimit(settings.limit); setMinimumScore(settings.minimumScore)
+      setPosition(value); setSupplement(settings.supplement); setLimit(settings.limit); setMinimumScore(settings.minimumScore); setDeepThinking(settings.deepThinking ?? false)
       setJobDescription(settings.jobDescription)
       setPlatforms(settings.platforms === undefined ? available : settings.platforms.filter(platform => available.includes(platform)))
     })
@@ -359,6 +364,7 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
   const valid = !!effectivePosition && !!(effectivePosition.description.trim() || supplement.trim()) && selectedPlatforms.length > 0 && validLimit && Number.isInteger(minimumScore) && minimumScore >= 0 && minimumScore <= 100
   function changeJob(id: string) {
     launchRequest.current = undefined; setLaunch(undefined)
+    setStageOpen(false); setStageMinimized(false); setScreeningSignal(0)
     setJobId(id); setPosition(undefined); setPlatforms([]); setResults(undefined); setRoundId('all'); setDetailData(undefined); setSupplement(''); setSelectedKey(''); setView('results'); setFilter(emptyFilters); setError(''); setMobileDetail(false)
     setLimit(20); setMinimumScore(DEFAULT_MINIMUM_SCORE)
     setJobDescription(undefined)
@@ -408,11 +414,14 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
       const summary = incomplete ? `同步尚未完成。${scanned ? `已读取 ${scanned} 条平台记录。` : ''}`
         : skipped ? `可关联记录同步完成：核对 ${Math.max(0, result.checked - skipped)} 位候选人，匹配 ${result.matched} 人，更新 ${result.updated} 人；另跳过 ${skipped} 条缺少平台 ID 的历史记录。`
         : `本次核对 ${result.checked} 位候选人，匹配 ${result.matched} 人，更新 ${result.updated} 人。`
-      setCommunicationNotice({ message: `${summary}${result.platforms.map(row => `${PLATFORMS[row.platform].label}：${row.detail}`).join('；')}`, error: incomplete })
+      setCommunicationNotice({ message: `${summary}${result.platforms.map(row => `${PLATFORMS[row.platform].label}：${sourcingChannelReason(row.detail) || row.detail}`).join('；')}`, error: incomplete })
       setReload(value => value + 1)
     } catch (error) {
       if (!controller.signal.aborted && isExtensionRequired(error) && onRequireExtension) onRequireExtension()
-      else if (!controller.signal.aborted) setCommunicationNotice({ message: error instanceof Error ? error.message : String(error), error: true })
+      else if (!controller.signal.aborted) {
+        const raw = error instanceof Error ? error.message : String(error)
+        setCommunicationNotice({ message: sourcingChannelReason(raw) || raw, error: true })
+      }
     }
     finally { if (communicationRequest.current === controller) { communicationRequest.current = undefined; setSyncingCommunication(false) } }
   }
@@ -500,6 +509,7 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
     const id = crypto.randomUUID()
     launchRequest.current = id
     setLaunch({ id, jobId, platforms: [...selectedPlatforms], limit, minimumScore, status: 'starting' })
+    setStageOpen(true); setStageMinimized(false)
     setRoundId('all'); setView('results'); setError('')
     const observer: SourcingStartObserver = {
       accepted: job => {
@@ -512,7 +522,7 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
         setLaunch(previous => previous?.id === id ? { ...previous, status: uncertain ? 'confirming' : 'failed', error: message } : previous)
       },
     }
-    try { onStart({ id, jobId, platforms: selectedPlatforms, supplement, ...(jobDescription === undefined ? {} : { jobDescription }), limit, minimumScore, autoGreet: true, confirmed: true }, observer) }
+    try { onStart({ id, jobId, platforms: selectedPlatforms, supplement, ...(jobDescription === undefined ? {} : { jobDescription }), limit, minimumScore, deepThinking, autoGreet: true, confirmed: true }, observer) }
     catch (failure) { observer.failed(failure, false) }
   }
   const hasFilters = searchTerms.length > 0 || executionId === undefined && roundId !== 'all' || Object.values(filter).some(value => value !== 'all')
@@ -576,7 +586,8 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
             <span title="完成详情评估后因星级低于本轮达标门槛或核心熔断而跳过的人数">低于门槛（{minimumScoreToStars(sourcingMinimumScore(displayedRun)).toFixed(1)}★）<b>{displayedRun.skippedLowScore ?? '—'}</b></span>
             <span>已达标 <b>{displayedRun.candidateCount}</b></span>
             <span>已打招呼 <b>{displayedRun.greetings?.filter(hasGreeted).length ?? 0}</b></span>
-            {!!(displayedRun.scanned || displayedRun.candidateCount) && <ScreeningButton key={displayedRun.id} run={displayedRun} rpc={rpc} />}
+            {batchRunning && (!stageOpen || stageMinimized) && <button type="button" className="air-text-button air-review-link" onClick={() => { setStageOpen(true); setStageMinimized(false) }}><PlayIcon aria-hidden="true" />实时进度</button>}
+            {!!(displayedRun.scanned || displayedRun.candidateCount) && <ScreeningButton key={displayedRun.id} run={displayedRun} rpc={rpc} openSignal={screeningSignal} />}
           </div>
           <details className="air-sourcing-execution" key={displayedRun.id}><summary>执行详情</summary>
             <div className="air-sourcing-execution-body">
@@ -592,7 +603,6 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
                 <p className="air-hunt-notice" key={c.platform}>{PLATFORMS[c.platform].label} · {sourcingChannelReason(c.detail)}</p>)}
               {conclusion && !displayedRun.channels.some(c => c.detail && ['stopped', 'failed'].includes(c.status)) && <p className="air-hunt-notice">{sourcingRunNotice(displayedRun)}</p>}
               <div className="air-sourcing-channel-status">{displayedRun.channels.map(channel => <span key={channel.platform}><b>{PLATFORMS[channel.platform].label}</b> {channelStates[channel.status]}{channel.limit != null && <> · {channel.candidateCount ?? 0}/{channel.limit} 人</>}</span>)}</div>
-              {!!displayedRun.greetings?.length && <ul className="air-hunt-greetings" aria-label="打招呼实时进度">{displayedRun.greetings.map(row => <li key={row.key}><b>{row.name}</b><span>{PLATFORMS[row.platform].label}</span><span>{greetingLabel(row)}</span><small>{greetingDetail(row)}</small></li>)}</ul>}
               {!!displayedRun.events?.length && <ol className="air-hunt-events" aria-label="寻聘执行动态">{displayedRun.events.slice(-5).map((event, index) => <li key={index}><time>{new Date(event.at).toLocaleTimeString('zh-CN', {hour12:false})}</time><span>{greetingNotice(event.message)}</span></li>)}</ol>}
               <details><summary>本轮使用的职位要求与补充</summary><div className="air-sourcing-description">{displayedRun.position?.descriptionHtml ? <JobDescription html={displayedRun.position.descriptionHtml} /> : displayedRun.position?.description || '未保存职位说明'}{displayedRun.supplement && `\n本轮补充：${displayedRun.supplement}`}</div></details>
             </div>
@@ -672,7 +682,7 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
               const personStars = scoreToStars(person.score)
               return <li className={`air-sourcing-person-row${selected?.resultKey === person.resultKey ? ' is-selected' : ''}`} key={person.resultKey}>
               <div className={`air-sourcing-person ${selected?.resultKey === person.resultKey ? 'is-selected' : ''}`}>
-                <div className="air-sourcing-person-heading"><span className="air-sourcing-person-identity"><button type="button" className="air-sourcing-person-select" aria-pressed={selected?.resultKey === person.resultKey} aria-label={`查看${person.name}的候选人详情，评级 ${formatStars(personStars)}`} onClick={() => selectCandidate(person.resultKey)}><b>{person.name}</b></button>{renderPlatformTag(person.platform)}{person.sourceTab && <span className="air-person-feed-tag">{person.sourceTab}</span>}</span>{renderStarPill(personStars, { size: 12, tone: person.scoring?.needsReview ? 'low' : undefined })}</div>
+                <div className="air-sourcing-person-heading"><span className="air-sourcing-person-identity"><button type="button" className="air-sourcing-person-select" aria-pressed={selected?.resultKey === person.resultKey} aria-label={`查看${person.name}的候选人详情，评级 ${formatStars(personStars)}`} onClick={() => selectCandidate(person.resultKey)}><b>{person.name}</b></button>{renderPlatformTag(person.platform)}</span>{renderStarPill(personStars, { size: 12, tone: person.scoring?.needsReview ? 'low' : undefined })}</div>
                 <div className="air-person-overview">{candidateBasics(person)}<div className="air-person-histories">{historySummary(person.listProfile, 'work')}{historySummary(person.listProfile, 'education')}</div></div>
                 <div className="air-person-footer">{resumeProgress(person, 'chips')}{!!person.resumeAttachments?.length && resumeDownload(person)}</div>
               </div>
@@ -686,7 +696,7 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
               <div className="air-sourcing-detail-title">
                 <div className="air-sourcing-detail-main">
                   <div className="air-sourcing-detail-identity">
-                    <h3>{candidate.name}{renderPlatformTag(candidate.platform)}{candidate.sourceTab && <span className="air-person-feed-tag">{candidate.sourceTab}</span>}</h3>
+                    <h3>{candidate.name}{renderPlatformTag(candidate.platform)}</h3>
                     <p className="air-sourcing-caption">{selected && <time dateTime={selected.roundCreatedAt}>{stamp(selected.roundCreatedAt)} 获取</time>}<span>{candidate.scope === 'summary' ? '平台列表信息' : '在线简历'}</span></p>
                   </div>
                   {!!candidate.fields.length && <dl className="air-sourcing-facts">{candidate.fields.map((field, index) => <div key={index} className={PRIMARY_FIELDS.has(field.label) ? 'is-primary' : ''} title={`${field.label}：${field.value}`}><dt className={SELF_DESCRIBING_FIELDS.has(field.label) ? 'is-sr-hint' : ''}>{field.label}</dt><dd>{field.value}</dd></div>)}</dl>}
@@ -839,9 +849,54 @@ export function SourcingPanel({ rpc, state, locked, pending, busy, blockingReaso
             </>
           })()}
         </div>
+        <div className="air-sourcing-settings-field">
+          <div className="air-sourcing-setting-row">
+            <label className="air-label" htmlFor="air-sourcing-deep-thinking">深度思考（匹配评估）</label>
+            <label className="air-thinking-toggle">
+              <input
+                id="air-sourcing-deep-thinking"
+                type="checkbox"
+                role="switch"
+                checked={deepThinking}
+                disabled={locked || positionLoading || position?.id !== jobId}
+                aria-checked={deepThinking}
+                aria-label="深度思考（匹配评估）"
+                aria-describedby="air-sourcing-deep-thinking-help"
+                onChange={e => { const next = e.target.checked; setDeepThinking(next); persistSettings({ deepThinking: next }) }}
+              />
+              <span className="air-thinking-switch" aria-hidden="true" />
+            </label>
+          </div>
+          <p id="air-sourcing-deep-thinking-help" className="air-sourcing-caption">
+            {deepThinking
+              ? '深度思考模式：分析更细致，但单人评估耗时明显更长（约 30–60 秒/人）。'
+              : '快速模式：优先关闭或压低思考，适合批量寻聘。'}
+          </p>
+          {!deepThinking && position?.id === jobId && position.assessmentModelInfo && !position.assessmentModelInfo.supportsThinkingOff && (
+            <p className="air-star-tier-hint">
+              当前评估模型（{position.assessmentModelInfo.model}）不支持完全关闭思考，已自动降至最低档（{position.assessmentModelInfo.lowestEffort ?? 'low'}），单人评估仍可能耗时 30–50 秒。
+            </p>
+          )}
+        </div>
         <footer className="air-sourcing-settings-actions">{actionButton(true)}</footer>
       </div>
     </div></SettingsPanel>}
+    {stageOpen && (displayedRun || activeLaunch) && (
+      <SourcingStageOverlay
+        jobName={jobName}
+        run={displayedRun}
+        launch={activeLaunch}
+        phaseText={phaseText}
+        rpc={rpc}
+        minimized={stageMinimized}
+        onMinimize={() => setStageMinimized(true)}
+        onRestore={() => setStageMinimized(false)}
+        onClose={() => { setStageOpen(false); setStageMinimized(false) }}
+        onOpenScreening={() => setScreeningSignal(value => value + 1)}
+        onStop={currentActive ? () => { void stopSourcing() } : undefined}
+        stopping={actionStopping}
+      />
+    )}
   </section>
 }
 

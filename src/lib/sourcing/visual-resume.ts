@@ -88,38 +88,55 @@ export function visualResumeReader(broker: AgentBrowserTools, call: Call, agent:
       if (view.canvas.bounds.y >= y) throw new Error('RESUME_SCROLL_NO_PROGRESS')
     }
     const images: Awaited<ReturnType<typeof capture>>[] = []
+    const localOcrEnabled = !!localOcrPlatformSupported()
+    const ocrAbort = new AbortController()
+    const onCallerAbort = () => ocrAbort.abort(signal.reason)
+    if (localOcrEnabled) signal.addEventListener('abort', onCallerAbort, { once: true })
+    const localTasks: Promise<Awaited<ReturnType<typeof recognizeResumeImagesLocally>>>[] = []
     let lastY = 0, complete = false, totalBytes = 0
-    // Capture coverage and per-model image admission are separate budgets. A
-    // long resume may need more than one request, each containing <= 8 images.
-    for (let segment = 0; segment < 64; segment++) {
-      signal.throwIfAborted()
-      const { page, canvas } = view, y = Number(canvas.bounds.y), height = Number(canvas.bounds.height), total = Number(page.viewport?.height)
-      if (!(height > 0 && total > 0 && total <= 30000)) throw new Error('RESUME_IMAGE_GEOMETRY_INVALID')
-      await progress(`已打开简历详情，正在读取图片正文第 ${segment + 1} 段`)
-      const image = await capture(page, canvas)
-      if (images.some(item => item.hash === image.hash)) throw new Error('RESUME_SCROLL_NO_PROGRESS')
-      images.push(image); totalBytes += image.data.byteLength; lastY = y
-      if (totalBytes > 20 * 1024 * 1024) throw new Error('RESUME_IMAGE_BUDGET_EXCEEDED')
-      if (y + height >= total - 2) { complete = true; break }
-      await scroll(page, canvas, Math.min(900, Math.max(120, Math.floor(height * 0.7))))
-      view = await current()
-      if (view.canvas.bounds.y <= y || view.canvas.bounds.y > y + height) throw new Error('RESUME_SCROLL_NO_PROGRESS')
-    }
-    if (!complete) throw new Error('RESUME_IMAGE_INCOMPLETE: 简历图片尚未读到末尾，本轮不计入达标人数')
-    await progress(`已取得 ${images.length} 段简历详情图片，正在识别正文`)
-    if (localOcrPlatformSupported()) {
-      const local = await recognizeResumeImagesLocally(images.map(image => image.data), signal)
-      if (local) {
-        const expected = visualResumeName(normalized(name))
-        const firstText = visualResumeName(normalized(local.texts[0] ?? ''))
-        const joined = joinTranscriptions(local.texts)
-        if (firstText.includes(expected) && joined.length >= 80 && joined.length <= 30000
-          && /工作经历|工作经验|工作履历|项目经历|项目经验/.test(joined)) {
-          const accepted = { text: joined, imageHashes: images.map(image => image.hash), pages: images.length }
-          cache.set(key, { ...accepted, lastY, lastHash: images.at(-1)!.hash })
-          return accepted
+    try {
+      // Capture coverage and per-model image admission are separate budgets. A
+      // long resume may need more than one request, each containing <= 8 images.
+      for (let segment = 0; segment < 64; segment++) {
+        signal.throwIfAborted()
+        const { page, canvas } = view, y = Number(canvas.bounds.y), height = Number(canvas.bounds.height), total = Number(page.viewport?.height)
+        if (!(height > 0 && total > 0 && total <= 30000)) throw new Error('RESUME_IMAGE_GEOMETRY_INVALID')
+        await progress(`已打开简历详情，正在读取图片正文第 ${segment + 1} 段`)
+        const image = await capture(page, canvas)
+        if (images.some(item => item.hash === image.hash)) throw new Error('RESUME_SCROLL_NO_PROGRESS')
+        images.push(image); totalBytes += image.data.byteLength; lastY = y
+        // Pipeline local OCR in parallel with the next scroll + capture step so
+        // earlier segments finish recognizing before the final page is captured.
+        if (localOcrEnabled) {
+          localTasks.push(recognizeResumeImagesLocally([image.data], ocrAbort.signal).catch(() => null))
+        }
+        if (totalBytes > 20 * 1024 * 1024) throw new Error('RESUME_IMAGE_BUDGET_EXCEEDED')
+        if (y + height >= total - 2) { complete = true; break }
+        await scroll(page, canvas, Math.min(900, Math.max(120, Math.floor(height * 0.7))))
+        view = await current()
+        if (view.canvas.bounds.y <= y || view.canvas.bounds.y > y + height) throw new Error('RESUME_SCROLL_NO_PROGRESS')
+      }
+      if (!complete) throw new Error('RESUME_IMAGE_INCOMPLETE: 简历图片尚未读到末尾，本轮不计入达标人数')
+      if (localOcrEnabled) {
+        await progress(`已取得 ${images.length} 段简历详情图片，正在汇总正文`)
+        const localResults = await Promise.all(localTasks)
+        signal.throwIfAborted()
+        if (localResults.every(item => item && item.texts.length === 1)) {
+          const texts = localResults.map(item => item!.texts[0] ?? '')
+          const expected = visualResumeName(normalized(name))
+          const firstText = visualResumeName(normalized(texts[0] ?? ''))
+          const joined = joinTranscriptions(texts)
+          if (firstText.includes(expected) && joined.length >= 80 && joined.length <= 30000
+            && /工作经历|工作经验|工作履历|项目经历|项目经验/.test(joined)) {
+            const accepted = { text: joined, imageHashes: images.map(image => image.hash), pages: images.length }
+            cache.set(key, { ...accepted, lastY, lastHash: images.at(-1)!.hash })
+            return accepted
+          }
         }
       }
+    } finally {
+      ocrAbort.abort()
+      if (localOcrEnabled) signal.removeEventListener('abort', onCallerAbort)
     }
     const spec = z.object({ candidateName: z.string().min(1).max(80), text: z.string().min(1).max(30000), complete: z.boolean() }).strict()
     const parts: string[] = []

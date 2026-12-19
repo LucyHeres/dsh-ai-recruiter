@@ -36,6 +36,10 @@ export interface SourcingDriver {
   prepareBatch?(): Promise<SearchConfirmation | undefined>
   cards(options?: { refresh?: boolean }): Promise<SourcingCard[]>
   open(card: SourcingCard): Promise<ResumeLocator>
+  /** 可选：串行预读同批已过初筛的后台详情页正文并保留标签页，供宿主并发完成纯文本评估后逐一复用。 */
+  prefetchDetails?(cards: readonly SourcingCard[], beforeOpen: (card: SourcingCard) => Promise<void>): Promise<{ sourceId: string; name: string; tabId: number; text: string }[]>
+  /** 关闭本批尚未被消费或因提前达标/中断遗留的预读后台标签页。 */
+  releasePrefetched?(): Promise<void>
   resume(name: string): Promise<ResumeLocator>
   /** Task-owned detail, including Canvas frames without dialog metadata. */
   hasOpenResume?(name?: string): boolean

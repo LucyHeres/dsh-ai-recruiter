@@ -355,3 +355,97 @@ test('job51 sync completes via AI page-content matching when neither DOM nor HTT
   assert.equal(result.updated, 1)
   assert.equal(candidateResumeReceipt(candidate, await readCandidateContacts(store)).resumeReceived, true)
 }))
+
+test('BOSS sync hands off to AI assistant when clicking 已获取简历 hits ELEMENT_OCCLUDED', async () => withStore(async store => {
+  let path = '/web/chat/recommend', overlayOpen = true, receivedSelected = false
+  const clicks = []
+  const tabs = [{ tabId: 21, url: 'https://www.zhipin.com/web/chat/recommend', active: true }]
+  const snapshot = () => ({
+    tabId: 21, snapshotId: randomUUID(), documentId: 'doc-boss-occluded', format: 'dom',
+    url: `https://www.zhipin.com${path}`, title: 'BOSS直聘-沟通', viewport: { height: 900 },
+    dialogs: [],
+    items: [
+      item('list', 'main', ''),
+      ...(path === '/web/chat/index' && overlayOpen ? [item('promo-close', 'button', '×')] : []),
+      item('tab-all', 'div', '全部', { states: receivedSelected ? [] : ['selected'] }),
+      item('tab-received', 'div', '已获取简历', { states: receivedSelected ? ['selected'] : [] }),
+      item('row-88001', 'listitem', '王先生 15:20', { parentRef: 'list' }),
+      item('ts-88001', 'span', '15:20', { parentRef: 'row-88001' }),
+    ],
+    text: '全部 已获取简历 王先生 15:20',
+  })
+  const transport = async (name, args, toolSignal) => {
+    toolSignal?.throwIfAborted()
+    if (name === 'browser_list_tabs') return { tabs }
+    if (name === 'browser_navigate') { path = new URL(args.url).pathname; return { tabId: 21, snapshot: snapshot() } }
+    if (name === 'browser_snapshot') return snapshot()
+    if (name === 'browser_inspect_element') {
+      if (args.ref === 'tab-received') return { element: { tagName: 'div', attributes: { class: receivedSelected ? 'active' : '' } } }
+      return { element: { tagName: 'span', attributes: {} }, ancestors: [{ tagName: 'div', attributes: { class: 'geek-item', id: '_88001-0' } }] }
+    }
+    if (name === 'browser_click') {
+      clicks.push(args.ref)
+      if (args.ref === 'tab-received' && overlayOpen) throw new Error('ELEMENT_OCCLUDED')
+      if (args.ref === 'promo-close') overlayOpen = false
+      if (args.ref === 'tab-received') receivedSelected = true
+      return { snapshot: snapshot() }
+    }
+    if (name === 'browser_scroll') return { snapshot: snapshot() }
+    throw new Error(`Unexpected ${name}`)
+  }
+  const broker = new AgentBrowserTools(infos, transport, { origins: ['https://www.zhipin.com'], confirmationId: 'read-only', observationFormat: 'dom', signal: signal() })
+  broker.setBeforeCall(async call => assertCommunicationRead(call, broker.currentPage()))
+  const candidate = {
+    key: hash(['boss', 'cand-occ']), platform: 'boss', name: '王先生', profileUrl: '',
+    platformIdentity: { kind: 'geek', id: '88001' },
+    collectedAt: '2026-12-19', scope: 'online', resumeText: '在线履历', fields: [], assessments: [], score: 90, coverage: 90,
+  }
+  const assist = async ({ page }) => {
+    if (page.items.some(row => row.ref === 'promo-close')) {
+      return { action: 'dismiss_popup', ref: 'promo-close', reason: '关闭遮挡浮窗', evidence: ['×'] }
+    }
+    if (!receivedSelected) {
+      return { action: 'click_control', ref: 'tab-received', reason: '切换到已获取简历', evidence: ['已获取简历'] }
+    }
+    return { action: 'ready', reason: '已进入已获取简历视图', evidence: ['已获取简历'] }
+  }
+  const result = await syncPlatformCommunication(broker, 'boss', [candidate], store, signal(), assist)
+  assert.equal(result.status, 'completed')
+  assert.equal(result.matched, 1)
+  assert.equal(result.updated, 1)
+  assert.ok(clicks.includes('promo-close'))
+  assert.equal(clicks.at(-1), 'tab-received')
+  assert.equal(candidateResumeReceipt(candidate, await readCandidateContacts(store)).resumeReceived, true)
+}))
+
+test('assistSyncPageNavigation recovers when a click throws ELEMENT_OCCLUDED mid-navigation', async () => {
+  let popupOpen = true, selected = false
+  const histories = []
+  const snapshot = async () => ({
+    snapshotId: randomUUID(),
+    dialogs: [],
+    items: [
+      ...(popupOpen ? [item('toast-close', 'button', '关闭')] : []),
+      item('tab-received', 'div', '已获取简历', { states: selected ? ['selected'] : [] }),
+    ],
+  })
+  const assistant = async ({ history }) => {
+    histories.push([...(history ?? [])])
+    if (history?.length === 0) return { action: 'click_control', ref: 'tab-received', reason: '尝试直接点筛选', evidence: ['已获取简历'] }
+    if (popupOpen) return { action: 'dismiss_popup', ref: 'toast-close', reason: '检测到遮挡，先关闭浮窗', evidence: ['关闭'] }
+    return { action: 'click_control', ref: 'tab-received', reason: '再次点击已获取简历', evidence: ['已获取简历'] }
+  }
+  const result = await assistSyncPageNavigation({
+    assistant, platformLabel: 'BOSS 直聘', goal: '切换到已获取简历', snapshot,
+    click: async (_p, ref) => {
+      if (ref === 'tab-received' && popupOpen) throw new Error('ELEMENT_OCCLUDED')
+      if (ref === 'toast-close') popupOpen = false
+      if (ref === 'tab-received') selected = true
+    },
+    isReady: () => selected,
+    signal: signal(),
+  })
+  assert.equal(result.status, 'ready')
+  assert.equal(selected, true)
+  assert.ok(histories[1]?.[0]?.includes('页面交互障碍'))
+})

@@ -533,7 +533,7 @@ export async function createSourcingSession(ctx: SessionOptions) {
         sourceKind: captured.evidence?.kind ?? 'dom', imagePages: captured.evidence?.pages, imageHashes: captured.evidence?.imageHashes, saved: false })
       phase = 'evaluating'
       if (!pending?.detailSeen) throw new Error('SOURCING_RESUME_DETAIL_REQUIRED: 尚未取得超出列表摘要的简历详情正文')
-      await ctx.progress(job, 'evaluating', `候选人[${pending!.name}]已读取简历详情 ${captured.resumeText.length} 字${captured.evidence ? '（图片识别）' : ''}，正在分析匹配度`)
+      await ctx.progress(job, 'evaluating', `候选人[${pending!.name}]已读取简历详情 ${captured.resumeText.length} 字${captured.evidence ? '（图片识别）' : ''}，${job.deepThinking ? '正在深度思考分析匹配度（预计较慢）' : '正在分析匹配度'}`)
       return { capturedCharacters: captured.resumeText.length, truncated: captured.truncated, scope: pending?.detailSeen ? 'online' : 'summary' }
     }),
     hook('sourcing_record_candidate', '保存当前候选人已读取原文、基本信息和带证据的逐项分析，宿主计算得分。', recordSpec, recordCandidate),
@@ -584,10 +584,11 @@ export async function createSourcingSession(ctx: SessionOptions) {
         assertResumeContent(captured.resumeText)
         const { name, key } = pending
         phase = 'evaluating'
-        await ctx.progress(job, phase, `候选人[${name}]正在分析匹配度`)
+        await ctx.progress(job, phase, job.deepThinking ? `候选人[${name}]正在深度思考分析匹配度（预计较慢）` : `候选人[${name}]正在分析匹配度`)
         let row
         try {
-          const results = await evaluateSources(evaluator, job.requirements, [{ sourceId: hash({ candidate: key, text: captured.resumeText }), name, text: captured.resumeText }],
+          const assessmentRunner: BrowserAgentRunner = options => evaluator({ ...options, reasoningMode: options.reasoningMode ?? (job.deepThinking ? 'deep' : 'fast') })
+          const results = await evaluateSources(assessmentRunner, job.requirements, [{ sourceId: hash({ candidate: key, text: captured.resumeText }), name, text: captured.resumeText }],
             s, ctx.logger, 'detail', activeCandidateFilters(), undefined, cityFilterPolicy,
             () => ctx.progress(job, 'evaluating', `候选人[${name}]评分超时，正在重试一次`))
           row = results[0]

@@ -63,6 +63,22 @@ test('an existing login-domain tab is reused and left in place for manual sign-i
   }
 })
 
+test('a timeout opening the login tab does not mask the logged-out error', async () => {
+  const f = fixture({
+    onOpen: () => { throw new Error('TIMEOUT\nTIMEOUT: TIMEOUT') },
+  })
+  await assert.rejects(assertPlatformTaskLogin(f.call, 'job51', '开始寻聘'), error => isPlatformLoginRequired(error) && /前程无忧需要登录或验证/.test(error.message))
+
+  const controller = new AbortController()
+  const aborted = fixture({
+    onOpen: () => {
+      controller.abort()
+      throw new Error('aborted')
+    },
+  })
+  await assert.rejects(assertPlatformTaskLogin(aborted.call, 'job51', '开始寻聘', controller.signal), /aborted/)
+})
+
 test('login and verification redirects are recognized without treating ordinary work pages as login', () => {
   for (const url of ['https://login.zhipin.com/', 'https://passport.liepin.com/', 'https://www.zhipin.com/web/user/safe/verify']) assert.equal(platformPageNeedsLogin({ url }), true)
   assert.equal(platformPageNeedsLogin({ url: 'https://www.zhipin.com/web/chat/index' }), false)

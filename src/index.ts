@@ -42,6 +42,9 @@ export interface Config {
   browserAgentProvider: string
   browserAgentModel: string
   browserAgentReasoningEffort: string
+  assessmentProvider: string
+  assessmentModel: string
+  assessmentReasoningEffort: string
   fileUploadOrigins: string[]
   developerLogLevel: DeveloperLogLevel
   greetingDailyLimit: number
@@ -69,7 +72,10 @@ export const Config: Schema<Config> = Schema.object({
   browserTimeoutMs: Schema.number().default(120000).description('单次网关调用上限（毫秒）'),
   browserAgentProvider: Schema.string().default('').description('浏览器任务专用模型供应商 ID；须与 model 同填，留空继承宿主，不改变全局模型'),
   browserAgentModel: Schema.string().default('').description('浏览器任务专用模型 ID；使用宿主已配置的模型路由，不另存密钥'),
-  browserAgentReasoningEffort: Schema.string().default('auto-low').description('浏览器任务推理档位：auto-low 仅在模型声明支持 low 时使用，否则继承；inherit 完全跟随宿主，也可指定模型支持的档位'),
+  browserAgentReasoningEffort: Schema.string().default('auto-low').description('浏览器任务推理档位：auto-low 优先选择 none/off/minimal/low；inherit 完全跟随宿主，也可指定模型支持的档位'),
+  assessmentProvider: Schema.string().default('').description('候选人初筛与详情评分专用模型供应商 ID；留空跟随浏览器模型/宿主默认模型，推荐配置无思考或低延迟模型'),
+  assessmentModel: Schema.string().default('').description('候选人初筛与详情评分专用模型 ID；须与 assessmentProvider 同填'),
+  assessmentReasoningEffort: Schema.string().default('auto-low').description('评估阶段推理档位：auto-low 优先选择 none/off/minimal/low；inherit 完全跟随宿主'),
   developerLogLevel: Schema.union(['debug', 'info', 'warn', 'error', 'off']).default('info').description('本机开发日志级别；debug 包含调用开始和文件分片元数据，不记录凭据或简历正文'),
   greetingDailyLimit: Schema.number().default(100).description('每个平台每天本机沟通尝试上限'),
   greetingIntervalMinSeconds: Schema.number().default(5).description('旧配置兼容；工作台现在固定使用 5 秒最小点击间隔'),

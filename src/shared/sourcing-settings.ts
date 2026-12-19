@@ -14,6 +14,7 @@ export interface SourcingSettings {
   limit: number
   minimumScore: number
   autoGreet: boolean
+  deepThinking?: boolean
 }
 
 export const defaultSourcingSettings = (): SourcingSettings => ({

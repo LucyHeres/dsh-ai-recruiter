@@ -40,6 +40,8 @@ export type BrowserAgentOptions = {
   modelTurnTimeoutMs?: number
   maxOutputTokens?: number
   modelPurpose?: 'navigation' | 'assessment'
+  /** Per-task assessment thinking mode: fast prefers none/off/minimal/low; deep prefers medium/high/max. */
+  reasoningMode?: 'fast' | 'deep'
   initialToolResults?: BrowserAgentSeed[]
   beforeTurn?: (signal: AbortSignal) => Promise<BrowserAgentSeed[]>
   /** Host-verified warning when a model turn is unusually slow or retries after max-tokens. */

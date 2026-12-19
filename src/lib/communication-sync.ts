@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { AgentBrowserTools, type AgentBrowserCall } from './agent-browser-tools.js'
-import { normalized, statesOf } from './page-actions.js'
+import { normalized, recoverablePageError, statesOf } from './page-actions.js'
 import { hash, type Store } from './store.js'
 import { platformDefinition } from './platforms/catalog.js'
 import { candidateContactKeys, saveCandidateContact } from './candidate-contact.js'
@@ -11,6 +11,8 @@ import { assistSyncPageNavigation, type SyncPageAssistant } from './sync-page-as
 
 const receivedText = /^(?:已收到(?:对方)?简历|已接收简历|已交换简历|对方已(?:发送|发来)简历|收到(?:了)?(?:对方的)?简历)$/
 const greetedText = /^(?:已打招呼|已沟通|继续沟通)$/
+const recoverableSyncInteraction = (error: unknown) =>
+  recoverablePageError(error) && !/OUTCOME_UNKNOWN|RESULT_UNKNOWN/.test(String(error))
 const unreadable = (item: any) => statesOf(item).some(state => ['hidden', 'invisible', 'blocked_by_dialog'].includes(state))
 const readable = (item: any) => item?.ref && !unreadable(item)
 const emptyText = /暂无(?:数据|简历|沟通|联系人)|没有(?:收到的简历|更多|符合)|暂时没有|已经到底|已到底|全部加载完/
@@ -427,10 +429,14 @@ export async function syncPlatformCommunication(broker: AgentBrowserTools, platf
             const triggers = page.items.filter((item: any) => readable(item) && communication.filterTriggers!.includes(normalized(item.name))
               && !page.items.some((parent: any) => parent !== item && readable(parent) && normalized(parent.name) === normalized(item.name) && within(page, item, parent)))
             if (triggers.length === 1) {
-              await execute('browser_click', { tabId: page.tabId, snapshotId: page.snapshotId, ref: triggers[0].ref, purpose: 'navigation' })
-              await execute('browser_snapshot', { tabId: page.tabId, format: 'dom', viewportOnly: true })
-              page = broker.currentPage()
-              filters = findFilters(page)
+              try {
+                await execute('browser_click', { tabId: page.tabId, snapshotId: page.snapshotId, ref: triggers[0].ref, purpose: 'navigation' })
+                await execute('browser_snapshot', { tabId: page.tabId, format: 'dom', viewportOnly: true })
+                page = broker.currentPage()
+                filters = findFilters(page)
+              } catch (error) {
+                if (!recoverableSyncInteraction(error)) throw error
+              }
             }
           }
           if (filters.length !== 1) {
@@ -461,22 +467,27 @@ export async function syncPlatformCommunication(broker: AgentBrowserTools, platf
                 if (fresh.length !== 1) break
                 control = fresh[0]
               }
-              if (statesOf(control).includes('occluded')) { partial = true; continue }
-              if (!statesOf(control).some(state => ['selected', 'checked', 'current'].includes(state))) {
+              if (statesOf(control).includes('occluded') && !assist) { partial = true; continue }
+              if (!statesOf(control).includes('occluded') && !statesOf(control).some(state => ['selected', 'checked', 'current'].includes(state))) {
                 filterClicked = true
                 try { await execute('browser_click', { tabId: page.tabId, snapshotId: page.snapshotId, ref: control.ref, purpose: 'navigation' }) }
                 catch (error) {
-                  if (!/^(?:Error: )?(?:McpError: )?(?:PAGE_CHANGED|SNAPSHOT_EXPIRED|ELEMENT_NOT_FOUND)\b/.test(String(error))) throw error
-                  // These are explicit pre-dispatch rejections. Read once and
-                  // rebind the same filter; ambiguous inputs are never retried.
+                  if (!recoverableSyncInteraction(error)) throw error
+                  // Pre-dispatch interaction failure (occluded, stale snapshot, layout shift, etc.):
+                  // wait briefly and rebind once; if still blocked, fall through to AI assistant.
                   const name = normalized(control.name), role = control.role
+                  await delay(200, undefined, { signal })
                   await execute('browser_snapshot', { tabId: page.tabId, format: page.format, viewportOnly: true })
                   page = broker.currentPage()
                   const fresh = page.items.filter((item: any) => readable(item) && item.role === role && normalized(item.name) === name)
-                  if (fresh.length !== 1 || !communicationScope(page, platform)) { partial = true; continue }
-                  control = fresh[0]
-                  if (!statesOf(control).some(state => ['selected', 'checked', 'current'].includes(state))) {
-                    await execute('browser_click', { tabId: page.tabId, snapshotId: page.snapshotId, ref: control.ref, purpose: 'navigation' })
+                  if (fresh.length === 1 && communicationScope(page, platform) && !statesOf(fresh[0]).includes('occluded')) {
+                    control = fresh[0]
+                    if (!statesOf(control).some(state => ['selected', 'checked', 'current'].includes(state))) {
+                      try { await execute('browser_click', { tabId: page.tabId, snapshotId: page.snapshotId, ref: control.ref, purpose: 'navigation' }) }
+                      catch (retryError) {
+                        if (!recoverableSyncInteraction(retryError)) throw retryError
+                      }
+                    }
                   }
                 }
               }
@@ -521,7 +532,7 @@ export async function syncPlatformCommunication(broker: AgentBrowserTools, platf
           let observations: CommunicationObservation[]
           try { observations = await readCommunicationObservations(platform, page, broker, targets, signal, view === 'all' ? undefined : view) }
           catch (error) {
-            if (!/\b(?:PAGE_CHANGED|SNAPSHOT_EXPIRED|ELEMENT_NOT_FOUND)\b/.test(String(error))) throw error
+            if (!recoverableSyncInteraction(error)) throw error
             await execute('browser_snapshot', { tabId: page.tabId, format: 'dom', viewportOnly: true })
             page = broker.currentPage()
             observations = await readCommunicationObservations(platform, page, broker, targets, signal, view === 'all' ? undefined : view)
@@ -581,8 +592,23 @@ export async function syncPlatformCommunication(broker: AgentBrowserTools, platf
           repeats = signature === previous ? repeats + 1 : 0; previous = signature
           if (repeats >= 1 || !observations.length) { partial = true; break }
           const next = page.items.filter((item: any) => readable(item) && normalized(item.name) === '下一页' && !statesOf(item).includes('disabled'))
-          if (next.length === 1) await execute('browser_click', { tabId: page.tabId, snapshotId: page.snapshotId, ref: next[0].ref, purpose: 'navigation' })
-          else await execute('browser_scroll', { tabId: page.tabId, snapshotId: page.snapshotId, ref: observations.at(-1)!.ref, deltaY: Math.floor((page.viewport?.height ?? 700) * 0.6), purpose: 'navigation' })
+          try {
+            if (next.length === 1) await execute('browser_click', { tabId: page.tabId, snapshotId: page.snapshotId, ref: next[0].ref, purpose: 'navigation' })
+            else await execute('browser_scroll', { tabId: page.tabId, snapshotId: page.snapshotId, ref: observations.at(-1)!.ref, deltaY: Math.floor((page.viewport?.height ?? 700) * 0.6), purpose: 'navigation' })
+          } catch (error) {
+            if (!recoverableSyncInteraction(error)) throw error
+            if (assist) {
+              const assisted = await runAssist(
+                `关闭遮挡${PLATFORMS[platform].label}页面的干扰浮窗，使列表可以继续翻页读取`,
+                undefined,
+                p => !!communicationScope(p, platform),
+              )
+              if (assisted.status === 'need_human') { humanNotice = assisted.reason; partial = true; break }
+              if (assisted.status !== 'ready') { partial = true; break }
+            } else {
+              partial = true; break
+            }
+          }
           await execute('browser_snapshot', { tabId: page.tabId, format: 'dom', viewportOnly: true })
           if (screen === 11) partial = true
         }

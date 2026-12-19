@@ -60,3 +60,37 @@ test('sourcingConclusion and sourcingChannelReason surface real Chinese reasons 
   assert.equal(fallbackConclusion?.reason, 'BOSS 直聘 · 当前账号今日打招呼已达平台限制')
   assert.doesNotMatch(fallbackConclusion?.reason ?? '', /CUSTOM_VENDOR_ERROR|原因尚未确认/)
 })
+
+test('sourcingConclusion translates kQuotaBytes and truncates long unknown errors cleanly', () => {
+  const quotaRun = {
+    status: 'failed',
+    detail: '本轮已初筛 0 人；BOSS 直聘：Resource::kQuotaBytes quota exceeded',
+    channels: [{ platform: 'boss', status: 'failed', detail: 'PLUGIN_TOOL_PIPELINE_ERROR\nPLUGIN_TOOL_PIPELINE_ERROR: Resource::kQuotaBytes quota exceeded' }],
+  }
+  assert.equal(
+    sourcingConclusion(quotaRun)?.reason,
+    'BOSS 直聘 · Chrome 薪招扩展本地存储已满，请刷新或清理扩展存储后重试',
+  )
+  assert.match(sourcingChannelReason(quotaRun.channels[0].detail), /本地存储已满/)
+
+  const longUnknown = {
+    status: 'failed',
+    detail: 'SOME_BRAND_NEW_CODE: ' + 'Unexpected browser failure detail '.repeat(6),
+    channels: [{ platform: 'boss', status: 'failed', detail: 'SOME_BRAND_NEW_CODE: ' + 'Unexpected browser failure detail '.repeat(6) }],
+  }
+  const summary = sourcingConclusion(longUnknown)?.reason ?? ''
+  assert.ok(summary.startsWith('BOSS 直聘 · Unexpected browser failure detail'))
+  assert.ok(summary.endsWith('…'))
+  assert.ok(summary.length <= 90)
+})
+
+test('sourcingChannelReason translates raw ELEMENT_OCCLUDED errors to Chinese', () => {
+  assert.equal(
+    sourcingChannelReason('ELEMENT_OCCLUDED ELEMENT_OCCLUDED: ELEMENT_OCCLUDED'),
+    '页面有弹窗或浮层遮挡了操作按钮，请关闭遮挡后重试',
+  )
+  assert.equal(
+    sourcingChannelReason('McpError: ELEMENT_NOT_FOUND: ELEMENT_NOT_FOUND'),
+    '页面结构可能已变化，未能定位到目标按钮',
+  )
+})

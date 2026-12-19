@@ -11,7 +11,7 @@ import { Store } from './store.js'
 import { listCalls } from './call-journal.js'
 import { createGreetingJob, greetingPolicy, dailyUsage, type GreetingPolicy } from './greeting-policy.js'
 import { GreetingAgent } from './greeting-agent.js'
-import { hostBrowserAgent, type BrowserAgentModelConfig } from './host-browser-agent.js'
+import { hostBrowserAgent, inspectAssessmentModelInfo, type BrowserAgentModelConfig } from './host-browser-agent.js'
 import { hostLoginClassifier } from './login-planner.js'
 import { hostSyncPageAssistant, type SyncPageAssistant } from './sync-page-assistant.js'
 import { safeError } from './task-error.js'
@@ -60,12 +60,16 @@ export class Workbench extends TypertRemoteService {
   private readonly classifyLogin: ReturnType<typeof hostLoginClassifier>
   private readonly syncAssistant?: SyncPageAssistant
   private sourcing?: SourcingAgent
+  private readonly hostCtx: Context
+  private readonly browserAgentConfig: BrowserAgentModelConfig
   constructor(ctx: Context, private readonly browser: BrowserClient, private readonly store: Store,
     private readonly native: () => { registered: boolean; error: string }, private readonly resume: ResumeImport,
     private readonly loadJobOptions: (signal?: AbortSignal, hireStatus?: PositionListType) => Promise<JobOption[]>,
     private readonly loadPlatformJobs: (jobId: string, platform: Platform, signal?: AbortSignal) => Promise<{ id: string; name: string }[]>,
     private readonly logger?: DeveloperLog, greetingConfig: Partial<GreetingPolicy> = {}, browserAgentConfig: BrowserAgentModelConfig = {}) {
     super(ctx, 'aiRecruitWorkbench', { namespace: 'aiRecruitWorkbench' })
+    this.hostCtx = ctx
+    this.browserAgentConfig = browserAgentConfig
     this.greetingConfig = greetingPolicy(greetingConfig)
     this.classifyLogin = hostLoginClassifier(ctx, logger)
     this.syncAssistant = hostSyncPageAssistant(ctx, logger)
@@ -163,8 +167,12 @@ export class Workbench extends TypertRemoteService {
   async sourcingPosition(request: unknown, signal?: AbortSignal) {
     const { jobId } = z.object({ jobId: z.string().min(1).max(64) }).strict().parse(request)
     if (!this.sourcing) throw new Error('人才寻聘尚未接入')
-    const [position, settings] = await Promise.all([this.sourcing.loadPosition(jobId, signal), readSourcingSettings(this.store, jobId)])
-    return { ...position, settings }
+    const [position, settings, assessmentModelInfo] = await Promise.all([
+      this.sourcing.loadPosition(jobId, signal),
+      readSourcingSettings(this.store, jobId),
+      inspectAssessmentModelInfo(this.hostCtx, this.browserAgentConfig, signal),
+    ])
+    return { ...position, settings, ...(assessmentModelInfo ? { assessmentModelInfo } : {}) }
   }
   @Remote
   async saveSourcingSettings(request: unknown) {

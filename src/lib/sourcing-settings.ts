@@ -11,6 +11,7 @@ export const sourcingSettingsPatchSpec = z.object({
   limit: z.number().int().min(1).max(SOURCING_MAX_LIMIT).optional(),
   minimumScore: z.number().int().min(0).max(100).optional(),
   autoGreet: z.boolean().optional(),
+  deepThinking: z.boolean().optional(),
 }).strict()
 type SettingsRecord = { jobId: string; settings: SourcingSettings; updatedAt: string }
 // This prefix must not overlap task records listed with `sourcing-`.

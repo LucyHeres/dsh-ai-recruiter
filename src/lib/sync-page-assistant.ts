@@ -2,7 +2,7 @@ import { z } from 'zod'
 import type { Context } from '@deepseek-ai/cordis'
 import type { DeveloperLog } from './developer-log.js'
 import { hostPagePlanner } from './page-model.js'
-import { normalized, pageObservation, statesOf } from './page-actions.js'
+import { normalized, pageObservation, recoverablePageError, statesOf } from './page-actions.js'
 
 /** 禁止 AI 在只读同步阶段触发的任何业务写操作或付费动作文案。 */
 const FORBIDDEN_WRITE_CONTROL = /(?:购买|支付|付费|充值|开通|续费|立即购买|确认支付|查看特权|立即查看|去开通|发送|发消息|打招呼|立即沟通|立即\s*Hi\s*聊|Hi聊|聊一聊|索要|求简历|交换(?:微信|电话|简历)|删除|拉黑|淘汰|移出|举报|拨打|打电话|语音通话|视频通话|同意|拒绝|转交|回复)/i
@@ -180,8 +180,13 @@ export async function assistSyncPageNavigation(context: AssistNavigationContext)
       history.push(`步骤${step + 1}：决策 ${decision.action}(${decision.ref ?? ''}) 被安全护栏拒绝：${checked.reason}`)
       continue
     }
-    await context.click(page, decision.ref!)
-    history.push(`步骤${step + 1}：已执行 ${decision.action}（${normalized(checked.item?.name) || decision.ref}，原因：${decision.reason}）`)
+    try {
+      await context.click(page, decision.ref!)
+      history.push(`步骤${step + 1}：已执行 ${decision.action}（${normalized(checked.item?.name) || decision.ref}，原因：${decision.reason}）`)
+    } catch (error) {
+      if (!recoverablePageError(error) || /OUTCOME_UNKNOWN|RESULT_UNKNOWN/.test(String(error))) throw error
+      history.push(`步骤${step + 1}：尝试执行 ${decision.action}（${normalized(checked.item?.name) || decision.ref}）时遇到页面交互障碍（${String(error).slice(0, 80)}），已重新观察页面，请先关闭遮挡层或重新选择控件`)
+    }
     page = await context.snapshot()
     if (context.isReady && await context.isReady(page)) return { status: 'ready', page, steps: step + 1 }
   }

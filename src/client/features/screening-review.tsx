@@ -78,8 +78,11 @@ export function renderAssessments(assessments: SourcingAssessment[], requirement
   })}</div>
 }
 
-export function ScreeningButton({ run, rpc }: Props) {
+export function ScreeningButton({ run, rpc, openSignal = 0 }: Props & { openSignal?: number }) {
   const [open, setOpen] = useState(false)
+  useEffect(() => {
+    if (openSignal > 0) setOpen(true)
+  }, [openSignal])
   return <>
     <button type="button" className="air-text-button air-review-link" aria-haspopup="dialog" onClick={() => setOpen(true)}>
       <ReaderIcon aria-hidden="true" />筛选流水

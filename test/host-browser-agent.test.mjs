@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { hostBrowserAgent } from '../lib/lib/host-browser-agent.js'
+import { hostBrowserAgent, inspectAssessmentModelInfo } from '../lib/lib/host-browser-agent.js'
 
 function fixture(config = {}, efforts = ['low', 'high']) {
   const selected = { provider: 'existing-host', model: 'existing-model', reasoningEffort: 'high' }
@@ -43,6 +43,17 @@ test('browser auto-low uses only advertised low and does not mutate global route
   const f = fixture(); await f.run()
   assert.equal(f.requests[0].reasoningEffort, 'low'); assert.equal(f.selected.reasoningEffort, 'high')
   assert.equal(f.requests[0].provider, 'existing-host'); assert.equal(f.lookups.length, 1)
+})
+
+test('browser auto-low prefers none/off/minimal over low when advertised', async () => {
+  for (const [efforts, expected] of [
+    [['low', 'minimal', 'none', 'off'], 'none'],
+    [['low', 'minimal', 'off'], 'off'],
+    [['low', 'minimal', 'high'], 'minimal'],
+  ]) {
+    const f = fixture({}, efforts); await f.run()
+    assert.equal(f.requests[0].reasoningEffort, expected)
+  }
 })
 
 test('unsupported auto-low or missing model metadata preserves the selected effort', async () => {
@@ -118,4 +129,39 @@ test('one task reuses successful model metadata across navigation and isolated a
   assert.equal(f.lookups.length, 1)
   assert.ok(f.requests.every(request => request.reasoningEffort === 'low'))
   assert.equal(f.selected.reasoningEffort, 'high')
+})
+
+test('dedicated assessment route applies only to assessment calls with its own metadata cache', async () => {
+  const f = fixture({ assessmentProvider: 'fast-provider', assessmentModel: 'fast-model' }, ['none', 'low', 'high'])
+  const run = f.create()
+  const opts = () => ({ system: 'test', goal: {}, tools: [], signal: new AbortController().signal, maxTurns: 1 })
+  await run({ ...opts(), modelPurpose: 'navigation' })
+  await run({ ...opts(), modelPurpose: 'assessment' })
+  await run({ ...opts(), modelPurpose: 'assessment' })
+  assert.equal(f.requests[0].provider, 'existing-host')
+  assert.equal(f.requests[0].model, 'existing-model')
+  assert.equal(f.requests[1].provider, 'fast-provider')
+  assert.equal(f.requests[1].model, 'fast-model')
+  assert.equal(f.requests[1].reasoningEffort, 'none')
+  assert.equal(f.lookups.length, 2)
+})
+
+test('reasoningMode switches assessment between fast and deep without changing navigation', async () => {
+  const f = fixture({}, ['off', 'low', 'medium', 'high'])
+  const run = f.create()
+  const opts = () => ({ system: 'test', goal: {}, tools: [], signal: new AbortController().signal, maxTurns: 1 })
+  await run({ ...opts(), modelPurpose: 'navigation', reasoningMode: 'deep' })
+  await run({ ...opts(), modelPurpose: 'assessment', reasoningMode: 'fast' })
+  await run({ ...opts(), modelPurpose: 'assessment', reasoningMode: 'deep' })
+  assert.equal(f.requests[0].reasoningEffort, 'off', 'navigation always stays fast')
+  assert.equal(f.requests[1].reasoningEffort, 'off', 'fast mode turns thinking off when supported')
+  assert.equal(f.requests[2].reasoningEffort, 'medium', 'deep mode selects medium/high when requested')
+})
+
+test('inspectAssessmentModelInfo honestly reports whether the active model supports turning thinking off', async () => {
+  const noOff = await inspectAssessmentModelInfo({ get: name => ({ llm: { resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] } }) }, agentDefaultModel: { currentSelection: () => ({ provider: 'opencode-go', model: 'deepseek-v4.1-flash' }) } }[name]) })
+  assert.deepEqual(noOff, { model: 'deepseek-v4.1-flash', supportsThinkingOff: false, lowestEffort: 'low', availableEfforts: ['low', 'high', 'max'] })
+
+  const hasOff = await inspectAssessmentModelInfo({ get: name => ({ llm: { resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'high' }] } }) }, agentDefaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) } }[name]) })
+  assert.deepEqual(hasOff, { model: 'deepseek-chat', supportsThinkingOff: true, lowestEffort: 'off', availableEfforts: ['off', 'low', 'high'] })
 })

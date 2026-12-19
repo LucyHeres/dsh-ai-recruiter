@@ -614,3 +614,128 @@ test('V4 fast core cutoff skips secondary dimensions when upper bound cannot rea
   assert.equal(cut.assessments.length, 7)
   assert.equal(cut.assessments.find(a => a.criterionId === 'c3').state, 'unknown')
 })
+
+test('V4 static math gate evaluates flat-weight positions in one LLM call', async () => {
+  const flatReq = {
+    keyword: 'SaaS实施顾问',
+    rubricVersion: 4,
+    criteria: [
+      { id: 'c1', label: 'SaaS实施交付', quote: 'SaaS实施交付', tier: 'core', must: false, weight: 16 },
+      { id: 'c2', label: '项目进度控制', quote: '项目进度控制', tier: 'core', must: false, weight: 13 },
+      { id: 'c3', label: '需求分析', quote: '需求分析', tier: 'core', must: false, weight: 12 },
+      { id: 'c4', label: '企业软件经验', quote: '企业软件经验', tier: 'core', must: false, weight: 10 },
+      { id: 'c5', label: '人事业务方案', quote: '人事业务方案', tier: 'core', must: false, weight: 10 },
+      { id: 'c6', label: '系统配置', quote: '系统配置', tier: 'core', must: false, weight: 8 },
+      { id: 'c7', label: '客户沟通', quote: '客户沟通', tier: 'core', must: false, weight: 8 },
+      { id: 'c8', label: '案例总结', quote: '案例总结', tier: 'core', must: false, weight: 8 },
+      { id: 'c9', label: '文字表达', quote: '文字表达', tier: 'core', must: false, weight: 8 },
+      { id: 'c10', label: '用户培训', quote: '用户培训', tier: 'core', must: false, weight: 7 },
+    ],
+    listCriteria: [],
+    supplementCoverage: [],
+  }
+  let calls = 0
+  const [res] = await evaluateSources(async opts => {
+    calls++
+    assert.equal(opts.goal.criteria.length, 10)
+    await opts.tools[0].execute({
+      candidates: [{
+        sourceId: 'flat-1',
+        assessments: flatReq.criteria.map(c => ({ id: c.id, s: 'match', e: 0, r: '经验匹配', k: 'direct', c: 'high' })),
+      }],
+    })
+    return { status: 'completed', message: 'done', turns: 1, modelMs: 0, toolMs: 0 }
+  }, flatReq, [{ sourceId: 'flat-1', name: '张女士', text: '5年SaaS实施交付与项目管理经验' }], signal(), undefined, 'detail', {}, undefined, 'expected_only', undefined, 60)
+  assert.equal(calls, 1, 'flat-weight low-threshold position should skip two-stage split')
+  assert.equal(res.assessments.length, 10)
+})
+
+test('V4 runtime adaptive breaker switches to single-stage after low cutoff rate', async () => {
+  const concentratedReq = {
+    keyword: '销售',
+    rubricVersion: 4,
+    criteria: [
+      { id: 'c1', label: 'To B 软件销售', quote: 'To B 软件销售', tier: 'core', must: false, weight: 30 },
+      { id: 'c2', label: '客户开发', quote: '客户开发', tier: 'core', must: false, weight: 25 },
+      { id: 'c3', label: '商务谈判', quote: '商务谈判', tier: 'core', must: false, weight: 15 },
+      { id: 'c4', label: '合同签订', quote: '合同签订', tier: 'core', must: false, weight: 10 },
+      { id: 'c5', label: '回款跟进', quote: '回款跟进', tier: 'core', must: false, weight: 10 },
+      { id: 'c6', label: '客户维护', quote: '客户维护', tier: 'core', must: false, weight: 10 },
+    ],
+    listCriteria: [],
+    supplementCoverage: [],
+  }
+  const perCandidateCalls = []
+  let activeCalls = 0
+  const agent = async opts => {
+    activeCalls++
+    await opts.tools[0].execute({
+      candidates: [{
+        sourceId: opts.goal.candidates[0].sourceId,
+        assessments: opts.goal.criteria.map(c => ({ id: c.id, s: 'match', e: 0, r: '完全符合', k: 'direct', c: 'high' })),
+      }],
+    })
+    return { status: 'completed', message: 'done', turns: 1, modelMs: 0, toolMs: 0 }
+  }
+  for (let i = 0; i < 5; i++) {
+    activeCalls = 0
+    await evaluateSources(agent, concentratedReq, [{ sourceId: `p-${i}`, name: `候选人${i}`, text: `8年ToB软件销售经验，独立开发大客户#${i}` }], signal(), undefined, 'detail', {}, undefined, 'expected_only', undefined, 74)
+    perCandidateCalls.push(activeCalls)
+  }
+  assert.deepEqual(perCandidateCalls, [2, 2, 2, 2, 1], 'first 4 passing candidates run 2-stage; 5th switches to single-stage')
+})
+
+test('batch prefetch evaluates multiple qualified resumes concurrently and reuses cached results without duplicate LLM calls', async () => {
+  let released = 0, inFlight = 0, maxInFlight = 0, detailCalls = 0
+  const prefetched = []
+  const f = fixture({
+    limit: 2,
+    detailResponse: options => {
+      detailCalls++
+      inFlight++
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      return (async () => {
+        await new Promise(resolve => setTimeout(resolve, 30))
+        await options.tools[0].execute({
+          candidates: options.goal.candidates.map(s => judgement(s)),
+        }, options.signal)
+        inFlight--
+        return done
+      })()
+    },
+  })
+  f.driver.prefetchDetails = async (cards, beforeOpen) => {
+    const out = []
+    for (const card of cards) {
+      await beforeOpen(card)
+      prefetched.push(card.sourceId)
+      out.push({ sourceId: card.sourceId, name: card.name, tabId: 100 + out.length, text: 'Java开发' })
+    }
+    return out
+  }
+  f.driver.releasePrefetched = async () => { released++ }
+  const result = await f.run()
+  assert.equal(result.status, 'completed')
+  assert.equal(prefetched.length, 2)
+  assert.equal(maxInFlight, 2, 'detail evaluations should run concurrently')
+  assert.equal(detailCalls, 2, 'cache hit must prevent duplicate detail LLM calls during serial recording')
+  assert.equal(released, 1, 'releasePrefetched must always run after each batch')
+})
+
+test('long sha256 sourceId is shortened on the wire and mapped back without causing source mismatch retries', async () => {
+  const realHash = 'a'.repeat(64)
+  let seenWireId
+  const [res] = await evaluateSources(async opts => {
+    seenWireId = opts.goal.candidates[0].sourceId
+    // Simulate a model slightly truncating/mistyping the single candidate's sourceId.
+    await opts.tools[0].execute({
+      candidates: [{
+        sourceId: 'truncated-typo',
+        assessments: [{ criterionId: 'java', state: 'match', evidenceId: 0, reason: '经验匹配' }],
+      }],
+    })
+    return { status: 'completed', message: 'done', turns: 1, modelMs: 0, toolMs: 0 }
+  }, requirements, [{ sourceId: realHash, name: '陈先生', text: 'Java开发' }], signal(), undefined, 'detail')
+  assert.equal(seenWireId, 'c0')
+  assert.equal(res.sourceId, realHash)
+})

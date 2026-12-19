@@ -53,6 +53,13 @@ export function job51ReadOnlyControl(page: any, ref: string, broker: AgentBrowse
 }
 
 const job51ResumeCache = new WeakMap<AgentBrowserTools, Map<string, { resumeText: string; truncated: boolean }>>()
+function cacheJob51Resume(broker: AgentBrowserTools, page: any, name: string, resumeText: string, truncated: boolean) {
+  const cacheKey = `${page.tabId ?? ''}:${job51ResumeIdFromUrl(page.url) ?? normalized(name)}`
+  let perBroker = job51ResumeCache.get(broker)
+  if (!perBroker) { perBroker = new Map(); job51ResumeCache.set(broker, perBroker) }
+  perBroker.set(cacheKey, { resumeText, truncated })
+  while (perBroker.size > 64) perBroker.delete(perBroker.keys().next().value!)
+}
 
 /** 裁掉 51job 详情页的顶部导航栏与底部水印噪声，只保留稳定简历正文。 */
 export function extractJob51ResumeBody(rawText: string, name: string): string {
@@ -97,8 +104,7 @@ export async function readJob51Resume(context: ResumeCaptureContext) {
   const body = extractJob51ResumeBody(text, candidate.name)
   const resumeText = body.slice(0, 30000)
   const truncated = body.length > 30000
-  perBroker.set(cacheKey, { resumeText, truncated })
-  while (perBroker.size > 64) perBroker.delete(perBroker.keys().next().value!)
+  cacheJob51Resume(broker, page, candidate.name, resumeText, truncated)
   return {
     page,
     resumeText,
@@ -175,6 +181,7 @@ export class Job51SourcingDriver implements SourcingDriver {
   private listTabId?: number
   private listDocument?: string
   private detailTabId?: number
+  private readonly prefetchedTabs = new Map<string, number>()
   private openedName?: string
   private openedSource?: string
   private detailGreetingAttempts = 0
@@ -419,7 +426,88 @@ export class Job51SourcingDriver implements SourcingDriver {
     return tabs.map((t: any) => ({ tabId: Number(t.tabId ?? t.id), url: String(t.url ?? ''), title: t.title }))
   }
 
+  private buildDetailUrl(matched: Job51ListEntry) {
+    const params = new URLSearchParams({
+      resumeId: matched.resumeId,
+      fromModule: this.recommendation ? 'talentRecommend' : 'talentSearch',
+    })
+    if (matched.requestId) params.set('requestId', matched.requestId)
+    const linkedJobs = this.context.job.platformJobs?.job51 ?? []
+    if (linkedJobs.length === 1 && linkedJobs[0]?.id) params.set('jobId', linkedJobs[0].id)
+    return `https://ehire.51job.com/Revision/talent/resume/detail?${params.toString()}`
+  }
+
+  private async readDetailSnapshot(tabId: number, name: string) {
+    for (const ms of [0, 300, 600, 1200, 2000]) {
+      if (ms) await delay(ms, undefined, { signal: this.context.signal })
+      await this.browser.execute('browser_snapshot', { tabId, format: 'dom', viewportOnly: false })
+      const page = this.browser.page()
+      assertPlatformPageLogin(page, 'job51')
+      if (!isDetailPage(page)) continue
+      const text = String(page.text ?? '')
+      if (!normalized(text).includes(normalized(name))) continue
+      if (!/(?:工作经历|工作经验|项目经历|项目经验|教育经历)[\s\S]{12,}/.test(text)) continue
+      const body = extractJob51ResumeBody(text, name)
+      const resumeText = body.slice(0, 30000)
+      cacheJob51Resume(this.context.broker, page, name, resumeText, body.length > 30000)
+      return { page, text: resumeText }
+    }
+    return undefined
+  }
+
+  /** 串行预读同批已过初筛的后台详情页正文并保留标签页，供并发评分后逐一复用，不重复打开网页。 */
+  async prefetchDetails(cards: readonly SourcingCard[], beforeOpen: (card: SourcingCard) => Promise<void>) {
+    if (!this.context.openBackgroundTab) return []
+    const listTabId = this.listTabId ?? this.browser.page().tabId
+    const results: { sourceId: string; name: string; tabId: number; text: string }[] = []
+    try {
+      await this.syncResumeIndex(listTabId)
+      for (const card of cards) {
+        this.context.signal.throwIfAborted()
+        if (this.prefetchedTabs.has(card.sourceId)) continue
+        const matched = matchJob51ResumeEntry(card, [...this.resumeIndex.values()])
+        if (!matched) continue
+        await beforeOpen(card)
+        const tabId = await this.context.openBackgroundTab(this.buildDetailUrl(matched))
+        if (!tabId) continue
+        this.prefetchedTabs.set(card.sourceId, tabId)
+        const loaded = await this.readDetailSnapshot(tabId, card.name)
+        if (!loaded) {
+          this.prefetchedTabs.delete(card.sourceId)
+          await this.context.closeTab?.(tabId).catch(() => undefined)
+          continue
+        }
+        results.push({ sourceId: card.sourceId, name: card.name, tabId, text: loaded.text })
+      }
+      return results
+    } finally {
+      if (listTabId !== undefined) {
+        await this.browser.execute('browser_snapshot', { tabId: listTabId, format: 'dom', viewportOnly: true }).catch(() => undefined)
+      }
+    }
+  }
+
+  async releasePrefetched() {
+    const tabIds = [...this.prefetchedTabs.values()]
+    this.prefetchedTabs.clear()
+    for (const tabId of tabIds) {
+      if (tabId !== this.detailTabId && tabId !== this.listTabId) {
+        await this.context.closeTab?.(tabId).catch(() => undefined)
+      }
+    }
+  }
+
   async open(card: SourcingCard): Promise<ResumeLocator> {
+    const prefetchedTabId = this.prefetchedTabs.get(card.sourceId)
+    if (prefetchedTabId !== undefined) {
+      this.prefetchedTabs.delete(card.sourceId)
+      this.openedSource = card.sourceId
+      this.openedName = card.name
+      this.detailTabId = prefetchedTabId
+      this.detailGreetingAttempts = 0
+      this.listGreetingAttempts = 0
+      return this.resume(card.name)
+    }
     const page = this.page()
     assertCandidateQuote(page, { ref: card.ref, name: card.name, evidenceRefs: card.evidenceRefs })
     this.listTabId = page.tabId
@@ -434,15 +522,7 @@ export class Job51SourcingDriver implements SourcingDriver {
     await this.syncResumeIndex(page.tabId)
     const matched = matchJob51ResumeEntry(card, [...this.resumeIndex.values()])
     if (matched && this.context.openBackgroundTab) {
-      const params = new URLSearchParams({
-        resumeId: matched.resumeId,
-        fromModule: this.recommendation ? 'talentRecommend' : 'talentSearch',
-      })
-      if (matched.requestId) params.set('requestId', matched.requestId)
-      const linkedJobs = this.context.job.platformJobs?.job51 ?? []
-      if (linkedJobs.length === 1 && linkedJobs[0]?.id) params.set('jobId', linkedJobs[0].id)
-      const url = `https://ehire.51job.com/Revision/talent/resume/detail?${params.toString()}`
-      const tabId = await this.context.openBackgroundTab(url)
+      const tabId = await this.context.openBackgroundTab(this.buildDetailUrl(matched))
       if (tabId) {
         this.detailTabId = tabId
         return this.resume(card.name)

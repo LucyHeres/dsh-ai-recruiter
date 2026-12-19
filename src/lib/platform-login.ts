@@ -121,7 +121,11 @@ export async function assertPlatformTaskLogin(call: Call, platform: Platform, ac
   const session = await detectByChannelSession(call, platform, signal)
   if (session?.status !== 'logged_out') return
   const policy = { allowedOrigins: [...PLATFORMS[platform].origins], riskLevel: 'browser_mutation' }
-  if (!await findPlatformTab(call, platform, policy, signal)) await openPlatformTab(call, platform, policy, signal)
+  try {
+    if (!await findPlatformTab(call, platform, policy, signal)) await openPlatformTab(call, platform, policy, signal)
+  } catch (error) {
+    if (signal?.aborted) throw error
+  }
   throw new PlatformLoginRequiredError(platform, action)
 }
 

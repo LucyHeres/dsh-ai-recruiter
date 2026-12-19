@@ -50,8 +50,9 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
   }
   const driver = platform.createSourcingDriver?.({ ...context, signal, progress: operations.progress, log })
   let prepared = false
+  const reasoningMode = context.job.deepThinking ? 'deep' as const : 'fast' as const
   const scopedAgent: BrowserAgentRunner = async options => {
-    const result = await agent({ ...options, signal: AbortSignal.any([signal, options.signal]),
+    const result = await agent({ ...options, reasoningMode: options.reasoningMode ?? reasoningMode, signal: AbortSignal.any([signal, options.signal]),
       maxDurationMs: Math.min(options.maxDurationMs ?? budget, Math.max(1, budget - (Date.now() - started))) })
     modelMs += result.modelMs; turns += result.turns
     if (/OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE/.test(result.message)) throw new Error(result.message)
@@ -172,7 +173,7 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
           catch (error) {
             if (!driver.hasOpenResume?.(name)) throw error
             if (changed(error)) return skipImage('简历图片变化，复核未通过')
-            if (!/^RESUME_IMAGE_(?:UNREADABLE|TRANSCRIPTION_INVALID|INCOMPLETE)(?::|$)/.test(error instanceof Error ? error.message : '')) throw error
+            if (!/^(?:RESUME_IMAGE_(?:UNREADABLE|TRANSCRIPTION_INVALID|INCOMPLETE)|CANVAS_UNREADABLE)(?::|\s|$)/.test(error instanceof Error ? error.message : '')) throw error
             return skipImage('简历图片未完整识别')
           }
           const captured = operations.captured()
@@ -336,53 +337,105 @@ export async function runSourcingWorkflow(platform: RecruitmentPlatform, context
           const quickRejects = lowRelevanceCards.length
             ? await screenListRelevance(scopedAgent, listReq, lowRelevanceCards, signal, fallback.logger, onSlowModel)
             : new Map<string, string>()
-          for (const capturedCard of cards) {
-            if (operations.complete()) break
-            let card: SourcingCard | undefined, ready = false, assessedText = capturedCard.text
-            let judgement = assessments.find(row => row.sourceId === capturedCard.sourceId)!
-            for (let refresh = 0; refresh < 3; refresh++) {
-              // Rebind by stable identity after inference or returning from a
-              // resume. A different visible window is left for the next batch.
-              card = (await driver.cards()).find(c => c.sourceId === capturedCard.sourceId && c.sourceTab === capturedCard.sourceTab)
-              if (!card) break
-              const preview = await operations.preview(card, signal)
-              if (preview.duplicate) { seen.add(card.sourceId); card = undefined; break }
-              if (preview.text === assessedText) { ready = true; break }
-              // Text changes require a new source-bound assessment, not a
-              // browser navigation model. Renew refs again after that call.
-              if (refresh === 2) break
-              assessedText = preview.text
-              judgement = (await evaluateSources(scopedAgent, activeListRequirements(), [{ ...card, text: assessedText }], signal, fallback.logger, 'preview', activeCandidateFilters(), onSlowModel, driver.cityFilterPolicy?.() ?? 'expected_only'))[0]!
-              log('preview_reassessed', { refresh: refresh + 1, reason: 'source_text_changed' })
-            }
-            if (!card) continue
-            if (!ready) throw new SourcingHandoff('candidate_evidence_unstable')
-            const page = context.broker.currentPage()
-            const resolvedName = judgement!.candidateName || card.name
-            const selected = await execute('sourcing_select_candidate', { tabId: page.tabId, snapshotId: page.snapshotId,
-              name: resolvedName, ref: card.ref, evidenceRefs: card.evidenceRefs, ...(card.profileRef ? { profileRef: card.profileRef } : {}), listAssessments: judgement!.listAssessments })
-            if (!selected.duplicate) progressRevision++
-            seen.add(card.sourceId)
-            if (!selected.qualified) continue
-            const quickReason = quickRejects.get(capturedCard.sourceId)
-            if (quickReason) {
-              await execute('sourcing_skip_candidate', { reason: quickReason, listQuickReject: true })
-              log('quick_screen_rejected', { count: 1 })
-              continue
-            }
-            try {
-              await context.pacer?.beforeOpenResume(signal, operations.progress)
-            } catch (error) {
-              if (error instanceof SourcingSafetyLimitError) {
-                log('safety_limit_reached', { kind: error.kind, limit: error.limit, stats: context.pacer?.stats() })
-                await execute('sourcing_skip_candidate', { reason: error.message.replace(/^SOURCING_SAFETY_LIMIT_REACHED:\s*/, '') })
-                await execute('sourcing_finish', { status: 'stopped', reason: error.message.replace(/^SOURCING_SAFETY_LIMIT_REACHED:\s*/, '') })
-                break
+          const prefetchedIds = new Set<string>()
+          let safetyStopped = false
+          try {
+            if (driver.prefetchDetails && operations.remaining() >= 2 && cards.length >= 2) {
+              const listCriteria = listReq.listCriteria ?? []
+              const eligible = cards.filter(card => {
+                if (quickRejects.has(card.sourceId)) return false
+                const row = assessments.find(r => r.sourceId === card.sourceId)
+                return !listCriteria.length || listCriteria.every(c => row?.listAssessments.find(a => a.field === c.field)?.state === 'match')
+              }).slice(0, operations.remaining()).map(card => ({
+                ...card,
+                name: assessments.find(r => r.sourceId === card.sourceId)?.candidateName || card.name,
+              }))
+              if (eligible.length >= 2) {
+                let prefetched: { sourceId: string; name: string; tabId: number; text: string }[] = []
+                try {
+                  prefetched = await driver.prefetchDetails(eligible, async () => {
+                    await context.pacer?.beforeOpenResume(signal, operations.progress)
+                  })
+                } catch (error) {
+                  if (error instanceof SourcingSafetyLimitError) {
+                    log('safety_limit_reached', { kind: error.kind, limit: error.limit, stats: context.pacer?.stats() })
+                    await execute('sourcing_finish', { status: 'stopped', reason: error.message.replace(/^SOURCING_SAFETY_LIMIT_REACHED:\s*/, '') })
+                    safetyStopped = true
+                  } else throw error
+                }
+                if (!safetyStopped && prefetched.length) {
+                  for (const item of prefetched) prefetchedIds.add(item.sourceId)
+                  if (prefetched.length >= 2) {
+                    await operations.progress?.(`已预读 ${prefetched.length} 份简历，正在并发分析匹配度`, 'evaluating')
+                    log('concurrent_eval_batch', { count: prefetched.length })
+                  }
+                  const settled = await Promise.allSettled(prefetched.map(item =>
+                    evaluateSources(scopedAgent, context.job.requirements!, [{ sourceId: hash({ candidate: item.sourceId, text: item.text }), name: item.name, text: item.text }],
+                      signal, fallback.logger, 'detail', activeCandidateFilters(), onSlowModel, cityPolicy, undefined, sourcingMinimumScore(context.job)),
+                  ))
+                  for (const outcome of settled) {
+                    if (outcome.status === 'rejected') {
+                      signal.throwIfAborted()
+                      if (/OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE/.test(String(outcome.reason))) throw outcome.reason
+                    }
+                  }
+                }
               }
-              throw error
             }
-            const locator = await driver.open({ ...card, name: resolvedName })
-            await finishSelected(resolvedName, card.sourceId, locator)
+            if (!safetyStopped) {
+              for (const capturedCard of cards) {
+                if (operations.complete()) break
+                let card: SourcingCard | undefined, ready = false, assessedText = capturedCard.text
+                let judgement = assessments.find(row => row.sourceId === capturedCard.sourceId)!
+                for (let refresh = 0; refresh < 3; refresh++) {
+                  // Rebind by stable identity after inference or returning from a
+                  // resume. A different visible window is left for the next batch.
+                  card = (await driver.cards()).find(c => c.sourceId === capturedCard.sourceId && c.sourceTab === capturedCard.sourceTab)
+                  if (!card) break
+                  const preview = await operations.preview(card, signal)
+                  if (preview.duplicate) { seen.add(card.sourceId); card = undefined; break }
+                  if (preview.text === assessedText) { ready = true; break }
+                  // Text changes require a new source-bound assessment, not a
+                  // browser navigation model. Renew refs again after that call.
+                  if (refresh === 2) break
+                  assessedText = preview.text
+                  judgement = (await evaluateSources(scopedAgent, activeListRequirements(), [{ ...card, text: assessedText }], signal, fallback.logger, 'preview', activeCandidateFilters(), onSlowModel, driver.cityFilterPolicy?.() ?? 'expected_only'))[0]!
+                  log('preview_reassessed', { refresh: refresh + 1, reason: 'source_text_changed' })
+                }
+                if (!card) continue
+                if (!ready) throw new SourcingHandoff('candidate_evidence_unstable')
+                const page = context.broker.currentPage()
+                const resolvedName = judgement!.candidateName || card.name
+                const selected = await execute('sourcing_select_candidate', { tabId: page.tabId, snapshotId: page.snapshotId,
+                  name: resolvedName, ref: card.ref, evidenceRefs: card.evidenceRefs, ...(card.profileRef ? { profileRef: card.profileRef } : {}), listAssessments: judgement!.listAssessments })
+                if (!selected.duplicate) progressRevision++
+                seen.add(card.sourceId)
+                if (!selected.qualified) continue
+                const quickReason = quickRejects.get(capturedCard.sourceId)
+                if (quickReason) {
+                  await execute('sourcing_skip_candidate', { reason: quickReason, listQuickReject: true })
+                  log('quick_screen_rejected', { count: 1 })
+                  continue
+                }
+                if (!prefetchedIds.has(capturedCard.sourceId)) {
+                  try {
+                    await context.pacer?.beforeOpenResume(signal, operations.progress)
+                  } catch (error) {
+                    if (error instanceof SourcingSafetyLimitError) {
+                      log('safety_limit_reached', { kind: error.kind, limit: error.limit, stats: context.pacer?.stats() })
+                      await execute('sourcing_skip_candidate', { reason: error.message.replace(/^SOURCING_SAFETY_LIMIT_REACHED:\s*/, '') })
+                      await execute('sourcing_finish', { status: 'stopped', reason: error.message.replace(/^SOURCING_SAFETY_LIMIT_REACHED:\s*/, '') })
+                      break
+                    }
+                    throw error
+                  }
+                }
+                const locator = await driver.open({ ...card, name: resolvedName })
+                await finishSelected(resolvedName, card.sourceId, locator)
+              }
+            }
+          } finally {
+            await driver.releasePrefetched?.()
           }
         }
         if (!operations.complete()) throw new SourcingHandoff('step_budget')

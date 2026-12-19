@@ -466,7 +466,7 @@ test('workbench always enables greetings and settings expose the greeting target
  for(const compact of [false,true]){
   const view=fixture({view:'requirements'},false,compact,{state:{jobs:[]}})
   const tree=view.render()
-  assert.equal(find(tree,row=>row.props.role==='switch'),undefined)
+  assert.equal(find(tree,row=>row.props.role==='switch'&&(row.props.id?.includes('greet')||String(row.props['aria-label']??'').includes('打招呼'))),undefined)
   assert.equal(find(tree,row=>row.props.htmlFor==='air-sourcing-limit').props.children,'目标打招呼人数')
   assert.match(text(find(tree,row=>row.props.id==='air-sourcing-limit-help')),/每个平台分别计算/)
   button(tree,'开始寻聘').props.onClick()
