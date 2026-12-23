@@ -6,7 +6,7 @@ import { candidateListProfile } from '../candidate-list-profile.js'
 import { pageSpec, rubricRequirementsSpec, selectionSpec, readResumeSpec, recordSpec } from './contracts.js'
 import { sourcingSystem } from './prompts.js'
 import { AgentBrowserTools } from '../agent-browser-tools.js'
-import type { BrowserAgentTool } from '../browser-agent.js'
+import type { BrowserAgentTool, BrowserAgentResult } from '../browser-agent.js'
 import type { BrowserAgentRunner } from '../host-browser-agent.js'
 import type { McpToolInfo } from '../browser-client.js'
 import type { DeveloperLog } from '../developer-log.js'
@@ -26,14 +26,17 @@ import { deriveSourcingSearchFilters, hasSourcingPositionSelector, isSourcingFil
 import { browserFailureCode, browserFailureReason } from '../browser-errors.js'
 import { sourcingAssessmentDiagnostic, sourcingTargetDiagnostic } from '../sourcing-diagnostics.js'
 import { recruitmentPlatform } from '../platforms/registry.js'
+import { isPageBridgeUnavailable, recoverableSourcingPageFailure } from './page-recovery.js'
+import { SourcingHandoff } from './browser.js'
 import { runSourcingWorkflow } from './fast-runner.js'
 import { AssessmentRetryFailed, evaluateSources, FAST_CUTOFF_REASON, judgementAnalysis } from './evaluator.js'
-import { sourcingMode, sourcingEntry, isSourcingDocument, assertRecommendationPage, assertRecommendationNavigation, bootstrapSourcing } from './source.js'
+import { sourcingMode, sourcingEntry, isSourcingDocument, assertRecommendationPage, assertRecommendationNavigation, bootstrapSourcing, waitForSourcingEntry } from './source.js'
 import { assessCandidateFilters, candidateFilterFailure } from './candidate-filters.js'
 import { defineRubric } from './rubric.js'
 import { assessListCandidate, listAssessmentFailure } from './list-screening.js'
 import { resolveSalaryAssessment } from './salary.js'
 import { visualResumeReader } from './visual-resume.js'
+import { readCapturedFile } from '../file-transfer.js'
 import { assertPlatformPageLogin, isPlatformLoginRequired, isPlatformRiskControl } from '../platform-login.js'
 import { SourcingPacer, isSourcingSafetyLimit } from './safety-pacing.js'
 
@@ -51,7 +54,68 @@ type SessionOptions = {
 /** One channel owns policy and business hooks. The agent and its optional
  * collection tool share this state and the same durable write protections. */
 export async function createSourcingSession(ctx: SessionOptions) {
-  const { job, channel, quota, before, previous, signal, agent } = ctx
+  // A new document needs fresh refs, filters, driver and position proofs. Only
+  // channel-level accounting, pacing and completed decisions survive the reload.
+  const label = PLATFORMS[ctx.channel.platform].label + (sourcingMode(ctx.job) === 'recommend' ? '推荐页' : '搜索页')
+  const pacer = new SourcingPacer(ctx.channel.platform, ctx.quota)
+  const rejected = new Set<string>(), scanned = new Set<string>()
+  const deadline = Date.now() + Math.max(60 * 60 * 1000, ctx.quota * 4 * 60 * 1000)
+  const start = (tabId?: number) => createAttempt(ctx, pacer, rejected, scanned, deadline, tabId)
+  let attempt = await start()
+  return {
+    complete: () => attempt.complete(),
+    failureDetail: () => attempt.failureDetail(),
+    finish: () => attempt.finish(),
+    run: async () => {
+      for (let retry = 0; ; retry++) {
+        let result: BrowserAgentResult | undefined, failure: unknown
+        try { result = await attempt.run() } catch (error) { failure = error }
+        ctx.signal.throwIfAborted()
+        const reason = failure ?? (attempt.stopReason() || result?.message)
+        if (!attempt.complete() && recoverableSourcingPageFailure(reason)) {
+          if (ctx.channel.platform === 'boss' && isPageBridgeUnavailable(reason) && sourcingMode(ctx.job) === 'recommend') {
+            const detail = 'BOSS 推荐列表通信中断，未自动刷新。请检查薪招扩展和推荐页后重试，已有结果已保留'
+            ctx.channel.status = 'stopped'
+            ctx.channel.detail = detail
+            await ctx.progress(ctx.job, 'searching', detail)
+            return { status: 'stopped' as const, message: detail, turns: result?.turns ?? 0, modelMs: result?.modelMs ?? 0, toolMs: result?.toolMs ?? 0 }
+          }
+          if (retry === 0 && Date.now() < deadline) {
+            const tabId = await attempt.reload()
+            if (tabId !== undefined) {
+              attempt = await start(tabId)
+              continue
+            }
+          } else if (retry > 0) {
+            const detail = isPageBridgeUnavailable(reason)
+              ? `浏览器扩展与${PLATFORMS[ctx.channel.platform].label}页面通信中断，自动重试后仍无法恢复，请确认扩展已启用并刷新页面后重试。已有结果已保留`
+              : `自动刷新并重试后仍无法继续，请检查${label}和当前职位。已有结果已保留`
+            ctx.channel.status = 'stopped'
+            ctx.channel.detail = detail
+            await ctx.progress(ctx.job, 'searching', detail)
+            return { status: 'stopped' as const, message: detail, turns: result?.turns ?? 0, modelMs: result?.modelMs ?? 0, toolMs: result?.toolMs ?? 0 }
+          }
+        }
+        attempt.publishStop()
+        if (!result) throw failure
+        return result
+      }
+    },
+  }
+}
+
+async function createAttempt(ctx: SessionOptions, pacer: SourcingPacer, rejected: Set<string>, scanned: Set<string>, deadline: number, retryTab?: number) {
+  const { job, channel, quota, before, previous, agent } = ctx
+  let stopReason = ''
+  const pause = new AbortController()
+  const signal = AbortSignal.any([ctx.signal, pause.signal])
+  const checkPage = (page: unknown) => {
+    try { assertPlatformPageLogin(page, channel.platform) }
+    catch (error) {
+      if (isPlatformRiskControl(error) || isPlatformLoginRequired(error)) pause.abort(error)
+      throw error
+    }
+  }
   const saveReview = screeningWriter(ctx.store, job)
   const minimumScore = sourcingMinimumScore(job), totalTarget = sourcingTotalTarget(job)
   const qualifiedCount = () => sourcingQualifiedCount(job)
@@ -82,8 +146,25 @@ export async function createSourcingSession(ctx: SessionOptions) {
     observationFormat: platform.observationFormat ?? 'semantic', observationViewportOnly: true, logger: ctx.logger,
     allow: info => !/acquire_file|capture_content|close_tab|network/i.test(info._meta?.browserAgent?.capability ?? info.name) })
   const searchEvidence = platform.createSearchEvidence(broker)
-  const pacer = new SourcingPacer(channel.platform, quota)
   const greeter = new SourcingGreeting(ctx.store, job, broker, channel.platform, () => ctx.save(job), (phase, message) => ctx.progress(job, phase, message), ctx.greetingPolicy, pacer)
+  const skipGreeting = async (candidateKey: string, error: unknown) => {
+    signal.throwIfAborted()
+    if (isPlatformLoginRequired(error) || isPlatformRiskControl(error) || isSourcingSafetyLimit(error)) return false
+    const code = browserFailureCode(error)
+    const cardFailure = error instanceof SourcingHandoff && ['boss_greeting_card_changed', 'boss_greeting_owner_missing',
+      'greeting_card_ambiguous', 'greeting_target_missing'].includes(error.reason)
+    const identityFailure = ['CANDIDATE_EVIDENCE_INVALID', 'CANDIDATE_IDENTITY_QUOTE_INVALID', 'CANDIDATE_EVIDENCE_UNREADABLE',
+      'CANDIDATE_PROFILE_EVIDENCE_INVALID', 'CANDIDATE_PROFILE_URL_INVALID'].includes(code ?? '')
+    const controlFailure = ['ELEMENT_NOT_FOUND', 'ELEMENT_NOT_IN_VIEWPORT', 'ELEMENT_OCCLUDED', 'ELEMENT_HIDDEN', 'ELEMENT_DISABLED',
+      'TASK_GREETING_CONTROL_REQUIRED'].includes(code ?? '')
+    if (!cardFailure && !identityFailure && !controlFailure) return false
+    const reason = cardFailure ? '无法唯一定位原候选人卡片' : identityFailure ? '候选人身份核验未通过' : '打招呼按钮不可用'
+    if (!await greeter.skipUnsent(candidateKey, reason)) return false
+    phase = 'reading'
+    lastIssue = ''
+    diagnose('warn', 'greeting_skipped', { candidateKey, reason: error instanceof SourcingHandoff ? error.reason : code, inputDispatched: false })
+    return true
+  }
   const readVisual = visualResumeReader(broker, ctx.call, agent, message => ctx.progress(job, 'reading', pending ? `候选人[${pending.name}]：${message}` : message))
   const selectedCandidate = () => {
     if (pending) return { candidateKey: pending.key, name: pending.name, platformIdentity: pending.platformIdentity,
@@ -93,7 +174,6 @@ export async function createSourcingSession(ctx: SessionOptions) {
     if (saved) return { candidateKey: saved.key, name: saved.name, platformIdentity: saved.platformIdentity,
       resumeCharacters: saved.resumeText.length, stage: 'greeting' as const }
   }
-  const rejected = new Set<string>()
   const duplicateAttempts = new Map<string, number>()
   const observedCardIdentities = new Map<string, PlatformCandidateIdentity>()
   let observedDetailIdentity: PlatformCandidateIdentity | undefined
@@ -101,7 +181,9 @@ export async function createSourcingSession(ctx: SessionOptions) {
     const page = call.args.tabId ? (() => { try { return broker.getPage(call.args.tabId, call.args.snapshotId) } catch { return undefined } })() : undefined
     let validationStage = 'navigation_policy'
     try {
-      assertPlatformPageLogin(page ?? broker.currentPage(), channel.platform)
+      signal.throwIfAborted()
+      checkPage(page ?? broker.currentPage())
+      if (!call.readOnly && call.name !== 'browser_scroll') await pacer.waitForDetail(call.signal)
       if (recommendation) assertRecommendationNavigation(call, page, entryUrl, entryAliases)
       if (greeter.allows(call)) return
       const searchControl = page && call.args.ref ? searchEvidence.control(page, String(call.args.ref)) : undefined
@@ -123,6 +205,9 @@ export async function createSourcingSession(ctx: SessionOptions) {
         // labels and dropdown surfaces are left to the browser's real hit-test.
         const candidateEntry = target.href && /\/(?:resume|geek|candidate|talent|profile)(?:\/|\?|$)/i.test(target.href)
           || /^(?:查看|打开)(?:在线)?(?:简历|候选人|人选)(?:详情)?$/.test(normalized(target.name))
+        if (channel.platform === 'job51' && call.name === 'browser_click' && pending && isSourcingDocument(page.url, entryUrl, entryAliases)) {
+          throw new Error('BACKGROUND_DETAIL_REQUIRED: 前程无忧简历仅允许后台打开，无法定位时请跳过当前候选人')
+        }
         if (candidateEntry && !selectedCandidate) throw new Error('SOURCING_PREFLIGHT_REQUIRED: 先完成当前候选人的列表初筛，再打开简历详情')
         if (candidateEntry && selectedCandidate) {
           validationStage = 'candidate_ownership'
@@ -161,10 +246,15 @@ export async function createSourcingSession(ctx: SessionOptions) {
     const result = await positionRoute.dispatch(call, page, () => searchTracker.dispatch(call, page, dispatch, () => {
       try { return broker.getPage(call.args.tabId) } catch { return undefined }
     }), page && call.args.ref ? searchEvidence.control(page, String(call.args.ref))?.kind === 'position' : false)
-    if (call.purpose !== 'business_write') {
-      assertPlatformPageLogin(result?.output ?? result, channel.platform)
-      assertPlatformPageLogin(result?.snapshot ?? result?.output?.snapshot, channel.platform)
-      assertPlatformPageLogin(broker.currentPage(), channel.platform)
+    checkPage(result?.output ?? result)
+    checkPage(result?.snapshot ?? result?.output?.snapshot)
+    const current = broker.currentPage()
+    checkPage(current)
+    // Recovery can abandon a visible resume before the first read tool runs.
+    const selected = pending
+    if (selected && !selected.detailSeen && current?.dialogs?.some((dialog: any) =>
+      /简历详情|工作经历|工作经验|项目经历|项目经验/.test(dialog?.text ?? '') && normalized(dialog.text).includes(normalized(selected.name)))) {
+      pacer.beginDetail()
     }
     try { positionSelectorSeen ||= hasSourcingPositionSelector(broker.getPage(call.args.tabId)) } catch { /* list_tabs has no page */ }
     return result
@@ -192,6 +282,9 @@ export async function createSourcingSession(ctx: SessionOptions) {
       let correction: unknown
       const selected = pending ?? job.candidates.find(row => row.key === greeter.awaiting)
       const code = browserFailureCode(error)
+      if (name === 'sourcing_greet_candidate' && typeof args.candidateKey === 'string' && await skipGreeting(args.candidateKey, error)) {
+        return { skipped: true, next: '当前候选人已保留，未发送招呼。返回列表继续筛选，禁止重试该人。' }
+      }
       if (selected && (name === 'sourcing_select_candidate' && code === 'TASK_RESULT_REQUIRED'
         || ['sourcing_read_resume', 'sourcing_record_candidate', 'sourcing_greet_candidate'].includes(name)
         && ['SNAPSHOT_EXPIRED', 'PAGE_CHANGED', 'ELEMENT_NOT_FOUND', 'CANDIDATE_EVIDENCE_INVALID', 'CANDIDATE_EVIDENCE_UNREADABLE'].includes(code ?? ''))) {
@@ -221,6 +314,7 @@ export async function createSourcingSession(ctx: SessionOptions) {
         note: '原文已由宿主保存和独立评估；继续处理同一候选人，只提供当前身份及简历引用，不必复制原文或重做评分。' } : {}) }
     },
     execute: async (args, toolSignal) => {
+      signal.throwIfAborted()
       toolSignal.throwIfAborted()
       if (name === 'sourcing_select_candidate') previewEvidence = undefined
       try { const result = await execute(schema.parse(args), toolSignal); lastIssue = ''; return result }
@@ -229,7 +323,8 @@ export async function createSourcingSession(ctx: SessionOptions) {
         lastIssue = message
         ctx.logger?.write('warn', 'sourcing.validation_failed', { phase, tool: name,
           errorReason: browserFailureReason(error),
-          errorCode: /\b[A-Z][A-Z0-9_]{3,}\b/.exec(message)?.[0] ?? 'SOURCING_ARGUMENT_INVALID' })
+          errorCode: /\b[A-Z][A-Z0-9_]{3,}\b/.exec(message)?.[0] ?? 'SOURCING_ARGUMENT_INVALID',
+          errorMessage: message.slice(0, 300) })
         if (name === 'sourcing_select_candidate' || name === 'sourcing_record_candidate') {
           try { diagnose('warn', 'assessment_rejected', { tool: name, errorCode: browserFailureCode(error), candidateKey: pending?.key,
             tabId: args.tabId, snapshotId: args.snapshotId,
@@ -287,8 +382,11 @@ export async function createSourcingSession(ctx: SessionOptions) {
     if (!pending) throw new Error('先选择当前候选人')
     const selected = pending
     const page = broker.getPage(input.tabId, input.snapshotId)
+    checkPage(page)
+    if (!selected.detailSeen) pacer.beginDetail()
     const platformCapture = await platform.readResume?.({ broker, page, candidate: selected, input, signal: toolSignal, readVisual })
     if (platformCapture) {
+      if (platformCapture.truncated) throw new Error('RESUME_TEXT_INCOMPLETE: 简历正文被截断，未进行评分')
       if (normalized(selected.listText).includes(normalized(platformCapture.resumeText))) throw new Error('SOURCING_RESUME_DETAIL_REQUIRED: 详情正文仍是列表摘要')
       selected.parts = mergeSourcingResumeParts([...selected.parts, platformCapture.resumeText])
       selected.detailSeen = true
@@ -308,13 +406,35 @@ export async function createSourcingSession(ctx: SessionOptions) {
       throw error
     }
     toolSignal.throwIfAborted()
-    selected.parts = mergeSourcingResumeParts([...selected.parts, ...parts])
-    const merged = selected.parts.join('\n')
-    if (merged.length > 60000) selected.parts = [merged.slice(0, 60000)]
+    const dialog = sourcingResumeDialog(page, input.identityRef)
+    // The bridge caps dialog summaries at 4000 UTF-16 units. Its scoped
+    // snapshot returns the actual element text separately from that summary.
+    if (dialog?.text.length === 4000) {
+      const snapshot = broker.tools.find(tool => tool.name === 'browser_snapshot')!
+      if (!(snapshot.inputSchema.properties as any)?.within) throw new Error('RESUME_TEXT_INCOMPLETE: 当前浏览器网关不支持长简历补读，请更新网关')
+      await snapshot.execute({ tabId: page.tabId, format: 'dom', includeText: true, viewportOnly: false,
+        within: { snapshotId: page.snapshotId, ref: dialog.ref } }, toolSignal)
+      const scoped = broker.getPage(page.tabId)
+      checkPage(scoped)
+      const body = scoped.text
+      if (scoped.scope?.ref !== dialog.ref || scoped.documentId !== page.documentId || scoped.url !== page.url
+        || (scoped.frameId ?? 0) !== (page.frameId ?? 0) || typeof body !== 'string'
+        || scoped.scope.textLength !== body.length || body.length >= 30000
+        || !body.trimStart().startsWith(dialog.text) || !normalized(body).includes(normalized(selected.name))) {
+        throw new Error('RESUME_TEXT_INCOMPLETE: 无法确认长简历正文完整且属于当前候选人，未进行评分')
+      }
+      parts = [body.trim()]
+      diagnose('info', 'resume_scope_verified', { candidateKey: selected.key, dialogCharacters: dialog.text.length,
+        capturedCharacters: parts[0]!.length })
+    }
+    const combined = mergeSourcingResumeParts([...selected.parts, ...parts])
+    const merged = combined.join('\n')
+    if (merged.length > 30000) throw new Error('RESUME_TEXT_INCOMPLETE: 简历超过评分容量，未进行评分')
+    selected.parts = combined
     selected.detailSeen ||= /(?:工作经历|工作经验|工作履历|项目经历|项目经验)[\s\S]{12,}/.test(merged)
       && !normalized(selected.listText).includes(normalized(merged))
-    return { page, resumeText: merged.slice(0, 30000), truncated: merged.length > 30000,
-      foregroundSource: sourcingResumeDialog(page, input.identityRef)?.text, evidence: undefined }
+    return { page, resumeText: merged, truncated: false,
+      foregroundSource: dialog?.text, evidence: undefined }
   }
   const readCard = async (input: Pick<z.infer<typeof selectionSpec>, 'tabId' | 'snapshotId' | 'ref' | 'name' | 'evidenceRefs' | 'profileRef'>, toolSignal: AbortSignal) => {
     const page = broker.getPage(input.tabId, input.snapshotId)
@@ -377,7 +497,9 @@ export async function createSourcingSession(ctx: SessionOptions) {
     const sourceTab = cardFeeds.get(`${input.snapshotId}:${input.ref}`)
     await saveReview({ sourceTab, key, name: input.name, platform: channel.platform, listAssessments: input.listAssessments,
       outcome: preview.qualified ? 'pending' : preview.mismatch ? 'list_mismatch' : 'list_unknown' })
-    job.scanned = (job.scanned ?? 0) + 1
+    channel.screeningStarted = true
+    if (!scanned.has(key)) job.scanned = (job.scanned ?? 0) + 1
+    scanned.add(key)
     if (!preview.qualified) {
       job.listRejectedCount = (job.listRejectedCount ?? 0) + 1
       rejected.add(key)
@@ -397,6 +519,7 @@ export async function createSourcingSession(ctx: SessionOptions) {
     if (!pending || !job.requirements) throw new Error('先选择当前候选人')
     if (qualifiedCount() >= totalTarget || qualifiedCount() - before >= quota) throw new Error('TASK_LIMIT_REACHED: 本渠道或本轮已达到人数上限')
     const capture = captured ?? await collectResume(input, toolSignal)
+    await pacer.waitForDetail(toolSignal, message => ctx.progress(job, phase, message))
     const { page, resumeText, truncated, foregroundSource } = capture
     const resolvedName = input.candidateName && normalized(resumeText).includes(normalized(input.candidateName))
       ? normalized(input.candidateName)
@@ -444,6 +567,23 @@ export async function createSourcingSession(ctx: SessionOptions) {
     const candidateKey = pending.key
     const platformIdentity = pending.platformIdentity ?? observedDetailIdentity ?? platform.detailCandidateIdentity?.(page)
     observedDetailIdentity = undefined
+    // A re-rendered card may have a new text key. Never turn a skipped
+    // greeting into another attempt by saving the same verified resume twice.
+    const duplicate = job.candidates.find(row => row.platform === channel.platform && (
+      platformIdentity && row.platformIdentity
+        ? platformIdentityKey(channel.platform, platformIdentity) === platformIdentityKey(channel.platform, row.platformIdentity)
+        : row.name === resolvedName && !truncated && !row.resumeTruncated && row.resumeText === resumeText
+          && job.greetings?.some(g => g.platform === channel.platform && g.candidateKey === row.key && g.stage === 'skipped')
+    ))
+    if (duplicate) {
+      rejected.add(candidateKey)
+      pending = undefined
+      await saveReview.clearPending(channel.platform, candidateKey)
+      phase = 'reading'
+      await ctx.progress(job, 'reading', `${candidateLabel}已保存，跳过重复简历和招呼`)
+      return { skipped: true, qualified: false }
+    }
+    const identitySource = platformIdentity?.source ?? (pending.profileUrl ? 'url' : 'text')
     job.candidates.push({ sourceTab: pending.sourceTab, name: resolvedName, key: pending.key, ...(pending.identityAliases.length ? { identityAliases: pending.identityAliases } : {}), profileUrl: pending.profileUrl, platformIdentity, platform: channel.platform, sourceUrl: safePageUrl(page.url), collectedAt: now(), scope, resumeTruncated: truncated,
       fields: input.fields, listProfile: candidateListProfile(resumeText, pending.listText, channel.platform), resumeText, ...(capture.evidence ? { resumeEvidence: capture.evidence } : {}), listAssessments: pending.listAssessments, assessments: input.assessments, filterAssessments: input.filterAssessments, analysis: input.analysis, ...assessment })
     channel.candidateCount = qualifiedCount() - before
@@ -452,7 +592,7 @@ export async function createSourcingSession(ctx: SessionOptions) {
     previous.add(pending.key); pending = undefined
     phase = 'reading'
     await ctx.progress(job, 'reading', `${PLATFORMS[channel.platform].label}已保存 ${channel.candidateCount}/${quota} 位达标人选 · ${candidateLabel}`)
-    diagnose('info', 'candidate_recorded', { candidateKey, scope, score: assessment.score, coverage: assessment.coverage,
+    diagnose('info', 'candidate_recorded', { candidateKey, identitySource, scope, score: assessment.score, coverage: assessment.coverage,
       capturedCharacters: resumeText.length, candidateCount: job.candidates.length, saved: true })
     return status()
   }
@@ -462,7 +602,13 @@ export async function createSourcingSession(ctx: SessionOptions) {
       throw new Error('SOURCING_RESUME_DETAIL_REQUIRED: 尚未取得超出列表摘要的工作或项目经历；请继续读取当前简历详情，无法读取时跳过，不能按完成采集保存')
     }
   }
-  const tools: BrowserAgentTool[] = [...broker.tools,
+  // Keep back/forward available, but only the coordinator can refresh at startup or during recovery.
+  const tools: BrowserAgentTool[] = [...broker.tools.map(tool => tool.name !== 'browser_history' ? tool : {
+    ...tool, execute: async (args: Record<string, unknown>, toolSignal: AbortSignal) => {
+      if (args.action === 'reload') throw new Error('SOURCING_RELOAD_MANAGED: 页面刷新由宿主自动处理')
+      return tool.execute(args, toolSignal)
+    },
+  }),
     hook('sourcing_inspect_search', `${recommendation ? '只读核对推荐页当前招聘职位和已生效的筛选，不要求搜索按钮。' : '只读核对当前顶部招聘职位、筛选行的真实选中状态与活动搜索按钮。'}先调用本工具；已正确选择的条件不要重复点击。DOM页会返回新语义快照，请使用返回的新引用。`, z.object(pageSpec).strict(), async (input, toolSignal) => {
       let page = broker.getPage(input.tabId, input.snapshotId)
       let observation: unknown
@@ -473,7 +619,7 @@ export async function createSourcingSession(ctx: SessionOptions) {
       await searchEvidence.scan(page, platformPositions?.map(row => row.name) ?? [job.jobName || ''], job.searchFilters ?? {}, toolSignal)
       return { ...searchEvidence.summary(page, job.searchFilters), ...(observation ? { observation } : {}) }
     }),
-    hook('sourcing_define_requirements', '按recruitment-matching技能提炼V4分层匹配标准（core和bonus逐项提供guide.full、half、zero）、补充要求覆盖关系及搜索关键词。已有标准不可修改。', rubricRequirementsSpec, async input => {
+    hook('sourcing_define_requirements', '按recruitment-matching技能提炼V5分层匹配标准（core和bonus逐项提供guide.full、half、zero）、补充要求覆盖关系及搜索关键词。已有标准不可修改。', rubricRequirementsSpec, async input => {
       if (job.requirements?.listCriteria) return job.requirements
       job.requirements = await defineRubric(ctx.store, job, input)
       phase = 'searching'
@@ -509,9 +655,10 @@ export async function createSourcingSession(ctx: SessionOptions) {
     hook('sourcing_confirm_search', recommendation ? '关闭筛选面板后以mode=position核验当前招聘职位；filters仅提供可证实已应用的页面条件，可留空。所有城市/经验/学历要求仍由宿主按候选人原文逐项核验，不需要关键词搜索。' : '读取候选人前统一核验：有职位选择器用mode=position引用当前选中职位，否则mode=keyword引用已提交搜索框；filters必须逐项提供城市/经验/学历已生效证据。', sourcingSearchConfirmationSpec, confirmSearch),
     hook('sourcing_select_candidate', '从已搜索列表建立当前候选身份；duplicate为true时跳过，不重复读。', selectionSpec, selectCandidate),
     hook('sourcing_skip_candidate', '放弃当前已初筛但无法可靠读取的人选，丢弃未保存片段并允许继续选人。不是保存成功，不计入达标人数；不能撤销已发出或待核对的招呼。',
-      z.object({ reason: z.string().trim().min(1).max(300), assessmentTimeout: z.boolean().optional(), assessmentFailed: z.boolean().optional(), listQuickReject: z.boolean().optional() }).strict(), async ({ reason, assessmentTimeout, assessmentFailed, listQuickReject }) => {
+      z.object({ reason: z.string().trim().min(1).max(300), assessmentTimeout: z.boolean().optional(), assessmentFailed: z.boolean().optional(), listQuickReject: z.boolean().optional() }).strict(), async ({ reason, assessmentTimeout, assessmentFailed, listQuickReject }, toolSignal) => {
         if (greeter.awaiting) throw new Error('TASK_RESULT_REQUIRED: 当前招呼尚未完成或待核对，不能通过跳过解除保护')
         if (!pending) return { skipped: false, next: '当前没有待处理人选，无需skip；只选择当前可见且未处理的新人，或滚动候选列表继续。' }
+        await pacer.waitForDetail(toolSignal, message => ctx.progress(job, phase, message))
         const key = pending.key, name = pending.name, discardedCharacters = pending.parts.join('\n').length
         await saveReview({ sourceTab: pending.sourceTab, key, name, platform: channel.platform, outcome: listQuickReject ? 'list_mismatch' : assessmentTimeout ? 'assessment_timeout' : assessmentFailed ? 'assessment_failed' : 'unreadable', note: safeError(reason), listAssessments: pending.listAssessments })
         rejected.add(key); pending = undefined; previewEvidence = undefined; lastIssue = ''; phase = 'reading'
@@ -554,6 +701,11 @@ export async function createSourcingSession(ctx: SessionOptions) {
         verifySourcingExhaustion(page, input.exhaustion)
         diagnose('info', 'channel_exhausted', { channelCount: qualifiedCount() - before, channelLimit: quota, tabId: input.exhaustion.tabId, snapshotId: input.exhaustion.snapshotId, ref: input.exhaustion.ref })
       }
+      if (input.status === 'stopped') {
+        stopReason = input.reason
+        done = true
+        return status()
+      }
       done = true; channel.status = input.status; channel.detail = safeError(input.status === 'completed' && qualifiedCount() - before < quota ? `已找到 ${qualifiedCount() - before}/${quota} 人，${recommendation ? '人才推荐已无更多结果，本渠道结束，未转人才搜索' : '平台已无更多结果'}；${input.reason}` : input.reason); await ctx.save(job); return status()
     }),
   ]
@@ -590,7 +742,7 @@ export async function createSourcingSession(ctx: SessionOptions) {
           const assessmentRunner: BrowserAgentRunner = options => evaluator({ ...options, reasoningMode: options.reasoningMode ?? (job.deepThinking ? 'deep' : 'fast') })
           const results = await evaluateSources(assessmentRunner, job.requirements, [{ sourceId: hash({ candidate: key, text: captured.resumeText }), name, text: captured.resumeText }],
             s, ctx.logger, 'detail', activeCandidateFilters(), undefined, cityFilterPolicy,
-            () => ctx.progress(job, 'evaluating', `候选人[${name}]评分超时，正在重试一次`))
+            () => ctx.progress(job, 'evaluating', `候选人[${name}]评分超时，正在重试一次`), minimumScore, { jobId: job.id, candidateKey: key }, false)
           row = results[0]
         } catch (error) {
           if (!(error instanceof AssessmentRetryFailed)) throw error
@@ -602,24 +754,123 @@ export async function createSourcingSession(ctx: SessionOptions) {
     return tool
   })
 
-  return {
-    run: async () => runSourcingWorkflow(platform, { broker, job, signal, pacer,
+  let lastRecoveryImageId: string | undefined
+  let entryTabId: number | undefined
+  const seedPage = async () => {
+    if (retryTab === undefined) {
+      const started = Date.now()
+      await ctx.progress(job, 'searching', `正在加载${PLATFORMS[channel.platform].label}${recommendation ? '推荐页' : '搜索页'}`)
+      // 51job only records list responses after monitoring starts.
+      const monitor = channel.platform === 'job51' ? async (tabId: number) => {
+        await ctx.call('browser_network_requests', { tabId, policy: { allowedOrigins: [...origins], riskLevel: 'read' } }, signal)
+          .catch(() => signal.throwIfAborted())
+      } : undefined
+      const seeds = await bootstrapSourcing(broker, entryUrl, recommendation, signal, entryAliases, channel.platform, monitor)
+      diagnose('info', 'entry_loaded', { durationMs: Date.now() - started, sourceMode })
+      const entry = broker.currentPage()
+      if (isSourcingDocument(entry?.url, entryUrl, entryAliases)) entryTabId = entry.tabId
+      positionSelectorSeen = hasSourcingPositionSelector(entry)
+      return seeds
+    }
+    const snapshot = broker.tools.find(tool => tool.name === 'browser_snapshot')!
+    const args = { tabId: retryTab }
+    const value = await snapshot.execute(args, signal)
+    const ready = await waitForSourcingEntry(broker, retryTab, entryUrl, recommendation, signal, entryAliases, channel.platform)
+    const page = broker.getPage(retryTab)
+    checkPage(page)
+    if (!isSourcingDocument(page.url, entryUrl, entryAliases)) throw new Error('SEARCH_CONDITIONS_UNVERIFIED: 刷新后寻聘入口发生变化')
+    return [ready ?? { name: snapshot.name, args, value }]
+  }
+  const runWorkflow = async () => runSourcingWorkflow(platform, { broker, job, signal, pacer,
+      capturePageImage: async (page, captureSignal) => {
+        const timeout = AbortSignal.timeout(3000)
+        const combined = AbortSignal.any([signal, ...(captureSignal ? [captureSignal] : []), timeout])
+        try {
+          const policy = { allowedOrigins: [...origins], riskLevel: 'read' }
+          const makeBase = (frameId?: number) => ({
+            tabId: page.tabId, ...(frameId ? { frameId } : {}),
+            format: 'image',
+            ...(lastRecoveryImageId ? { replaceImageId: lastRecoveryImageId } : {}),
+            policy,
+          })
+          const current = (() => {
+            try { return broker.getPage(page.tabId) } catch { return broker.currentPage() }
+          })()
+          const fitsViewport = (item: any, viewport: any) => {
+            const b = item?.bounds
+            if (!b || !viewport) return false
+            return b.x >= -2 && b.y >= -2 && b.width >= 120 && b.height >= 120
+              && b.x + b.width <= viewport.width + 2 && b.y + b.height <= viewport.height + 2
+          }
+          // Every browser_capture_content call must satisfy SELECTOR_XOR_REF (never omit both).
+          const attempts: Record<string, unknown>[] = []
+          const currentMatchesFrame = current?.tabId === page.tabId && (current.frameId ?? 0) === (page.frameId ?? 0)
+            && current.snapshotId && current.documentId
+          if (currentMatchesFrame) {
+            const dialogRef = current.dialogs?.[0]?.ref
+            const dialogItem = dialogRef ? current.items?.find((item: any) => item.ref === dialogRef) : undefined
+            if (dialogRef && (!dialogItem?.bounds || fitsViewport(dialogItem, current.viewport))) {
+              attempts.push({ ...makeBase(page.frameId), snapshotId: current.snapshotId, documentId: current.documentId, ref: dialogRef })
+            }
+          }
+          // When obstructed inside an iframe, the outer top shell (frameId=0) is typically viewport-sized
+          // and visually shows both the outer popup/mask and the inner iframe.
+          if (page.frameId) {
+            attempts.push({ ...makeBase(0), selector: 'body' })
+          }
+          attempts.push({ ...makeBase(page.frameId), selector: 'body' })
+          if (currentMatchesFrame && current.viewport && Array.isArray(current.items)) {
+            const fitted = current.items
+              .filter((item: any) => item.ref && fitsViewport(item, current.viewport))
+              .sort((a: any, b: any) => (b.bounds.width * b.bounds.height) - (a.bounds.width * a.bounds.height))[0]
+            if (fitted && !attempts.some(a => a.ref === fitted.ref)) {
+              attempts.push({ ...makeBase(page.frameId), snapshotId: current.snapshotId, documentId: current.documentId, ref: fitted.ref })
+            }
+          }
+          let captured: any
+          for (const args of attempts) {
+            try {
+              captured = await ctx.call('browser_capture_content', args, combined)
+              if (captured?.captureId && captured.mimeType === 'image/png') break
+            } catch (error) {
+              signal.throwIfAborted()
+              if (!/CAPTURE_REGION_CLIPPED|ELEMENT_NOT_FOUND|ELEMENT_NOT_IN_VIEWPORT/.test(String(error))) break
+            }
+          }
+          if (!captured?.captureId || captured.mimeType !== 'image/png') return undefined
+          const file = await readCapturedFile(captured.captureId, args => ctx.call('artifact_read', { ...args, policy }, combined), combined)
+          const data = new Uint8Array(await file.blob.arrayBuffer())
+          lastRecoveryImageId = captured.captureId
+          return data.byteLength ? { data, mediaType: 'image/png' as const, name: 'recovery-page.png' } : undefined
+        } catch {
+          signal.throwIfAborted()
+          return undefined
+        }
+      },
       openBackgroundTab: async (url: string) => {
         const opened: any = await ctx.call('browser_open_tab', { url, policy: { allowedOrigins: [...origins], riskLevel: 'browser_mutation' } }, signal)
+        checkPage(opened?.output ?? opened)
+        checkPage(opened?.snapshot ?? opened?.output?.snapshot)
         const tabId = Number(opened?.tabId ?? opened?.id)
         return Number.isInteger(tabId) && tabId > 0 ? tabId : undefined
       },
       closeTab: async (tabId: number) => {
+        signal.throwIfAborted()
+        await pacer.waitForDetail(signal)
         await ctx.call('browser_close_tab', { tabId, policy: { allowedOrigins: [...origins], riskLevel: 'browser_mutation' } }, signal)
       },
-      readNetworkJson: async (tabId: number, urlPattern: RegExp) => {
+      readNetworkJson: async (tabId: number, urlPattern: RegExp, fields?: string[]) => {
         const policy = { allowedOrigins: [...origins], riskLevel: 'read' }
         const listed: any = await ctx.call('browser_network_requests', { tabId, policy }, signal).catch(() => undefined)
         const rows = Array.isArray(listed?.requests) ? listed.requests : Array.isArray(listed?.items) ? listed.items : []
         const matches = rows.filter((r: any) => r?.status === 200 && r?.responseRef && /json/i.test(String(r.mimeType ?? '')) && urlPattern.test(String(r.url ?? '')))
         const results: { url: string; data: any }[] = []
         for (const row of matches.slice(-10)) {
-          const resp: any = await ctx.call('browser_network_response', { tabId, responseRef: row.responseRef, maxBytes: 1048576, policy }, signal).catch(() => undefined)
+          let resp: any = await ctx.call('browser_network_response', { tabId, responseRef: row.responseRef, ...(fields ? { fields, maxBytes: 2097152 } : { maxBytes: 1048576 }), policy }, signal).catch(() => undefined)
+          // 旧版扩展可能尚未支持 fields 或 2MB 上限，失败时自动降级为标准 1MB 读取。
+          if (resp?.data === undefined && fields) {
+            resp = await ctx.call('browser_network_response', { tabId, responseRef: row.responseRef, maxBytes: 1048576, policy }, signal).catch(() => undefined)
+          }
           if (resp?.data !== undefined) results.push({ url: String(row.url), data: resp.data })
         }
         return results
@@ -631,27 +882,82 @@ export async function createSourcingSession(ctx: SessionOptions) {
         const evidence = await readCard({ ...card, tabId: page.tabId, snapshotId: page.snapshotId }, previewSignal)
         return { text: evidence.evidenceText, duplicate: evidence.duplicate, candidateKey: evidence.key }
       },
+      onScreeningStart: () => { channel.screeningStarted = true },
       setAppliedUiFilters: fields => { appliedUiFilters = new Set(fields) },
       setCityFilterPolicy: policy => { cityFilterPolicy = policy },
+      skipGreeting,
       setDetailIdentity: identity => { observedDetailIdentity = identity },
       complete: () => done || !greeter.awaiting && qualifiedCount() - before >= quota,
       remaining: () => Math.max(0, quota - (qualifiedCount() - before)),
       progress: (message, stage) => ctx.progress(job, stage ?? 'reading', message),
       state: () => ({ searchReady, pending: pending?.name, needsGreeting: !!greeter.awaiting, candidateKey: greeter.awaiting ?? pending?.key, selectedCandidate: selectedCandidate() }),
-      captured: () => pending && ({ name: pending.name, text: pending.parts.join('\n').slice(0, 30000), scope: pending.detailSeen ? 'online' : 'summary' }),
+      captured: () => pending && ({ name: pending.name, text: pending.parts.join('\n'), scope: pending.detailSeen ? 'online' : 'summary' }),
     }, agent, { system: sourcingSystem(sourceMode) + `\n${recommendation ? platform.sourcingHints : platform.sourcingSearchHints ?? ''}`, goal: { task: recommendation ? '从人才推荐寻聘并评估职位匹配度' : '搜索人才并评估职位匹配度', platform: channel.platform,
       entryUrl, sourceMode,
       position: job.position && { id: job.position.id, name: job.position.name, city: job.position.city, department: job.position.department, description: job.position.description }, supplement: job.supplement, supplementParts: supplementParts(job.supplement), requirements: job.requirements, autoGreet: !!job.autoGreet, minimumScore, platformJobs: job.platformJobs?.[channel.platform],
       searchFilters: job.searchFilters, searchOrder: ['select_platform_position', 'apply_city_experience_education', 'confirm_search', 'read_and_score_candidates'], channelLimit: quota, totalLimit: totalTarget, limitScope: job.limitScope, previousCount: previous.size }, tools, signal,
-      initialToolResults: await bootstrapSourcing(broker, entryUrl, recommendation, signal, entryAliases, channel.platform), maxTurns: 24 + quota * 14, maxDurationMs: Math.max(60 * 60 * 1000, quota * 4 * 60 * 1000),
-      modelPurpose: 'navigation', maxOutputTokens: 4096,
+      initialToolResults: await seedPage(), maxTurns: 24 + quota * 14, maxDurationMs: Math.max(1, deadline - Date.now()),
+      modelPurpose: 'navigation', maxOutputTokens: 8192,
       slowModelThresholdMs: 0,
       onSlowModel: info => info.reason === 'max-tokens-retry' ? ctx.progress(job, phase, 'AI 输出超出长度限制，正在重试一次') : undefined,
       logger: ctx.logger, isComplete: () => done || !greeter.awaiting && qualifiedCount() - before >= quota,
       isFatal: error => isPlatformLoginRequired(error) || isPlatformRiskControl(error) || isSourcingSafetyLimit(error) || /OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE/.test(String(error)),
       // Only host-verified milestones enter the persisted progress feed; rejected list identities stay transient.
-      onProgress: async () => { signal.throwIfAborted() } }),
-    complete: () => done || !greeter.awaiting && qualifiedCount() - before >= quota,
+      onProgress: async () => { signal.throwIfAborted() } })
+  return {
+    stopReason: () => stopReason,
+    publishStop: () => {
+      if (stopReason) { channel.status = 'stopped'; channel.detail = safeError(stopReason) }
+    },
+    reload: async () => {
+      signal.throwIfAborted()
+      const page = broker.currentPage()
+      const history = broker.tools.find(tool => tool.name === 'browser_history')
+      const list = broker.tools.find(tool => tool.name === 'browser_list_tabs')
+      const snapshot = broker.tools.find(tool => tool.name === 'browser_snapshot')
+      // A resume may be open in a separate tab. Only refresh the list used
+      // to verify the search, never a detail tab or another matching window.
+      const tabId: number | undefined = preparedSearch?.tabId ?? entryTabId ?? page?.tabId
+      if (!history || !list || !snapshot || !tabId
+        || job.greetings?.some(row => row.stage === 'unknown' || row.stage === 'sending' && row.attemptedAt)) return
+      checkPage(page)
+      await pacer.waitForDetail(signal)
+      const listed: any = await list.execute({}, signal)
+      const tabs = Array.isArray(listed) ? listed : listed?.tabs ?? []
+      const tab = tabs.find((t: any) => (t.tabId ?? t.id) === tabId)
+      if (!isSourcingDocument(tab?.url, entryUrl)) return
+      // A verification dialog can appear while the navigation model is thinking.
+      const supportsFrame = !!(snapshot.inputSchema.properties as any)?.frameId
+      if (page?.tabId && page.tabId !== tabId && tabs.some((t: any) => (t.tabId ?? t.id) === page.tabId)) {
+        await snapshot.execute({ tabId: page.tabId }, signal)
+        checkPage(broker.getPage(page.tabId))
+      }
+      await snapshot.execute({ tabId, ...(supportsFrame ? { frameId: 0 } : {}) }, signal)
+      const current = broker.getPage(tabId)
+      checkPage(current)
+      if (!isSourcingDocument(current.url, entryUrl, entryAliases) || Date.now() >= deadline) return
+      if (greeter.awaiting && !await greeter.skipUnsent(greeter.awaiting, '页面异常，无法核验招呼')) return
+      if (qualifiedCount() - before >= quota) { stopReason = ''; return }
+      if (pending) {
+        const abandonedKey = pending.key
+        pending = undefined
+        await saveReview.clearPending(channel.platform, abandonedKey)
+      }
+      diagnose('warn', 'page_reload_started', { tabId, saved: qualifiedCount() - before, quota })
+      await ctx.progress(job, 'searching', `${PLATFORMS[channel.platform].label}${recommendation ? '推荐页' : '搜索页'}暂时无法继续，正在自动刷新并重试（1/1），已保留 ${qualifiedCount() - before} 位达标人选`)
+      signal.throwIfAborted()
+      await history.execute({ tabId, action: 'reload', purpose: 'navigation' }, signal)
+      signal.throwIfAborted()
+      await ctx.progress(job, 'searching', `${PLATFORMS[channel.platform].label}页面已刷新，正在重新核对职位和筛选条件，继续本轮寻聘`)
+      return tabId
+    },
+    run: async () => {
+      try { return await runWorkflow() } finally {
+        // Preserve the original challenge even if a driver wraps it as a failed click.
+        pause.signal.throwIfAborted()
+      }
+    },
+    complete: () => (done && !stopReason) || (!greeter.awaiting && qualifiedCount() - before >= quota),
     failureDetail: () => `停止环节：${({ preparing: '提炼职位要求', searching: recommendation ? '核对推荐职位和筛选' : '提交和核对搜索', reading: '定位或读取候选人', evaluating: '匹配分析与保存', greeting: '核验职位并打招呼' })[phase]}${lastIssue ? `；最近问题：${lastIssue}` : ''}`,
     finish: () => diagnose('info', 'channel_finished', { status: channel.status, aborted: signal.aborted, scanned: job.scanned ?? 0, skippedLowScore: job.skippedLowScore ?? 0,
       candidateCount: job.candidates.length, channelCount: qualifiedCount() - before, channelLimit: quota, candidatePending: !!pending, candidateKey: pending?.key,

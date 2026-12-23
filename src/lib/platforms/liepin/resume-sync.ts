@@ -1,3 +1,4 @@
+import { LiveList, readUnique } from '../../live-list.js'
 import { setTimeout as delay } from 'node:timers/promises'
 import { randomInt } from 'node:crypto'
 import type { AgentBrowserTools, AgentBrowserCall } from '../../agent-browser-tools.js'
@@ -6,7 +7,7 @@ import { candidateContactKeys, saveCandidateContact } from '../../candidate-cont
 import { saveReceivedResume, type ReceivedResumeRecord } from '../../received-resume-store.js'
 import { safeError } from '../../task-error.js'
 import { liepinContacts, liepinConversation, liepinAttachmentAddress, liepinResumeResponses, type LiepinContact } from './received-resumes.js'
-import type { Store } from '../../store.js'
+import { hash, type Store } from '../../store.js'
 import type { SourcingCandidate } from '../../../shared/sourcing.js'
 import type { CommunicationSyncRow } from '../types.js'
 import { liepinDefinition } from './definition.js'
@@ -49,10 +50,12 @@ export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: S
   }
   const tabs = (await execute('browser_list_tabs', {})).tabs ?? []
   const existing = tabs.filter((t: any) => { try { return (PLATFORMS.liepin.origins as readonly string[]).includes(new URL(t.url).origin) } catch { return false } })
-  if (existing.length > 1 && existing.filter((t: any) => t.active).length !== 1) throw new Error('请切到需要同步的猎聘页面，避免使用错误账号的标签页')
-  let tab = existing.find((t: any) => t.active) ?? existing[0]
-  const matched = new Set<string>(), updated = new Set<string>(), visited = new Set<string>(), processedRows = new Set<string>(), incompleteReasons = new Set<string>()
-  let attachmentCount = 0, scanned = 0, failedContacts = 0, unavailableContacts = 0, unlinkedContacts = 0, incomplete = false, failure = ''
+  let tab = existing.find((t: any) => t.active)
+    ?? existing.find((t: any) => { try { return new URL(t.url).pathname === '/chat/im' } catch { return false } })
+    ?? existing.find((t: any) => !platformPageNeedsLogin(t))
+    ?? existing[0]
+  const matched = new Set<string>(), updated = new Set<string>(), processedRows = new Set<string>(), incompleteReasons = new Set<string>()
+  let newResumes = 0, changedRows = 0, attachmentCount = 0, scanned = 0, failedReads = 0, unavailableContacts = 0, unlinkedContacts = 0, incomplete = false, failure = ''
   const markIncomplete = (reason: string) => { incomplete = true; incompleteReasons.add(reason) }
   const snapshot = async () => { await execute('browser_snapshot', { tabId: tab.tabId, format: 'dom', viewportOnly: true }); const p = broker.currentPage(); assertPlatformPageLogin(p, 'liepin', '同步平台简历'); return p }
   const click = async (page: any, ref: string, capture = false) => {
@@ -64,6 +67,7 @@ export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: S
   const responses = async (path: string) => (await execute('browser_network_requests', { tabId: tab.tabId, urlPattern: path })).requests ?? []
   const beforeResponses = async (path: string) => new Set<string>((await responses(path)).map((r: any) => r.responseRef))
   const responseData = new Map<string, any>()
+  const batches = new LiveList<{ responseRef: string }>(r => r.responseRef)
   const readResponse = async (path: string, before: Set<string>, matches?: (data: any) => boolean, allowCached = true) => {
     const until = Date.now() + 8000
     do {
@@ -79,19 +83,29 @@ export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: S
         if (!responseData.has(row.responseRef)) responseData.set(row.responseRef,
           (await execute('browser_network_response', { tabId: tab.tabId, responseRef: row.responseRef, maxBytes: 1048576 })).data)
         const data = responseData.get(row.responseRef)
-        if (!matches || matches(data)) return data
+        if (!matches || matches(data)) {
+          // Exclude responses from earlier filters from subsequent incremental reads.
+          if (path === liepinResumeResponses.contacts) for (const entry of observed) {
+            if (entry.responseRef && (before.has(entry.responseRef) || entry.finished)) batches.done(entry)
+          }
+          return data
+        }
       }
       await delay(150, undefined, { signal })
     } while (Date.now() < until)
-    const label = path === liepinResumeResponses.messages ? '当前候选人的聊天记录' : path === liepinResumeResponses.attachment ? '当前附件的下载信息' : '有简历列表'
+    const label = path === liepinResumeResponses.attachment ? '当前附件的下载信息' : '有简历列表'
+    if (path === liepinResumeResponses.messages) throw new Error('PLATFORM_RESUME_RESPONSE_MISSING: 打开会话后等待了 8 秒，仍无法确认聊天记录属于当前候选人')
     throw new Error(`PLATFORM_RESUME_RESPONSE_MISSING: 未取得可核验的${label}`)
   }
+  const selectedNode = (node: any) => node?.attributes?.['aria-selected'] === 'true'
+    || node?.attributes?.['aria-current'] === 'true'
+    || statesOf(node).some(s => ['selected', 'checked', 'current'].includes(s))
+    || String(node?.attributes?.class ?? '').split(/\s+/).some(token => /(?:^|[-_])(?:checked|selected|active)$/.test(token))
   const selected = async (page: any, control: any) => {
-    if (statesOf(control).some(s => ['selected', 'checked', 'current'].includes(s))) return true
+    if (selectedNode(control)) return true
     await broker.inspectRefs(page, [control.ref], signal, true, true)
     const inspection = broker.getInspection(page, control.ref)
-    return [inspection?.element, ...(inspection?.ancestors ?? []).slice(0, 2)].some(n =>
-      String(n?.attributes?.class ?? '').split(/\s+/).some(token => token === 'ant-im-segmented-item-selected' || /(?:^|[-_])(?:checked|selected|active)$/.test(token)))
+    return [inspection?.element, ...(inspection?.ancestors ?? []).slice(0, 2)].some(selectedNode)
   }
   const settle = async () => {
     if (broker.tools.some(t => t.name === 'browser_wait')) await execute('browser_wait', {
@@ -219,7 +233,7 @@ export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: S
       const text = normalized(page.items.find((n: any) => n.ref === rowRef)?.name || r.context?.text || r.name)
       const bounds = row.bounds ?? r.bounds
       const rowKey = JSON.stringify([r.name, text, bounds])
-      if (!rows.has(rowRef)) rows.set(rowRef, { ...r, contactRowRef: rowRef, contactBounds: bounds, contactRowKey: rowKey })
+      if (!rows.has(rowRef)) rows.set(rowRef, { ...r, contactRowRef: rowRef, current: selectedNode(row) || selectedNode(r), contactBounds: bounds, contactRowKey: rowKey })
     }
     return [...rows.values()]
   }
@@ -257,45 +271,99 @@ export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: S
     await execute('browser_navigate', { tabId: tab.tabId, url: entry })
     const contactData = await receivedContacts()
     let page: any
-    const contacts = contactData.rows
-    scanned = contacts.length
-    for (const contact of contacts) for (const target of targets.filter(t => t.platformIdentity!.id === contact.resumeId)) {
-      const key = candidateContactKeys(target)[0]!
-      matched.add(key)
-      if (await saveCandidateContact(store, target, { greeted: false, resumeReceived: true, source: 'chat' })) updated.add(key)
+    const identity = (c: LiepinContact) => JSON.stringify([c.ownImId, c.userId, c.imId])
+    const revision = (c: LiepinContact) => hash([c.messageId ?? [c.receivedAt, c.payload], c.resumeId, c.revoked])
+    const work = new LiveList(identity, revision)
+    // Paginated responses supply identity evidence missing from the visible rows.
+    // Keep just the latest evidence per contact, never use its order for navigation.
+    const latest = new Map<string, LiepinContact & { requireFresh: boolean }>()
+    const merge = async (data: ReturnType<typeof liepinContacts>) => {
+      let changed = false
+      for (const contact of data.rows) {
+        const key = identity(contact), prior = latest.get(key)
+        if (prior && (revision(prior) === revision(contact) ||
+          (prior.receivedAt && contact.receivedAt && prior.receivedAt > contact.receivedAt))) continue
+        latest.set(key, { ...contact, requireFresh: !!prior })
+        changed = true
+        for (const target of targets.filter(t => t.platformIdentity!.id === contact.resumeId)) {
+          const targetKey = candidateContactKeys(target)[0]!
+          matched.add(targetKey)
+          if (await saveCandidateContact(store, target, { greeted: false, resumeReceived: true, source: 'chat' })) updated.add(targetKey)
+        }
+      }
+      scanned = latest.size
+      return changed
     }
-    if (contactData.hasMore) markIncomplete('平台会话列表还有后续记录，尚未全部读取')
-    const relevant = (c: LiepinContact) => targets.some(t => t.platformIdentity!.id === c.resumeId || normalized(t.name) === normalized(c.name))
-    let previous = ''
-    for (let screen = 0; screen < 20; screen++) {
+    await merge(contactData)
+    let hasMore = contactData.hasMore
+    const discover = async () => {
+      const path = liepinResumeResponses.contacts
+      const fresh = batches.observe((await responses(path)).filter((r: any) =>
+        r.url === LIEPIN_RESUME_ORIGINS[1] + path && r.method === 'POST' && r.finished && !r.failed &&
+        r.status === 200 && r.responseRef && /json/i.test(r.mimeType)))
+      if (!fresh.length) return false
+      const current = await snapshot(), filter = receivedFilter(current)
+      if (!filter || !await selected(current, filter)) throw new Error('已收简历筛选发生变化，请重新同步')
+      let changed = false
+      for (const batch of fresh) {
+        const response = await execute('browser_network_response', { tabId: tab.tabId, responseRef: batch.responseRef, maxBytes: 1048576 })
+        const data = liepinContacts(response.data)
+        changed = await merge(data) || changed
+        hasMore = data.hasMore
+        batches.done(batch)
+      }
+      return changed
+    }
+    const exactMatch = (c: LiepinContact) => !!c.resumeId && targets.some(t => t.platformIdentity!.id === c.resumeId)
+    const relevant = (c: LiepinContact) => exactMatch(c) || targets.some(t => normalized(t.name) === normalized(c.name))
+    let previous = '', screen = 0
+    let lastVerified: { contact: LiepinContact; rowKey: string } | undefined
+    while (screen < 20) {
+      if (await discover()) previous = ''
+      const contacts = [...latest.values()]
       page = await snapshot()
       const listNames = await contactNames(page, contacts)
-      const visibleContacts = contacts.filter(c => listNames.some((r: any) => normalized(r.name) === normalized(c.name)))
-      const signature = listNames.map((r: any) => r.contactRowKey).join('|')
-      if (!signature || signature === previous) {
-        const remaining = contacts.filter(c => !visited.has(c.imId) && relevant(c))
-        if (remaining.length) markIncomplete(`${remaining.length} 个关联会话尚未在列表中定位`)
-        break
+      const rowKey = (row: any, group: LiepinContact[]) => JSON.stringify([row.contactRowKey, group.map(revision)])
+      // The selected row can move after opening a conversation. Move only the
+      // navigation marker. Selection never proves who owns the messages.
+      if (lastVerified) {
+        const { contact, rowKey: priorKey } = lastVerified
+        const active = listNames.filter(r => r.current)
+        const group = contacts.filter(c => normalized(c.name) === normalized(contact.name))
+        if (active.length === 1 && normalized(active[0].name) === normalized(contact.name) &&
+            group.some(c => identity(c) === identity(contact) && revision(c) === revision(contact))) {
+          processedRows.delete(priorKey)
+          lastVerified.rowKey = rowKey(active[0], group)
+          processedRows.add(lastVerified.rowKey)
+        }
       }
-      previous = signature
-      for (const row of listNames) {
+      const row = listNames.find(r => {
+        const group = contacts.filter(c => normalized(c.name) === normalized(r.name))
+        return group.some(c => !work.handled(c) && relevant(c)) && !processedRows.has(rowKey(r, group))
+      })
+      if (row) {
         const group = contacts.filter(c => normalized(c.name) === normalized(row.name))
-        if (processedRows.has(row.contactRowKey) || group.every(c => visited.has(c.imId))) continue
         const possible = targets.filter(t => group.some(c => t.platformIdentity!.id === c.resumeId) || normalized(t.name) === normalized(row.name))
-        if (!possible.length) continue
-        processedRows.add(row.contactRowKey)
+        processedRows.add(rowKey(row, group))
         if (processedRows.size > 1) await delay(randomInt(600, 1400), undefined, { signal })
         let contact = group[0]!
         try {
-          page = await snapshot()
-          const names = await contactNames(page, group)
           const sameBounds = (a: any, b: any) => a && b && ['x', 'y', 'width', 'height'].every(k => Number.isFinite(a[k]) && Math.abs(a[k] - b[k]) <= 2)
-          const rebound = names.filter((n: any) => n.contactRowKey === row.contactRowKey || sameBounds(n.contactBounds, row.contactBounds))
-          if (rebound.length !== 1) { markIncomplete('部分会话列表行在读取前已变化，未更新其状态'); continue }
-          let before = await beforeResponses(liepinResumeResponses.messages); await click(page, rebound[0].ref)
+          const locate = async () => {
+            page = await snapshot()
+            const names = await contactNames(page, group)
+            const matches = names.filter(n => n.contactRowKey === row.contactRowKey || sameBounds(n.contactBounds, row.contactBounds))
+            return group.length === 1 && names.length === 1 ? names : matches
+          }
+          // Opening a chat can reflow the virtual list. Never reuse an old ref or guess between namesakes.
+          const rebound = await readUnique(locate, signal, settle)
+          if (!rebound) { changedRows++; continue }
+          let before = await beforeResponses(liepinResumeResponses.messages)
+          lastVerified = undefined
+          await click(page, rebound.ref)
           page = await snapshot()
           if (await skipUnavailableContact(page, contact)) {
-            if (group.length === 1) visited.add(contact.imId)
+            if (group.length === 1) work.done(contact)
             else markIncomplete('停用的同名会话未能唯一关联，原状态保留')
             continue
           }
@@ -314,18 +382,24 @@ export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: S
             else if (assisted.status === 'need_human') throw new Error(assisted.reason)
           }
           if (hasBlockingDialog(page)) throw new Error('猎聘会话出现未处理提示，未继续读取该候选人')
-          for (const fresh of await contactNames(page, group)) if (sameBounds(fresh.contactBounds, rebound[0].contactBounds)) processedRows.add(fresh.contactRowKey)
           // A name is only a navigation lead. For same-name contacts require
           // a fresh response and bind it by chat/user IDs before any update.
           const messages = await readResponse(liepinResumeResponses.messages, before,
-            data => group.some(c => liepinConversation(data, c).chatMatched), group.length === 1)
+            data => group.some(c => liepinConversation(data, c).chatMatched), group.length === 1 && !contact.requireFresh)
           const identities = group.filter(c => liepinConversation(messages, c).chatMatched)
           if (identities.length !== 1) { markIncomplete('当前会话的聊天与用户身份未能唯一核验'); continue }
           contact = identities[0]!
-          visited.add(contact.imId)
-          const verified = possible.map(target => ({ target, conversation: liepinConversation(messages, contact, target.platformIdentity!.id) })).filter(r => r.conversation.resumeId)
+          if (work.handled(contact)) continue
+          lastVerified = { contact, rowKey: rowKey(row, group) }
+          work.done(contact)
+          const checked = possible.map(target => ({ target, conversation: liepinConversation(messages, contact, target.platformIdentity!.id) }))
+          const verified = checked.filter(r => r.conversation.resumeId)
           const target = verified[0]?.target, conversation = verified[0]?.conversation
-          if (!target || !conversation) { unlinkedContacts++; continue }
+          if (!target || !conversation) {
+            // 若会话存在明确但不同的简历 ID，属于同名不同人，静默排除；仅在简历 ID 确实缺失时计入提示。
+            if (!checked.some(r => r.conversation.hasObservedResumeId)) unlinkedContacts++
+            continue
+          }
           const key = candidateContactKeys(target)[0]!
           for (const { target: alias } of verified) {
             const identityKey = candidateContactKeys(alias)[0]!
@@ -361,41 +435,58 @@ export async function syncLiepinResumes(broker: AgentBrowserTools, candidates: S
             file = await readCapturedFile(captured.captureId, args => execute('artifact_read', args), signal)
           }
           for (const { target: alias } of verified) {
-            const { record } = await saveReceivedResume(store, alias, { ...evidence, resumeId: alias.platformIdentity!.id, ...address })
+            const { record, added } = await saveReceivedResume(store, alias, { ...evidence, resumeId: alias.platformIdentity!.id, ...address })
+            if (added) newResumes++
             options.onAttachment?.(record, file ? { ...file, fileName: address.fileName } : undefined)
           }
           attachmentCount++; updated.add(key)
-          if (options.capture) return { platform: 'liepin', matched: matched.size, updated: updated.size, scanned, unidentified,
+          if (options.capture) return { platform: 'liepin', matched: matched.size, updated: updated.size, newResumes, scanned, unidentified,
             status: 'completed', detail: '已通过浏览器取得原始附件' }
           if (!await closePreview()) throw new Error('附件预览未能关闭，已停止继续读取')
         } catch (error) {
           if (isPlatformLoginRequired(error) || isPlatformRiskControl(error) || /UNKNOWN/.test(String(error)) || signal.aborted) throw error
           if (options.capture) throw error
           if (await skipUnavailableContact(await snapshot(), contact)) {
-            if (group.length === 1) visited.add(contact.imId)
+            if (group.length === 1) work.done(contact)
             else markIncomplete('停用的同名会话未能唯一关联，原状态保留')
             continue
           }
-          incomplete = true; failedContacts++; failure ||= safeError(error)
+          incomplete = true; failedReads++; failure ||= safeError(error)
           if (!await closePreview()) throw new Error('当前页面仍有未处理提示，已停止继续读取')
         }
+        continue
       }
-      if (contacts.every(c => visited.has(c.imId) || !relevant(c))) break
-      page = await snapshot()
-      const last = (await contactNames(page, visibleContacts)).at(-1)
-      if (!last) { markIncomplete('会话列表滚动入口未能定位'); break }
+      if (await discover()) { previous = ''; continue }
+      const pending = work.observe(contacts)
+      if (!pending.some(relevant) && !hasMore) break
+      const signature = listNames.map(r => r.contactRowKey).join('|')
+      if (!signature || signature === previous) {
+        const remainingExact = pending.filter(exactMatch)
+        if (remainingExact.length) markIncomplete(`${remainingExact.length} 个关联会话尚未在列表中定位`)
+        break
+      }
+      previous = signature
+      const last = listNames.at(-1)!
       await execute('browser_scroll', { tabId: tab.tabId, snapshotId: page.snapshotId, ref: last.ref, deltaY: Math.floor((page.viewport?.height ?? 700) * .65) })
-      if (screen === 19) markIncomplete('会话列表尚未全部读取，已达到本轮读取上限')
+      if (++screen === 20) markIncomplete('会话列表尚未全部读取，已达到本轮读取上限')
     }
+    if (hasMore) markIncomplete('平台会话列表还有后续记录，尚未全部读取')
   } catch (error) {
     if (options.capture || isPlatformLoginRequired(error) || isPlatformRiskControl(error) || /UNKNOWN/.test(String(error)) || signal.aborted || !matched.size) throw error
     incomplete = true; failure = safeError(error)
   }
   // Keep the final chat/filter state visible, including tabs opened by sync.
   // The workbench releases browser ownership separately in its own finally.
-  return { platform: 'liepin', matched: matched.size, updated: updated.size, scanned, unidentified,
+  if (changedRows) markIncomplete(`会话列表刷新后，无法确认部分会话对应的候选人。请等列表加载完成后重新同步。`)
+  const noNewResumes = !incomplete && !failedReads && !failure && matched.size === 0 && attachmentCount === 0 && !unlinkedContacts && !unavailableContacts
+  const baseDetail = noNewResumes
+    ? `已核对“沟通 → 有简历”（共 ${scanned} 条），暂未发现当前职位候选人的新简历`
+    : attachmentCount ? `已读取“沟通 → 有简历”，已更新 ${attachmentCount} 份附件链接（文件按需获取）`
+    : incomplete ? '' : '已核对“沟通 → 有简历”，没有新增附件链接'
+  return { platform: 'liepin', matched: matched.size, updated: updated.size, newResumes, scanned, unidentified,
+    ...(changedRows ? { unresolvedRows: changedRows } : {}),
     status: incomplete ? 'partial' : 'completed',
-    detail: `已读取“沟通 → 有简历”，已更新 ${attachmentCount} 份附件链接（文件按需获取）${unidentified ? `；已跳过 ${unidentified} 条缺少平台 ID 的历史记录，未关联、未改变其状态` : ''}${unlinkedContacts ? `；${unlinkedContacts} 个会话的简历 ID 缺失或与当前人选不符，已跳过、未更新其状态` : ''}${unavailableContacts ? `；已跳过 ${unavailableContacts} 位账号停用的候选人，已有简历保留` : ''}${incompleteReasons.size ? `；${[...incompleteReasons].join('；')}` : ''}${failedContacts ? `；${failedContacts} 位候选人读取失败，已继续核对其他人选` : ''}${failure ? `；${failure}` : ''}` }
+    detail: `${baseDetail}${unidentified ? `；已跳过 ${unidentified} 条缺少平台 ID 的历史记录，未关联、未改变其状态` : ''}${unlinkedContacts ? `；${unlinkedContacts} 个会话的简历 ID 缺失或与当前人选不符，已跳过、未更新其状态` : ''}${unavailableContacts ? `；已跳过 ${unavailableContacts} 位账号停用的候选人，已有简历保留` : ''}${incompleteReasons.size ? `；${[...incompleteReasons].join('；')}` : ''}${failedReads ? `；${failedReads} 次读取失败，已继续核对其他会话` : ''}${failure ? `；${failure}` : ''}`.replace(/^；/, '') }
 }
 
 export async function refreshLiepinAttachment(broker: AgentBrowserTools, candidate: SourcingCandidate, row: ReceivedResumeRecord, store: Store, signal: AbortSignal, capture = false) {

@@ -229,6 +229,9 @@ test('resume sync reads only each platform receipt tab without inferring initiat
     const f = browserFixture(platform)
     const result = await syncPlatformCommunication(f.broker, platform, [person('resume1234', platform)], store, signal())
     assert.equal(result.matched, 1); assert.equal(result.updated, 1)
+    assert.equal(result.newReceipts, 1)
+    const repeat = await syncPlatformCommunication(browserFixture(platform).broker, platform, [person('resume1234', platform)], store, signal())
+    assert.equal(repeat.newReceipts, 0)
     const records = await readCandidateContacts(store)
     assert.equal(candidateCommunication(person('resume1234', platform), communicationIndex([], records)), 'none', 'receipt membership does not prove an initiated greeting')
     assert.equal(candidateResumeReceipt(person('resume1234', platform), records).resumeReceived, true)
@@ -323,6 +326,7 @@ test('workbench sync scopes candidates to position, releases ownership, and proj
   Object.assign(service, { store, initialized: Promise.resolve(), begin: async () => lease.push('begin'),
     browser: { listTools: async () => infos }, call: async (...args) => args[0] === 'browser_finish' ? lease.push('finish') : f.transport(...args) })
   const result = await service.syncCommunication({ jobId: 'java' }, signal())
+  assert.equal(result.newResumes, 0); assert.equal(result.platforms[0].newReceipts, 1)
   assert.equal(result.checked, 1); assert.equal(result.updated, 1); assert.deepEqual(result.platforms.map(row => row.platform), ['boss'])
   assert.deepEqual(lease, ['begin', 'finish']); assert.equal(service.operation, false)
   assert.equal((await service.sourcingResults({ jobId: 'java' })).candidates[0].resumeReceived, true)
@@ -370,6 +374,8 @@ test('job51 sync resolves resumeId from legacy detail sourceUrl and expands 更�
   const transport = async (name, args, toolSignal) => {
     calls.push({ name, args }); toolSignal?.throwIfAborted()
     if (name === 'browser_list_tabs') return { tabs }
+    if (name === 'browser_open_tab') return { tabId: 9, snapshot: snapshot() }
+    if (name === 'browser_close_tab') return { closed: true }
     if (name === 'browser_navigate') { path = new URL(args.url).pathname; expanded = false; selected = false; return { tabId: 9, snapshot: snapshot() } }
     if (name === 'browser_snapshot') return snapshot()
     if (name === 'browser_inspect_element') {
@@ -408,6 +414,20 @@ test('job51 sync resolves resumeId from legacy detail sourceUrl and expands 更�
   const unidentified = await syncPlatformCommunication(broker, 'job51', [listOnlyCandidate], store, signal())
   assert.equal(unidentified.unidentified, 1)
   assert.equal(unidentified.matched, 0)
+  assert.equal(calls.some(c => c.name === 'browser_open_tab'), false)
+
+  for (const active of [[false,false], [true,false], [true,true]]) {
+    tabs.splice(0, tabs.length, ...active.map((flag, i) => ({
+      tabId: 20 + i, url: 'https://ehire.51job.com/Revision/talent/search-recommend', active: flag,
+    })))
+    calls.length = 0
+    const multi = await syncPlatformCommunication(broker, 'job51', [legacyCandidate], store, signal())
+    assert.equal(multi.status, 'completed')
+    assert.equal(multi.matched, 1)
+    assert.equal(calls.filter(c => c.name === 'browser_open_tab').length, 1)
+    assert.ok(calls.every(c => c.args.tabId == null || c.args.tabId === 9))
+    assert.deepEqual(calls.filter(c => c.name === 'browser_close_tab').map(c => c.args.tabId), [9])
+  }
 }))
 
 test('BOSS platformIdentity geek tokens match geek-item DOM and getBossFriendListV2 network JSON, and AI fallback resolves historical BOSS candidates', async () => withStore(async store => {
@@ -521,3 +541,11 @@ test('BOSS platformIdentity geek tokens match geek-item DOM and getBossFriendLis
   assert.equal(candidateResumeReceipt(legacyQiao, await readCandidateContacts(store)).resumeReceived, true)
   assert.equal(candidateResumeReceipt(legacyGuo, await readCandidateContacts(store)).resumeReceived, false)
 }))
+
+test('cancelable remote methods expose the gateway cancellation parameter as the final signal', () => {
+  for (const method of ['syncCommunication', 'downloadReceivedResume']) {
+    const source = Function.prototype.toString.call(Workbench.prototype[method])
+    const params = source.slice(source.indexOf('(') + 1, source.indexOf(')')).split(',').map(row => row.trim().split(/[?:=]/)[0].trim())
+    assert.equal(params.at(-1), 'signal', `${method} 的取消参数必须位于末尾且命名为 signal`)
+  }
+})

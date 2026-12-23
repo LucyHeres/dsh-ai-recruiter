@@ -1,9 +1,10 @@
+import { LiveList } from './live-list.js'
 import { setTimeout as delay } from 'node:timers/promises'
 import { AgentBrowserTools, type AgentBrowserCall } from './agent-browser-tools.js'
 import { normalized, recoverablePageError, statesOf } from './page-actions.js'
 import { hash, type Store } from './store.js'
 import { platformDefinition } from './platforms/catalog.js'
-import { candidateContactKeys, saveCandidateContact } from './candidate-contact.js'
+import { candidateContactKeys, candidateResumeReceipt, readCandidateContacts, saveCandidateContact } from './candidate-contact.js'
 import { PLATFORMS, type Platform } from '../shared/workbench.js'
 import type { SourcingCandidate, CommunicationSyncResult } from '../shared/sourcing.js'
 import { assertPlatformPageLogin, isPlatformLoginRequired, platformPageNeedsLogin } from './platform-login.js'
@@ -235,7 +236,9 @@ export async function syncPlatformCommunication(broker: AgentBrowserTools, platf
   }))
   const unidentifiedTargets = targets.filter(target => !(targetTokens.get(target)?.size))
   const unidentified = unidentifiedTargets.length
-  const facts = new Map(targets.map(target => [candidateContactKeys(target)[0]!, { greeted: target.communication === 'recorded', resumeReceived: !!target.resumeReceived }]))
+  const savedContacts = await readCandidateContacts(store)
+  const newReceipts = new Set<string>()
+  const facts = new Map(targets.map(target => [candidateContactKeys(target)[0]!, { greeted: target.communication === 'recorded', resumeReceived: candidateResumeReceipt(target, savedContacts).resumeReceived }]))
   const matched = new Set<string>(), updated = new Set<string>(), scanned = new Set<string>(); let sourceCount = 0, partial = false, aiMatchedUnidentified = false
   // A sync click must observe the platform even when all saved facts are true.
   const complete = () => sourceCount > 0 && [...facts.values()].every(row => row.resumeReceived)
@@ -245,8 +248,9 @@ export async function syncPlatformCommunication(broker: AgentBrowserTools, platf
   const entries = communication.entries
   const existingTabs = (await broker.tools.find(tool => tool.name === 'browser_list_tabs')!.execute({}, signal) as any).tabs ?? []
   const existing = existingTabs.filter((tab: any) => { try { return (PLATFORMS[platform].origins as readonly string[]).includes(new URL(tab.url).origin) } catch { return false } })
-  if (existing.length > 1 && existing.filter((tab: any) => tab.active).length !== 1) throw new Error('COMMUNICATION_SYNC_TAB_AMBIGUOUS: 请保留一个目标平台页面或切到需要同步的页面')
-  let tab = existing.find((tab: any) => tab.active) ?? existing[0], created = false
+  // With multiple tabs, use the background tab lifecycle below. Never guess
+  // which existing page is safe to navigate from its window's active flag.
+  let tab = existing.length === 1 ? existing[0] : undefined, created = false
   const restoreUrl = tab?.url
   let navigationUnknown = false, restoreFailed = false, loginRequired = false, humanNotice = ''
   let grant: { snapshotId: string; ref: string } | undefined
@@ -336,10 +340,15 @@ export async function syncPlatformCommunication(broker: AgentBrowserTools, platf
     const key = candidateContactKeys(target)[0]!
     matched.add(key)
     const state = facts.get(key)!
+    if (receipt.resumeReceived && !state.resumeReceived) newReceipts.add(key)
     state.greeted ||= receipt.greeted; state.resumeReceived ||= receipt.resumeReceived
   }
+  const work = new LiveList<CommunicationObservation>(
+    row => JSON.stringify([...row.identityTokens].sort()),
+    row => JSON.stringify([row.source, row.greeted, row.resumeReceived]),
+  )
   const applyObservations = async (observations: CommunicationObservation[]) => {
-    for (const observation of observations) {
+    for (const observation of work.observe(observations)) {
       for (const token of observation.identityTokens) if (!token.startsWith('url:')) scanned.add(token)
       const matches = targets.filter(target => observation.identityTokens.some(token => targetTokens.get(target)!.has(token)))
       // An observation exposing conflicting IDs is ambiguous, even when
@@ -347,6 +356,7 @@ export async function syncPlatformCommunication(broker: AgentBrowserTools, platf
       const identities = new Set(matches.map(target => [...targetTokens.get(target)!].sort().join('|')))
       if (!matches.length || identities.size !== 1 || !observation.greeted && !observation.resumeReceived) continue
       for (const target of matches) await recordVerifiedTarget(target, observation)
+      work.done(observation)
     }
   }
   const snapshotDom = async () => {
@@ -637,7 +647,7 @@ export async function syncPlatformCommunication(broker: AgentBrowserTools, platf
     : loginRequired ? '平台需要登录或验证，页面已保留；完成后请手动再次点击“同步平台简历”'
     : remainingUnidentified ? `已读取平台列表，${remainingUnidentified} 位历史候选人的身份信息不完整，暂时无法可靠关联，已有状态保留`
     : incomplete ? '已同步可匹配记录；列表尚未读取完整，未匹配人选保持原状态' : '已同步平台可匹配记录'
-  return { platform, matched: matched.size, updated: updated.size, scanned: scanned.size, unidentified: remainingUnidentified,
+  return { platform, matched: matched.size, updated: updated.size, newReceipts: newReceipts.size, scanned: scanned.size, unidentified: remainingUnidentified,
     status: !sourceCount && !humanNotice ? 'failed' : humanNotice || incomplete || remainingUnidentified || restoreFailed || loginRequired ? 'partial' : 'completed',
     detail: detail + (restoreFailed ? '；页面未能自动恢复，请手动返回' : '') }
 }

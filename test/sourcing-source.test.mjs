@@ -89,11 +89,11 @@ test('known startup returns a unique search tab to recommendations once, without
   await bootstrapSourcing({ ...broker, currentPage: () => ({ tabId: 1, url: entry }) }, entry, true, signal)
   for (const recommendation of [true, false]) await assert.rejects(bootstrapSourcing({ ...broker,
     currentPage: () => ({ tabId: 1, url: 'https://lpt.liepin.com/login', isLoginPage: true }) }, entry, recommendation, signal), error => error.code === 'PLATFORM_LOGIN_REQUIRED')
-  assert.equal(calls.length, 1)
+  assert.equal(calls.length, 2)
   await assert.rejects(bootstrapSourcing({ ...broker, tools: [{ name: 'browser_navigate', execute: async () => { throw Error('BROWSER_WRITE_OUTCOME_UNKNOWN') } }] }, entry, true, signal), /OUTCOME_UNKNOWN/)
 })
 
-test('startup opens only when no platform tab exists and leaves ambiguous platform tabs to the agent', async () => {
+test('startup opens a new tab when there is no unique platform tab', async () => {
   let opened = 0
   const broker = {
     bootstrap: async () => [{ name: 'browser_list_tabs', value: { tabs: [] } }], currentPage: () => undefined,
@@ -102,7 +102,7 @@ test('startup opens only when no platform tab exists and leaves ambiguous platfo
   await bootstrapSourcing(broker, entry, true, signal)
   const tabs = [1, 2].map(tabId => ({ tabId, url: 'https://lpt.liepin.com/search' }))
   await bootstrapSourcing({ ...broker, bootstrap: async () => [{ name: 'browser_list_tabs', value: { tabs } }] }, entry, true, signal)
-  assert.equal(opened, 1)
+  assert.equal(opened, 2)
 })
 
 test('opening a sourcing page that redirects to login ends the attempt and preserves that tab', async () => {
@@ -132,7 +132,7 @@ test('slow entry navigation timeout recovers via read-only snapshot without repl
       { name: 'browser_navigate', execute: async () => { navCalls++; throw new Error('BROWSER_WRITE_OUTCOME_UNKNOWN: TIMEOUT') } },
       { name: 'browser_snapshot', execute: async () => {
         snapCalls++
-        page = { tabId: 1, url: entry, readyState: 'complete', items: [] }
+        page = { tabId: 1, url: entry, readyState: 'complete', items: [{ role: 'tab' }] }
         return page
       } },
     ],
@@ -142,4 +142,67 @@ test('slow entry navigation timeout recovers via read-only snapshot without repl
   assert.equal(snapCalls, 1)
   assert.equal(seeds.at(-1).name, 'browser_navigate')
   assert.equal(seeds.at(-1).value.recoveredFromTimeout, true)
+})
+
+test('every supported sourcing mode reloads the canonical entry once, even with a stale resume dialog', async () => {
+  for (const platform of ['liepin', 'boss', 'job51']) {
+    const config = recruitmentPlatform(platform)
+    for (const sourceMode of ['recommend', 'search']) {
+      if (sourceMode === 'search' && !config.sourcingSearchEntry) continue
+      const url = sourcingEntry(config, { sourceMode })
+      const calls = []
+      let page = { tabId: 7, url, snapshotId: 'old', dialogs: [{ text: '简历详情' }] }
+      const broker = {
+        bootstrap: async () => [{ name: 'browser_list_tabs', value: [{ tabId: 7, url }] }, { name: 'browser_snapshot', value: page }],
+        currentPage: () => page,
+        tools: [
+          { name: 'browser_navigate', execute: () => assert.fail('must use reload for exact URL') },
+          { name: 'browser_history', execute: async args => {
+            calls.push(args)
+            page = { tabId: 7, url, snapshotId: 'loading', readyState: 'loading' }
+            return { tabId: 7, snapshot: page }
+          } },
+          { name: 'browser_snapshot', execute: async args => {
+            calls.push(args)
+            page = { tabId: 7, url, snapshotId: 'fresh', items: [{ role: sourceMode === 'recommend' ? 'tab' : 'searchbox' }] }
+            return page
+          } },
+        ],
+      }
+      const seeds = await bootstrapSourcing(broker, url, sourceMode === 'recommend', signal, config.sourcingEntryAliases, platform)
+      assert.deepEqual(calls, [{ tabId: 7, action: 'reload', purpose: 'navigation' }, { tabId: 7 }])
+      assert.equal(seeds.at(-1).value.snapshotId, 'fresh')
+      assert.equal(JSON.stringify(seeds).includes('简历详情'), false)
+    }
+  }
+})
+
+test('search starts at its configured URL, dropping stale query parameters and fragments', async () => {
+  const url = recruitmentPlatform('job51').sourcingSearchEntry
+  for (const old of [url + '?job=other#resume', recruitmentPlatform('job51').sourcingEntry]) {
+    const calls = []
+    await bootstrapSourcing({
+      bootstrap: async () => [], currentPage: () => ({ url: old, tabId: 3 }),
+      tools: [{ name: 'browser_history', execute: () => assert.fail('wrong URL') },
+        { name: 'browser_navigate', execute: async args => { calls.push(args); return { tabId: 3, url } } }],
+    }, url, false, signal, [], 'job51')
+    assert.deepEqual(calls, [{ tabId: 3, url, purpose: 'navigation' }])
+  }
+})
+
+test('startup does not refresh a challenge or retry a reload that lands on login', async () => {
+  let page = { tabId: 3, url: entry, title: '安全验证' }, calls = 0
+  const broker = {
+    bootstrap: async () => [], currentPage: () => page,
+    tools: [{ name: 'browser_history', execute: async () => {
+      calls++
+      page = { tabId: 3, url: 'https://passport.liepin.com/login' }
+      return page
+    } }],
+  }
+  await assert.rejects(bootstrapSourcing(broker, entry, true, signal, [], 'liepin'), /风控/)
+  assert.equal(calls, 0)
+  page = { tabId: 3, url: entry }
+  await assert.rejects(bootstrapSourcing(broker, entry, true, signal, [], 'liepin'), err => err.code === 'PLATFORM_LOGIN_REQUIRED')
+  assert.equal(calls, 1)
 })

@@ -106,3 +106,30 @@ test('sourcing reports a terminal failure, releases ownership and cannot resume 
     assert.equal((await store.get(`sourcing-${job.id}`)).status, 'failed')
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+test('a channel challenge pauses the round, preserves the tab and never starts the next channel', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'sourcing-risk-')), store = new Store(root, 'test')
+  const calls = []
+  try {
+    const agent = new SourcingAgent(store, async tool => {
+      calls.push(tool)
+      if (tool === 'browser_channel_login') return { loggedIn: false, text: '账号行为异常 请点击验证' }
+      return {}
+    }, async () => {}, async () => [], () => async () => assert.fail('unexpected model'), async () => ({}))
+    const job = agent.create({ id: randomUUID(), jobId: 'job', platforms: ['liepin', 'boss'], limit: 2, confirmed: true })
+    await agent.run(job, new AbortController().signal)
+    assert.equal(job.status, 'stopped')
+    assert.match(job.detail, /已自动暂停/)
+    assert.deepEqual(job.channels.map(row => row.status), ['stopped', 'stopped'])
+    assert.match(job.channels[1].detail, /尚未开始/)
+    assert.deepEqual(calls, ['browser_channel_login', 'browser_finish'])
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('a logged-out sourcing probe recognizes the existing account challenge without navigating', async () => {
+  const f = fixture({ tabs: [{ tabId: 23, url: 'https://lpt.liepin.com/recommend', active: true }],
+    page: { isLoginPage: true, items: [{ role: 'text', name: '账号行为异常' }, { role: 'button', name: '点击验证' }] } })
+  await assert.rejects(assertPlatformTaskLogin(f.call, 'liepin', '开始寻聘'), { code: 'PLATFORM_RISK_CONTROL' })
+  assert.deepEqual(f.calls.map(c => c.tool), ['browser_channel_login', 'browser_list_tabs', 'browser_snapshot'])
+  assert.equal(f.calls.at(-1).args.policy.riskLevel, 'read')
+})

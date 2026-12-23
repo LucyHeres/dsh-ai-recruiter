@@ -47,15 +47,29 @@ export function isSourcingFilterControl(item: any): boolean {
     || /^(?:搜索|搜人才|搜索人才|人才搜索|筛选|清空|重置|确定|不限职位)$/.test(normalized(item.name))
     || /^(?:(?:当前|期望|工作)?城市|地区|地点|工作经验|经验|学历|教育学历|职位|选择职位|招聘职位)(?:[：:\s]|$)/.test(normalized(item.name))
 }
-export function sourcingExperienceRange(text: string): [number, number] | undefined {
-  const value = compact(text)
-  const between = /(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)年?/.exec(value)
-  if (between) return [Number(between[1]), Number(between[2])]
-  const lower = /(\d+(?:\.\d+)?)年(?:及)?以上/.exec(value), upper = /(\d+(?:\.\d+)?)年以[下内]/.exec(value)
-  if (lower) return [Number(lower[1]), Infinity]
-  if (upper) return [0, Number(upper[1])]
-  if (/无经验|应届/.test(value)) return [0, 0]
-  if (/经验不限|不限/.test(value)) return [0, Infinity]
+type ExperienceRange = [number, number]
+
+function experienceRanges(text: string): ExperienceRange[] {
+  const ranges: ExperienceRange[] = []
+  // A single applied-filter summary can contain multiple selected buckets.
+  for (const [, min, max, lower, upper, special] of compact(text).matchAll(/(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)年?|(\d+(?:\.\d+)?)年(?:及)?以上|(\d+(?:\.\d+)?)年以[下内]|(无经验|应届|不限)/g)) {
+    if (min) ranges.push([Number(min), Number(max)])
+    else if (lower) ranges.push([Number(lower), Infinity])
+    else if (upper) ranges.push([0, Number(upper)])
+    else ranges.push([0, special === '不限' ? Infinity : 0])
+  }
+  return ranges
+}
+export function sourcingExperienceRange(text: string): ExperienceRange | undefined {
+  return experienceRanges(text)[0]
+}
+function overlapsExperience([min, max]: ExperienceRange, [start, end]: ExperienceRange): boolean {
+  // A point requirement (e.g. 无经验) needs containment. Adjacent buckets only touching a boundary do not overlap.
+  return min === max ? start <= min && end >= max : start < max && end > min
+}
+export function matchesExperienceOption(range: ExperienceRange | undefined, label: string): boolean {
+  const option = sourcingExperienceRange(label)
+  return !!range && !!option && !/不限/.test(label) && overlapsExperience(range, option)
 }
 function appliedText(page: any, proof: { ref: string; quote: string }, field: keyof SourcingSearchFilters): string {
   const item = readableIdentityRef(page, proof.ref), body = normalized(`${itemText(item)} ${item.value ?? ''}`), quote = normalized(proof.quote)
@@ -92,8 +106,9 @@ export function verifySourcingSearchFilters(page: any, expected: SourcingSearchF
       matches = texts.some(text => compact(text).includes(compact(city)))
     } else if (field === 'experience') {
       const expectedRange = sourcingExperienceRange(value)
-      const actual = texts.flatMap(text => { const result = sourcingExperienceRange(text); return result ? [result] : [] })
-      matches = !!expectedRange && !texts.some(text => /不限/.test(text)) && covers(expectedRange, actual)
+      const actual = texts.flatMap(experienceRanges)
+      matches = !!expectedRange && !texts.some(text => /不限/.test(text))
+        && actual.every(option => overlapsExperience(expectedRange, option)) && covers(expectedRange, actual)
     } else {
       const minimum = degree.findIndex(label => value.replace(/中职|中技/g, '中专').includes(label))
       const levels = texts.flatMap(text => degree.flatMap((label,index) => text.replace(/中职|中技/g, '中专').includes(label) ? [index] : []))

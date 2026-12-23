@@ -34,7 +34,7 @@ async function fixture(run, handle) {
       calls.push(call)
       if (path === '/recruitment/service/ajax-get-extension-login-token') return ok({ token: 'extension-token', companyList: [{ selected: 1 }] })
       if (path === '/recruitment/service/ajax-extension-get-init') return ok({ positionNames: [] })
-      if (path === '/recruitment/service/ajax-register-get-upload-url') return ok('https://files.xinrenxinshi.com/site/upload?token=upload-token')
+      if (path === '/site/ajax-get-upload-url') return ok({ url: 'https://files.xinrenxinshi.com/site/upload?token=upload-token' })
       if (path === '/site/upload') return ok({ key: fileKey })
       assert.equal(new URL(url).origin, systemURL)
       assert.equal(init.method, 'POST')

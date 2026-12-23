@@ -71,16 +71,30 @@ export function hostBrowserAgent(ctx: Context, logger?: DeveloperLog, config: Br
       let imageAttachments = options.imageAttachments
       if (options.inputImages?.length) {
         options.signal.throwIfAborted()
-        if (options.inputImages.length > 8 || options.inputImages.some(image => image.data.byteLength > 20 * 1024 * 1024)) throw new Error('RESUME_IMAGE_BUDGET_EXCEEDED')
-        const info = await llm.resolveModelInfo?.(route.provider, route.model, options.signal)
-        if (!info?.inputModalities?.includes('image')) throw new Error('RESUME_VISION_MODEL_REQUIRED: 当前模型未声明图片读取能力，请在薪灵模型设置中选择支持图片的模型后重试')
-        const attachments = ctx.get('attachments') as { saveImages(images: NonNullable<BrowserAgentOptions['inputImages']>): Promise<readonly ImageBlock['attachment'][]> } | undefined
-        if (!attachments) throw new Error('RESUME_IMAGE_STORAGE_UNAVAILABLE: 宿主未提供图片读取服务')
-        const refs = await attachments.saveImages(options.inputImages)
-        options.signal.throwIfAborted()
-        imageAttachments = refs.map(attachment => ({ type: 'image' as const, attachment }))
+        const optional = !!options.optionalInputImages
+        const overBudget = options.inputImages.length > 8 || options.inputImages.some(image => image.data.byteLength > 20 * 1024 * 1024)
+        if (overBudget) {
+          if (!optional) throw new Error('RESUME_IMAGE_BUDGET_EXCEEDED')
+        } else {
+          try {
+            const info = await llm.resolveModelInfo?.(route.provider, route.model, options.signal)
+            const attachments = ctx.get('attachments') as { saveImages(images: NonNullable<BrowserAgentOptions['inputImages']>): Promise<readonly ImageBlock['attachment'][]> } | undefined
+            if (!info?.inputModalities?.includes('image')) {
+              if (!optional) throw new Error('RESUME_VISION_MODEL_REQUIRED: 当前模型未声明图片读取能力，请在薪灵模型设置中选择支持图片的模型后重试')
+            } else if (!attachments) {
+              if (!optional) throw new Error('RESUME_IMAGE_STORAGE_UNAVAILABLE: 宿主未提供图片读取服务')
+            } else {
+              const refs = await attachments.saveImages(options.inputImages)
+              options.signal.throwIfAborted()
+              imageAttachments = refs.map(attachment => ({ type: 'image' as const, attachment }))
+            }
+          } catch (error) {
+            options.signal.throwIfAborted()
+            if (!optional) throw error
+          }
+        }
       }
-      const deepMode = options.modelPurpose === 'assessment' && options.reasoningMode === 'deep'
+      const deepMode = options.reasoningMode === 'deep' && (options.modelPurpose === 'assessment' || !!options.escalateReasoning)
       const effort = (useDedicatedAssessment ? config.assessmentReasoningEffort : config.browserAgentReasoningEffort)?.trim() || 'auto-low'
       let availableEfforts: string[] | undefined
       if (effort !== 'inherit' || deepMode) {

@@ -28,29 +28,27 @@ export function isSourcingDocument(url: unknown, entry: string, aliases: readonl
 export function assertRecommendationPage(page: any, entry: string, aliases: readonly string[] = []) {
   if (!isSourcingDocument(page?.url, entry, aliases) || page?.isLoginPage) throw new Error('SOURCING_RECOMMENDATION_REQUIRED: 请进入人才推荐页并核对目标职位；本轮不会自动转到人才搜索')
 }
-/** A unique already-observed platform tab can return to the configured entry
- * without spending a model turn. Login pages end this attempt; ambiguous tabs
- * stay with the agent and navigation failures are never blindly replayed. */
-export async function bootstrapSourcing(broker: AgentBrowserTools, entry: string, recommendation: boolean, signal: AbortSignal, aliases: readonly string[] = [], platform?: Platform): Promise<BrowserAgentSeed[]> {
+/** Only the channel's first attempt loads the canonical outer URL. Never choose
+ * between ambiguous tabs or reuse a snapshot from before navigation. */
+export async function bootstrapSourcing(broker: AgentBrowserTools, entry: string, recommendation: boolean, signal: AbortSignal, aliases: readonly string[] = [], platform?: Platform, beforeLoad?: (tabId: number) => Promise<void>): Promise<BrowserAgentSeed[]> {
   const seeds = await broker.bootstrap(undefined, signal, entry)
   const page = broker.currentPage()
   assertPlatformPageLogin(page, platform)
-  if (!recommendation) return seeds
-  if (isSourcingEntry(page?.url, entry) || page?.frameId && isSourcingDocument(page.url, entry, aliases)) return seeds
-  let name: string | undefined, args: Record<string, unknown> = {}
-  if (page) {
-    try {
-      if (new URL(page.url).origin === new URL(entry).origin) { name = 'browser_navigate'; args = { tabId: page.tabId, url: entry, purpose: 'navigation' } }
-    } catch { return seeds }
-  } else {
-    const listed = seeds.find(seed => seed.name === 'browser_list_tabs')?.value as any
-    const tabs = Array.isArray(listed) ? listed : listed?.tabs
-    if (Array.isArray(tabs) && !tabs.some(tab => { try { return new URL(tab.url).origin === new URL(entry).origin } catch { return false } })) {
-      name = 'browser_open_tab'; args = { url: entry, purpose: 'navigation' }
-    }
+  const listed = seeds.find(seed => seed.name === 'browser_list_tabs')?.value as any
+  const tabs: any[] = Array.isArray(listed) ? listed : listed?.tabs ?? []
+  const sameOrigin = (url: string) => {
+    try { return new URL(url).origin === new URL(entry).origin } catch { return false }
   }
+  const existing = page && sameOrigin(page.tabUrl || page.url)
+  const reload = existing && (page.tabUrl || page.url) === entry && broker.tools.some(t => t.name === 'browser_history')
+  const name = !existing ? 'browser_open_tab' : reload ? 'browser_history' : 'browser_navigate'
+  const args = !existing ? { url: entry, purpose: 'navigation' }
+    : reload ? { tabId: page.tabId, action: 'reload', purpose: 'navigation' }
+    : { tabId: page.tabId, url: entry, purpose: 'navigation' }
   const tool = broker.tools.find(tool => tool.name === name)
   if (!tool) return seeds
+  if (existing) await beforeLoad?.(page.tabId)
+  signal.throwIfAborted()
   let value: any
   try {
     value = await tool.execute(args, signal)
@@ -61,6 +59,7 @@ export async function bootstrapSourcing(broker: AgentBrowserTools, entry: string
     const snapshotTool = broker.tools.find(t => t.name === 'browser_snapshot')
     const listTool = broker.tools.find(t => t.name === 'browser_list_tabs')
     if (!isTimeout || !snapshotTool) throw error
+    const priorTabs = new Set(tabs.map(t => t.tabId ?? t.id))
     const deadline = Date.now() + 30000
     let targetTabId: number | undefined = typeof args.tabId === 'number' ? args.tabId : undefined
     while (Date.now() < deadline) {
@@ -70,7 +69,8 @@ export async function bootstrapSourcing(broker: AgentBrowserTools, entry: string
         try {
           const listed: any = await listTool.execute({}, signal)
           const tabs = Array.isArray(listed) ? listed : listed?.tabs ?? []
-          const match = tabs.find((t: any) => isSourcingEntry(t.url, entry))
+          const matches = tabs.filter((t: any) => isSourcingEntry(t.url, entry) && !priorTabs.has(t.tabId ?? t.id))
+          const match = matches.length === 1 ? matches[0] : undefined
           if (match) targetTabId = match.tabId ?? match.id
         } catch (listErr) {
           signal.throwIfAborted()
@@ -98,7 +98,40 @@ export async function bootstrapSourcing(broker: AgentBrowserTools, entry: string
   assertPlatformPageLogin(value?.output ?? value, platform)
   assertPlatformPageLogin(value?.snapshot ?? value?.output?.snapshot, platform)
   assertPlatformPageLogin(broker.currentPage(), platform)
-  return [...seeds.filter(seed => seed.name === 'browser_list_tabs'), { name: tool.name, args, value }]
+  const listSeeds = seeds.filter(seed => seed.name === 'browser_list_tabs')
+  const loaded = { name: tool.name, args, value }
+  const tabId = args.tabId ?? value?.tabId ?? value?.output?.tabId ?? value?.snapshot?.tabId
+  if (!Number.isInteger(tabId)) return [...listSeeds, loaded]
+  if (!existing) await beforeLoad?.(tabId)
+  const fresh = await waitForSourcingEntry(broker, tabId, entry, recommendation, signal, aliases, platform, page)
+  return [...listSeeds, fresh ?? loaded]
+}
+
+/** The browser load event may precede the first render of the SPA. Only read
+ * while it settles. The platform drivers still verify the job and filters. */
+export async function waitForSourcingEntry(broker: AgentBrowserTools, tabId: number, entry: string, recommendation: boolean,
+  signal: AbortSignal, aliases: readonly string[], platform?: Platform, previous?: any): Promise<BrowserAgentSeed | undefined> {
+  const snapshot = broker.tools.find(t => t.name === 'browser_snapshot')
+  if (!snapshot) return
+  let fresh: BrowserAgentSeed | undefined
+  for (const ms of [0, 250, 500, 900, 1500, 2500]) {
+    if (ms) {
+      await delay(ms, undefined, { signal })
+      const args = { tabId }
+      fresh = { name: snapshot.name, args, value: await snapshot.execute(args, signal) }
+    }
+    const current = broker.currentPage()
+    assertPlatformPageLogin(current, platform)
+    if (!current || current === previous || current.tabId !== tabId || current.readyState === 'loading'
+      || !isSourcingDocument(current.url, entry, aliases)) continue
+    if (current.dialogs?.length) return fresh
+    // BOSS and 51job already wait for the frame and position controls in their drivers.
+    if (platform !== 'liepin') return fresh
+    if (current.items?.some((item: any) => recommendation ? item.role === 'tab'
+      : ['combobox', 'searchbox', 'textbox'].includes(item.role) || item.name === '搜索')) return fresh
+    if (ms === 2500 && current.items?.length) return fresh
+  }
+  throw new Error('SOURCING_ENTRY_NOT_READY: 寻聘入口未加载完成，请检查页面后重试')
 }
 /** Check the observed destination before dispatch, including AI recovery. A
  * fallback changes navigation ownership, never the authorized source. */

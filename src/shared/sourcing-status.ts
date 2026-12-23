@@ -1,3 +1,4 @@
+import { modelErrorText } from './model-error.js'
 import { PLATFORMS } from './workbench.js'
 import type { SourcingRun } from './sourcing.js'
 import { greetingNotice } from './communication.js'
@@ -16,11 +17,12 @@ function stripInternalCodes(text: string): string {
     .trim()
 }
 
-const MAX_SUMMARY_CHARS = 72
+export const MAX_SUMMARY_CHARS = 72
 
-function truncateSummary(text: string): string {
+export function truncateSummary(text: string): string {
   const oneLine = text.replace(/\s+/g, ' ').trim()
-  return oneLine.length > MAX_SUMMARY_CHARS ? `${oneLine.slice(0, MAX_SUMMARY_CHARS)}…` : oneLine
+  const chars = Array.from(oneLine)
+  return chars.length > MAX_SUMMARY_CHARS ? `${chars.slice(0, MAX_SUMMARY_CHARS - 1).join('')}…` : oneLine
 }
 
 const KNOWN_ERROR_SUMMARIES: [RegExp, string][] = [
@@ -44,6 +46,7 @@ const KNOWN_ERROR_SUMMARIES: [RegExp, string][] = [
   [/boss_job_choices_ambiguous/, '系统找到多个匹配职位，未能确认目标职位'],
   [/boss_job_choice_missing/, '系统未在平台职位列表中找到目标职位'],
   [/boss_job_selector_missing/, '系统未能识别职位切换入口'],
+  [/boss_filters_not_applied/, '系统未能自动应用平台筛选条件'],
   [/boss_unexpected_startup_dialog/, '平台弹窗阻挡了推荐页，系统未能自动恢复'],
   [/boss_list_has_dialog/, '平台弹窗阻挡了候选人列表，请关闭弹窗后重试'],
   [/PAGE_DIALOG_BLOCKED/, '平台弹窗阻挡了当前操作，请关闭弹窗后重试'],
@@ -86,7 +89,42 @@ const KNOWN_ERROR_SUMMARIES: [RegExp, string][] = [
   [/GATEWAY_FAILED|TOOL_FAILED|TOOL_ERROR/, '浏览器工具执行失败，请检查扩展和页面状态'],
 ]
 
-export function sourcingChannelReason(detail: string): string {
+// 只把服务返回的错误内容交给摘要模型，去掉模型路由名及宿主追加的流程信息。
+export function modelCallNotice(detail: string) {
+  const failed = /BROWSER_AGENT_MODEL_FAILED:\s*(?:model=[^\s；;]+\s*)?([\s\S]*)/.exec(detail)
+  if (!failed) return
+  return modelErrorText(failed[1]!.split(/；(?:停止环节|最近固定流程问题)：/)[0]!) || '模型调用失败'
+}
+
+export function conciseModelSummary(value?: string) {
+  if (!value) return
+  const summary = modelErrorText(value).replace(/\s+/g, ' ').trim()
+  if (!/[\u4e00-\u9fff]/.test(summary) || /[\w./-]{12,}|\[地址\]|\[凭据\]/.test(summary)) return
+  if (Array.from(summary).length <= MAX_SUMMARY_CHARS - 10) return summary
+  const first = summary.split(/[。！？；]/)[0]?.trim()
+  if (first && Array.from(first).length <= MAX_SUMMARY_CHARS - 10) return first
+}
+
+// 仅用宿主通用错误类别兜底。没有摘要时不展示英文响应，也不根据 HTTP 状态猜测原因。
+function modelErrorSummary(detail: string, summary?: string) {
+  const message = modelCallNotice(detail)
+  if (!message) return
+  const concise = conciseModelSummary(summary)
+  if (concise) return concise
+  const code = /^([A-Z_]+)\b/.exec(message)?.[1]
+  switch (code) {
+    case 'ACCOUNT_QUOTA': case 'QUOTA': return '模型可用额度已用完。'
+    case 'RATE_LIMIT': return '模型服务暂时限制了请求频率。'
+    case 'AUTH': case 'INVALID_CREDENTIAL': return '模型服务身份验证失败。'
+    case 'TIMEOUT': return '模型服务响应超时。'
+    case 'MALFORMED_RESPONSE': case 'INVALID_RESPONSE': return '模型返回的内容格式有误。'
+    default: return conciseModelSummary(message) || '模型调用失败，本轮分析未完成。'
+  }
+}
+
+export function sourcingChannelReason(detail: string, summary?: string): string {
+  const failed = modelErrorSummary(detail, summary)
+  if (failed) return failed
   if (/kQuotaBytes|QUOTA_EXCEEDED/i.test(detail)) return 'Chrome 薪招扩展本地存储已满，请刷新或清理扩展存储后重试'
   if (/CAPTURE_STORAGE_FULL/.test(detail)) return '系统临时图片缓存已满，未能继续读取简历'
   if (/CANVAS_UNREADABLE/.test(detail)) return '简历图片画布未能读取，未能完整识别该简历'
@@ -95,7 +133,7 @@ export function sourcingChannelReason(detail: string): string {
     if (!tail || /^PLUGIN_TOOL_PIPELINE_ERROR$/.test(tail)) return '浏览器扩展通道异常中断，请在扩展页检查后重试'
     return `浏览器扩展通道异常：${truncateSummary(tail)}`
   }
-  if (/^(?:This|The) operation was aborted\.?$/i.test(detail.trim())) {
+  if (/^(?:This|The) operation was aborted\.?$/i.test(detail.trim()) || /BROWSER_AGENT_CANCELLED|操作已取消/.test(detail)) {
     return '已手动停止本轮寻聘，已有结果已保留'
   }
   if (/no current window/i.test(detail)) {
@@ -113,17 +151,15 @@ export function sourcingChannelReason(detail: string): string {
       : '浏览器自动恢复已达本轮上限，已停止'
     return stripInternalCodes(detail.replace(/BROWSER_AGENT_(?:TURN|NO_PROGRESS)_BUDGET:[^；]*(?:；最近固定流程问题：[^；]*)?/, `${reason}；已有结果已保留`))
   }
-  if (/BROWSER_AGENT_MODEL_(?:TURN_TIMEOUT|INCOMPLETE|FAILED)/.test(detail)) {
+  if (/BROWSER_AGENT_MODEL_(?:TURN_TIMEOUT|INCOMPLETE)/.test(detail)) {
     const model = /\bmodel=([^\s；;]+)/.exec(detail)?.[1]
     const who = model ? `当前模型（${model}）` : '当前模型'
     const reason = /BROWSER_AGENT_MODEL_TURN_TIMEOUT/.test(detail)
       ? `${who}响应超时，本轮已停止，已有结果已保留`
       : /BROWSER_AGENT_MODEL_INCOMPLETE:[^\s；;]*\s*max-tokens/.test(detail)
         ? `${who}输出超过长度上限被截断，本轮已停止，已有结果已保留`
-        : /BROWSER_AGENT_MODEL_FAILED/.test(detail)
-          ? `${who}调用异常，本轮已停止；请检查模型配置后重试`
-          : `${who}响应未完整结束，本轮已停止，已有结果已保留`
-    return stripInternalCodes(detail.replace(/(?:SOURCING_ASSESSMENT_INCOMPLETE:\s*)?BROWSER_AGENT_MODEL_(?:TURN_TIMEOUT|INCOMPLETE|FAILED)(?::[^；;]*)?/, reason))
+        : `${who}响应未完整结束，本轮已停止，已有结果已保留`
+    return stripInternalCodes(detail.replace(/(?:SOURCING_ASSESSMENT_INCOMPLETE:\s*)?BROWSER_AGENT_MODEL_(?:TURN_TIMEOUT|INCOMPLETE)(?::[^；;]*)?/, reason))
   }
   if (/BROWSER_AGENT_REPEATED_FAILURE/.test(detail) && /SOURCING_ASSESSMENT_EVIDENCE_MISSING/.test(detail)) {
     return '候选人评分引用连续未通过原文核验，已停止该渠道，本次候选人未保存。'
@@ -154,9 +190,11 @@ function readableFallbackReason(raw: string | undefined): string | undefined {
 
 /** Older tasks stored a generic summary; their channel records retain the cause. */
 export function sourcingRunNotice(run: Pick<SourcingRun, 'detail' | 'channels'>): string {
+  const failed = run.channels.find(c => ['failed', 'stopped'].includes(c.status) && modelCallNotice(c.detail))
+  if (failed) return `${PLATFORMS[failed.platform].label} · ${sourcingChannelReason(failed.detail, failed.errorSummary)}`
   if (!/请查看渠道停止原因/.test(run.detail)) return sourcingChannelReason(run.detail)
   const reasons = run.channels.filter(channel => ['stopped', 'failed'].includes(channel.status))
-    .map(channel => `${PLATFORMS[channel.platform].label}：${sourcingChannelReason(channel.detail)}`)
+    .map(channel => `${PLATFORMS[channel.platform].label}：${sourcingChannelReason(channel.detail, channel.errorSummary)}`)
   return reasons.join('；') || stripInternalCodes(run.detail)
 }
 
@@ -173,11 +211,19 @@ export function sourcingConclusion(run: SourcingRun) {
   if (!['failed', 'stopped', 'unknown'].includes(run.status)) return
   if (run.status === 'unknown' || /OUTCOME_UNKNOWN|RESULT_UNKNOWN/.test(detail))
     return result('结果待核对', '平台操作结果尚未确认，已停止自动执行，避免重复操作')
-  if (/已手动停止|用户手动停止/.test(detail)) return result('手动停止', '本轮寻聘已按你的操作停止', false)
+  if (/触发风控保护/.test(detail)) return result('已自动暂停', '请先在平台完成安全验证或等待限制解除，再手动开始寻聘')
+  if (/已手动停止|用户手动停止|BROWSER_AGENT_CANCELLED|操作已取消/.test(detail)) return result('手动停止', '本轮寻聘已按你的操作停止', false)
   if (/需要登录或验证|登录已失效/.test(detail))
     return result('需处理', '请在招聘平台完成登录或验证后再开始寻聘')
   if (/no current window|当前没有打开的浏览器窗口/i.test(detail))
     return result('需处理', '请先打开浏览器窗口，再开始寻聘')
+  const modelError = modelErrorSummary(channel?.detail ?? '', channel?.errorSummary) ?? modelErrorSummary(run.detail)
+  if (modelError) {
+    const notice = result('异常中断', modelError)
+    return { ...notice, reason: truncateSummary(notice.reason) }
+  }
+  if (/BROWSER_AGENT_MODEL_(?:TURN_TIMEOUT|INCOMPLETE)/.test(detail))
+    return result('异常中断', sourcingChannelReason(channel?.detail || run.detail))
   const phase = /停止环节：([^；\n]{1,24})/.exec(detail)?.[1]
   return result('异常中断', KNOWN_ERROR_SUMMARIES.find(([pattern]) => pattern.test(detail))?.[1]
     ?? readableFallbackReason(channel?.detail)

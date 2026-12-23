@@ -34,7 +34,7 @@ test('stable skills across channels and changed filters, with current list gates
   const first = await prepare(position,'boss')
   assert.equal(first.requirements, undefined)
   const saved = await defineRubric(store,first,input)
-  assert.equal(saved.rubricVersion,4)
+  assert.equal(saved.rubricVersion,5)
   const updated = { ...position, city:'上海', basicRequirements:{ city:'上海', experience:'3–5年', education:'本科' } }
   for (const platform of position.platforms) {
     const next = await prepare(updated,platform)
@@ -166,4 +166,42 @@ test('v4 compact model output restores criterion IDs, evidence, confidence and i
   assert.equal(assessCandidate(criteria, result.assessments, text, 4).score, 87)
   assert.equal(result.assessments[0].quote, text)
   assert.equal(result.assessments[0].confidence, 'high')
+})
+
+test('validateCriteria allows trailing preference clause in core quote and aggregates rubric errors', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'rubric-agg-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const store = new Store(dir, 'demo')
+  const javaDesc = '扎实 Java 基础，熟悉面向对象、集合、多线程、IO、JVM 基础原理，理解 GC、类加载机制优先；人力资源行业背景加分'
+  const javaPos = { id: 'java-1', name: 'Java开发', city: '武汉市', description: javaDesc, basicRequirements: { city: '武汉市', experience: '3-5年', education: '本科' } }
+  const ok = await defineRubric(store, { position: javaPos, supplement: '' }, {
+    keyword: 'Java',
+    listCriteria: [],
+    supplementCoverage: [],
+    criteria: [
+      { id: 'java', label: 'Java 基础与 JVM 原理', quote: '扎实 Java 基础，熟悉面向对象、集合、多线程、IO、JVM 基础原理，理解 GC、类加载机制优先', tier: 'core', must: false, weight: 100, guide: { full: '深入掌握 Java 核心与 JVM', half: '了解基础语法', zero: '无 Java 经验' } },
+      { id: 'hr', label: '人力资源行业背景', quote: '人力资源行业背景加分', tier: 'bonus', must: false, weight: 5, guide: { full: '有人力资源行业经验', half: '接触过相关客户', zero: '无相关经验' } },
+      { id: 'verify1', label: '沟通能力', quote: '扎实 Java 基础', tier: 'verify', must: false, weight: 0, guide: { full: '好', half: '中', zero: '差' } },
+    ],
+  })
+  assert.equal(ok.criteria.length, 3)
+  assert.equal(ok.criteria.find(c => c.id === 'verify1')?.guide, undefined)
+  await assert.rejects(
+    defineRubric(store, { position: { ...javaPos, id: 'java-2' }, supplement: '' }, {
+      keyword: '不存在关键词',
+      listCriteria: [],
+      supplementCoverage: [],
+      criteria: [
+        { id: 'java', label: 'Java 基础与 JVM 原理', quote: '扎实 Java 基础，熟悉面向对象、集合、多线程、IO、JVM 基础原理，理解 GC、类加载机制优先', tier: 'core', must: false, weight: 80, guide: { full: '深入掌握 Java 核心与 JVM', half: '了解基础语法', zero: '无 Java 经验' } },
+        { id: 'hr', label: '人力资源行业背景', quote: '人力资源行业背景加分', tier: 'core', must: false, weight: 10, guide: { full: '有人力资源行业经验', half: '接触过相关客户', zero: '无相关经验' } },
+      ],
+    }),
+    err => {
+      assert.match(err.message, /SOURCING_RUBRIC_INVALID/)
+      assert.match(err.message, /当前90/)
+      assert.match(err.message, /hr 明确优先或加分/)
+      assert.match(err.message, /搜索关键词必须出自职位名称或要求/)
+      return true
+    },
+  )
 })

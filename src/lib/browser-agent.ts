@@ -1,3 +1,4 @@
+import { modelFailureDetail } from '../shared/model-error.js'
 import { randomUUID } from 'node:crypto'
 import { recruiterMessageSource as source } from './llm-message-source.js'
 import { BlockAssembler, createAssistantMessage, createToolResultMessage, createUserMessage,
@@ -27,6 +28,7 @@ export type BrowserAgentSeed = { name: string; args: Record<string, unknown>; va
 export type BrowserAgentOptions = {
   /** Host-admitted visual evidence, never embedded in goal/tool JSON or logs. */
   inputImages?: readonly { data: Uint8Array; mediaType: 'image/png'; name?: string }[]
+  optionalInputImages?: boolean
   imageAttachments?: readonly ImageBlock[]
   system: string
   goal: Record<string, unknown>
@@ -42,6 +44,8 @@ export type BrowserAgentOptions = {
   modelPurpose?: 'navigation' | 'assessment'
   /** Per-task assessment thinking mode: fast prefers none/off/minimal/low; deep prefers medium/high/max. */
   reasoningMode?: 'fast' | 'deep'
+  /** Navigation recovery only: let a 'deep' mode apply to navigation calls too (normally assessment-only). */
+  escalateReasoning?: boolean
   initialToolResults?: BrowserAgentSeed[]
   beforeTurn?: (signal: AbortSignal) => Promise<BrowserAgentSeed[]>
   /** Host-verified warning when a model turn is unusually slow or retries after max-tokens. */
@@ -52,6 +56,8 @@ export type BrowserAgentOptions = {
   isComplete?: () => boolean
   /** 进度回调；source=model 表示这是模型自述，不是已核验事实。 */
   onProgress?: (message: string, source?: 'model' | 'host') => Promise<void>
+  /** Read-only stream chunk observer for live UI feedback; never affects control flow. */
+  onStreamChunk?: (chunk: StreamChunk) => void
 }
 export type BrowserAgentResult = {
   status: 'completed' | 'stopped' | 'budget'
@@ -243,12 +249,28 @@ export async function runBrowserAgent(llm: Llm, route: Route, options: BrowserAg
               if (['text-delta', 'reasoning-delta', 'tool-call-delta', 'block-end'].includes(chunk.type)) firstContentMs ??= Date.now() - attemptStarted
               if (chunk.type === 'finish') finished = true
               assembler.push(chunk)
+              if (options.onStreamChunk) {
+                try { options.onStreamChunk(chunk) } catch { /* observer only */ }
+              }
             }
           })(), modelSignal)
         } catch (error) {
           log('warn', 'model_failed', { turn: turns, attempt: attempt + 1, durationMs: Date.now() - attemptStarted, firstChunkMs, firstContentMs, chunks, errorCode: errorCode(error) })
-          throw error
-        } finally { clearTimeout(modelTimer); clearTimeout(slowTimer); modelMs += Date.now() - attemptStarted }
+          if (modelSignal.aborted) throw error
+          throw failure(`BROWSER_AGENT_MODEL_FAILED: model=${route.model} ${modelFailureDetail(error)}`)
+        } finally {
+          clearTimeout(modelTimer); clearTimeout(slowTimer); modelMs += Date.now() - attemptStarted
+          options.logger?.recordTokenUsage?.({
+            module: 'browser_agent',
+            provider: route.provider,
+            model: route.model,
+            inputTokens: assembler.usage?.inputTokens,
+            outputTokens: assembler.usage?.outputTokens,
+            cacheReadTokens: assembler.usage?.cacheReadTokens,
+            cacheWriteTokens: assembler.usage?.cacheWriteTokens,
+            reasoningTokens: assembler.usage?.reasoningTokens,
+          })
+        }
         signal.throwIfAborted()
         if (finished && ['stop', 'tool-calls'].includes(assembler.finish.kind)) break
         // 适配层会把抛出的失败规范成 kind=error/aborted 的终止 finish 块，并带上
@@ -261,10 +283,10 @@ export async function runBrowserAgent(llm: Llm, route: Route, options: BrowserAg
           firstChunkMs, firstContentMs, chunks, finished, finishKind: reason.kind,
           ...(detail ? { failureCode: detail.code, failureStatus: detail.status,
             failureMessage: String(detail.message ?? '').slice(0, 300), providerRetryAfterMs: detail.providerRetryAfterMs } : {}) })
-        // 用户/宿主取消不重试；提供方失败与空流在同一轮内有界重试一次。
-        if (aborted || attempt === 1) {
+        // 服务端明确报错或取消时立即返回，仅对不完整输出保留一次重试。
+        if (detail || reason.kind === 'error' || aborted || attempt === 1) {
           throw failure(detail
-            ? `BROWSER_AGENT_MODEL_FAILED: model=${route.model} ${detail.code ?? reason.kind}${detail.status ? ` HTTP ${detail.status}` : ''} ${String(detail.message ?? '').slice(0, 200)}`
+            ? `BROWSER_AGENT_MODEL_FAILED: model=${route.model} ${modelFailureDetail(detail)}`
             : reason.kind === 'max-tokens' ? `BROWSER_AGENT_MODEL_INCOMPLETE: max-tokens model=${route.model}` : `BROWSER_AGENT_MODEL_INCOMPLETE: model=${route.model}`)
         }
         if (reason.kind === 'max-tokens' && options.onSlowModel) {

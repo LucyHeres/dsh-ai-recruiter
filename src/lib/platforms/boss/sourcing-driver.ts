@@ -1,3 +1,6 @@
+import { isPageBridgeUnavailable } from '../../sourcing/page-recovery.js'
+import { tryDismissObstruction } from '../../sourcing/obstruction.js'
+import { browserFailureCode } from '../../browser-errors.js'
 import type { BossFeed } from '../../../shared/sourcing.js'
 import { platformIdentityKey } from '../../candidate-identity.js'
 import { feedControls, feedDebugCandidates, feedPriority, selectedFeed } from './feeds.js'
@@ -7,7 +10,7 @@ import type { SourcingCard, SourcingDriver, SourcingDriverContext, ResumeLocator
 import { findPositionEvidence } from '../../position-evidence.js'
 import { positionBusinessIds, positionChoices, positionControl, positionNameMatches } from '../../position-controls.js'
 import { bossDocumentSelector, bossDocumentTitle, bossDocumentUrl, bossPositionMenu, bossPositionChoices, isBossRecommendationDocument, verifyBossDocumentPosition } from './search-evidence.js'
-import { sourcingEducationLevels, sourcingExperienceRange } from '../../sourcing-search.js'
+import { matchesExperienceOption, sourcingEducationLevels, sourcingExperienceRange } from '../../sourcing-search.js'
 import { readCandidate } from '../../candidate-entry.js'
 import { assertCandidateQuote } from '../../candidate-evidence.js'
 import { frameUrl, normalized, statesOf } from '../../page-actions.js'
@@ -16,7 +19,7 @@ import { bossDefinition } from './definition.js'
 import { isSourcingDocument, isSourcingEntry } from '../../sourcing/source.js'
 import type { GreetingJob } from '../../../shared/workbench.js'
 import { BossResumeDriver } from './resume-driver.js'
-import { bossProfileId, bossCandidateTextIdentity, extractBossNetworkCandidates, matchBossNetworkIdentity, type BossNetworkCandidate } from './candidate-identity.js'
+import { bossCandidateIdentity, bossProfileId, bossCandidateTextIdentity, extractBossNetworkCandidates, matchBossNetworkIdentity, type BossNetworkCandidate } from './candidate-identity.js'
 
 const readable = (item: any) => item.ref && !statesOf(item).some(state => ['hidden', 'invisible', 'blocked_by_dialog'].includes(state))
 const visible = (item: any, page: any) => readable(item) && (!item.bounds || !page.viewport
@@ -45,8 +48,10 @@ export class BossSourcingDriver implements SourcingDriver {
   private stalled = 0
   private readonly positionAttempts = new Set<string>()
   private readonly uiAppliedFilters = new Set<'city' | 'education' | 'experience'>()
+  private lastResponseCount = 0
   private readonly networkCandidates = new Map<string, BossNetworkCandidate>()
   private filtersPrepared = false
+  private filterHandoffAttempted = false
   constructor(private readonly context: SourcingDriverContext) {
     this.browser = new SourcingBrowser(context.broker, context.signal)
     this.resumes = new BossResumeDriver(context)
@@ -95,10 +100,22 @@ export class BossSourcingDriver implements SourcingDriver {
     return isBossRecommendationDocument(page)
   }
   private async awaitRecommendationList() {
-    for (let settle = 0; settle < 6; settle++) {
-      if (this.listReady(this.browser.page())) return
+    if (this.listReady(this.browser.page())) return
+    for (let settle = 0; settle < 14; settle++) {
       await delay(450, undefined, { signal: this.context.signal })
       await this.browser.snapshot('dom', true)
+      if (this.listReady(this.browser.page())) return
+      if (settle === 3 || settle === 9) {
+        const dismissed = await tryDismissObstruction({
+          broker: this.context.broker,
+          signal: this.context.signal,
+          reason: 'boss_recommendation_not_ready',
+          checkOuterFrame: true,
+          allowEscape: false,
+          log: this.context.log,
+        })
+        if (dismissed.dismissed && this.listReady(this.browser.page())) return
+      }
     }
     throw new SourcingHandoff('boss_recommendation_not_ready')
   }
@@ -148,9 +165,16 @@ export class BossSourcingDriver implements SourcingDriver {
   }
   private filterPanelControls(page: any) {
     const items = (page.items ?? []).filter((item: any) => clickable(item, page))
-    const confirm = items.find((item: any) => normalized(item.name) === '确定' && (!item.bounds || item.bounds.y > 100))
-    const clear = items.find((item: any) => normalized(item.name) === '清除' && (!item.bounds || item.bounds.y > 100))
+    const confirm = items.find((item: any) => /^(?:确定|完成|应用|查看)(?:\s*[·•(（]?\d+[)）]?)?$/.test(normalized(item.name)) && (!item.bounds || item.bounds.y > 100))
+    const clear = items.find((item: any) => /^(?:清除|清空|重置)$/.test(normalized(item.name)) && (!item.bounds || item.bounds.y > 100))
     return confirm && clear ? { confirm, clear, items } : undefined
+  }
+  private filterPanelHasOptions(panel: { items: any[] } | undefined, fields: readonly ('education' | 'experience')[]) {
+    if (!panel) return false
+    return fields.some(field => {
+      const allowedNames = field === 'education' ? BOSS_EDUCATION_OPTIONS : BOSS_EXPERIENCE_OPTIONS
+      return panel.items.some((item: any) => allowedNames.has(normalized(item.name)))
+    })
   }
   private async applyRecommendationFilters() {
     const expected = this.context.job.searchFilters ?? {}
@@ -164,23 +188,61 @@ export class BossSourcingDriver implements SourcingDriver {
     }
     const fields = (['education', 'experience'] as const).filter(field => !!expected[field])
     if (this.filtersPrepared || !fields.length) return
+    if (this.filterHandoffAttempted) {
+      if (this.filterPanelControls(this.page())) {
+        try {
+          await this.browser.execute('browser_press_key', { tabId: this.page().tabId, key: 'Escape' })
+          await delay(250, undefined, { signal: this.context.signal })
+          await this.browser.snapshot('dom', true)
+        } catch { /* Best-effort dismissal when degrading from filter handoff. */ }
+      }
+      this.filtersPrepared = true
+      return
+    }
+    const handoffFilters = (stage: string, extra: Record<string, unknown> = {}): never => {
+      const current = this.browser.page()
+      const currentPanel = this.filterPanelControls(current)
+      this.context.log?.('boss_filter_handoff', {
+        stage,
+        expectedFields: fields,
+        panelFound: !!currentPanel,
+        educationOptionCount: currentPanel ? currentPanel.items.filter((item: any) => BOSS_EDUCATION_OPTIONS.has(normalized(item.name))).length : 0,
+        experienceOptionCount: currentPanel ? currentPanel.items.filter((item: any) => BOSS_EXPERIENCE_OPTIONS.has(normalized(item.name))).length : 0,
+        ...extra,
+      })
+      this.filterHandoffAttempted = true
+      throw new SourcingHandoff('boss_filters_not_applied')
+    }
     let panel = this.filterPanelControls(page)
     if (!panel) {
       const trigger = (page.items ?? []).find((item: any) => clickable(item, page)
         && (!item.bounds || item.bounds.y <= 120)
         && /^筛选(?:\s*[·•\d]+)?$/.test(normalized(item.name)))
-      if (!trigger) return
+      if (!trigger) {
+        const hasFilterEntry = (page.items ?? []).some((item: any) => clickable(item, page)
+          && (!item.bounds || item.bounds.y <= 160)
+          && normalized(item.name).length <= 16
+          && !/\d+\s*年|\d{2}\s*岁/.test(normalized(item.name))
+          && (/(?:筛选|过滤条件)/.test(normalized(item.name))
+            || ['button', 'combobox', 'menuitem'].includes(item.role) && /^(?:工作)?经验$|^学历(?:要求)?$/.test(normalized(item.name))))
+        if (hasFilterEntry) handoffFilters('trigger_missing')
+        return
+      }
       await this.context.pacer?.beforeFilterClick(this.context.signal)
       await this.browser.click(trigger.ref)
-      for (let wait = 0; wait < 4 && !panel; wait++) {
-        panel = this.filterPanelControls(this.page())
-        if (panel) break
+      panel = this.filterPanelControls(this.page())
+      // Wait for BOTH panel footer (confirm/clear) AND filter options to finish rendering
+      // (cold BOSS pages render the drawer shell before /recommend/filters populates options).
+      for (let wait = 0; wait < 6 && !this.filterPanelHasOptions(panel, fields); wait++) {
         await delay(300, undefined, { signal: this.context.signal })
-        await this.browser.snapshot('dom', true)
+        await this.browser.snapshot('dom', wait < 4)
+        panel = this.filterPanelControls(this.page())
       }
-      if (!panel) return
+      if (!panel) handoffFilters('panel_not_opened')
+      if (!this.filterPanelHasOptions(panel, fields)) handoffFilters('panel_options_empty')
     }
     const appliedInPanel = new Set<'education' | 'experience'>()
+    let exactExperience = false
     for (const field of fields) {
       const allowedNames = field === 'education' ? BOSS_EDUCATION_OPTIONS : BOSS_EXPERIENCE_OPTIONS
       const levels = field === 'education' ? sourcingEducationLevels(expected.education!) : []
@@ -193,17 +255,25 @@ export class BossSourcingDriver implements SourcingDriver {
         const wanted = options.filter((option: any) => {
           const name = normalized(option.name)
           if (field === 'education') return levels.includes(name)
-          const actual = sourcingExperienceRange(name)
-          return !!range && !!actual && (range[0] === range[1] ? actual[0] <= range[0] && actual[1] >= range[1] : actual[0] < range[1] && actual[1] > range[0])
+          return matchesExperienceOption(range, name)
         })
         if (!wanted.length) break
         const extra = options.find((item: any) => statesOf(item).includes('selected') && !wanted.some((w: any) => w.ref === item.ref))
         const missing = wanted.find((item: any) => !statesOf(item).includes('selected'))
-        if (!extra && !missing) { appliedInPanel.add(field); break }
+        if (!extra && !missing) {
+          appliedInPanel.add(field)
+          // A wider platform bucket still requires checking each candidate's actual years.
+          if (range) {
+            const buckets: [number, number][] = wanted.map((option: any) => sourcingExperienceRange(option.name)!)
+            exactExperience = buckets.every(([min, max]) => min >= range[0] && max <= range[1])
+          }
+          break
+        }
         await this.context.pacer?.beforeFilterClick(this.context.signal)
         await this.browser.click((extra ?? missing).ref)
       }
     }
+    if (fields.some(field => !appliedInPanel.has(field))) handoffFilters('fields_incomplete', { appliedFields: [...appliedInPanel] })
     const recentPanel = this.filterPanelControls(this.page())
     const recentViewed = recentPanel?.items.find((item: any) => /^(?:过滤近14天查看|过滤近14天已看)$/.test(normalized(item.name)) && !statesOf(item).includes('selected'))
     if (recentViewed) {
@@ -221,20 +291,74 @@ export class BossSourcingDriver implements SourcingDriver {
       }
     }
     if (!this.filterPanelControls(this.page())) {
-      for (const field of appliedInPanel) this.uiAppliedFilters.add(field)
+      for (const field of appliedInPanel) {
+        if (field !== 'experience' || exactExperience) this.uiAppliedFilters.add(field)
+      }
       this.filtersPrepared = true
       this.view = undefined
       await this.awaitRecommendationList()
+      return
     }
+    handoffFilters('panel_not_closed', { appliedFields: [...appliedInPanel] })
   }
   async prepareSearch() {
-    if (this.page().dialogs?.length) throw new SourcingHandoff('boss_unexpected_startup_dialog')
+    const tabId = this.page().tabId
+    try {
+      return await this.prepareCurrentSearch()
+    } catch (error) {
+      this.context.signal.throwIfAborted()
+      if (!isPageBridgeUnavailable(error)) throw error
+    }
+    // A replaced frame can disappear for several snapshots. Rediscover it from
+    // the original tab every time, without replaying the interrupted click.
+    this.view = undefined
+    this.filtersPrepared = false
+    this.uiAppliedFilters.clear()
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await delay(450, undefined, { signal: this.context.signal })
+      try {
+        await this.browser.execute('browser_snapshot', { tabId, frameId: 0, format: 'dom', viewportOnly: true })
+        const top = this.page()
+        if (top.tabId !== tabId || !await this.enterRecommendationFrame(top)) continue
+        if (!this.listReady(this.page())) continue
+        return await this.prepareCurrentSearch()
+      } catch (error) {
+        this.context.signal.throwIfAborted()
+        if (!isPageBridgeUnavailable(error)) throw error
+      }
+    }
+    throw new Error('PAGE_BRIDGE_UNAVAILABLE: BOSS 推荐列表连接未恢复')
+  }
+  private async prepareCurrentSearch() {
+    if (this.page().dialogs?.length) {
+      await tryDismissObstruction({
+        broker: this.context.broker,
+        signal: this.context.signal,
+        reason: 'boss_unexpected_startup_dialog',
+        checkOuterFrame: false,
+        allowEscape: false,
+        log: this.context.log,
+      })
+      if (this.page().dialogs?.length) throw new SourcingHandoff('boss_unexpected_startup_dialog')
+    }
+    // Monitoring is forward-only. Start before position/filter actions load a new list.
+    await this.syncNetworkCandidates(this.page().tabId)
     await this.prepareRecommendationList()
     if (await this.resumes.dismissExisting()) {
       this.view = undefined
       await this.browser.snapshot('dom', true)
     }
-    if (this.page().dialogs?.length) throw new SourcingHandoff('boss_unexpected_startup_dialog')
+    if (this.page().dialogs?.length) {
+      await tryDismissObstruction({
+        broker: this.context.broker,
+        signal: this.context.signal,
+        reason: 'boss_unexpected_startup_dialog',
+        checkOuterFrame: true,
+        allowEscape: false,
+        log: this.context.log,
+      })
+      if (this.page().dialogs?.length) throw new SourcingHandoff('boss_unexpected_startup_dialog')
+    }
     const targets = this.targets()
     for (let step = 0; step < 3; step++) {
       if (this.documentProof() || this.position()) {
@@ -243,22 +367,51 @@ export class BossSourcingDriver implements SourcingDriver {
       }
       const page = this.page()
       const menu = bossPositionMenu(page)
-      const menuChoices = bossPositionChoices(page, targets.map(target => target.name || ''))
+      const positionCity = this.context.job.position?.city || this.context.job.position?.basicRequirements?.city || this.context.job.searchFilters?.city
+      const positionSalary = this.context.job.position?.basicRequirements?.salary
+      const menuChoices = bossPositionChoices(page, targets.map(target => target.name || ''), { city: positionCity, salary: positionSalary })
       const choices = page.items.filter((item: any) => visible(item, page) && !statesOf(item).some(state => ['selected', 'checked', 'current'].includes(state)) && ['tab', 'option', 'menuitem'].includes(item.role)
         && targets.some(target => normalized(item.name) === normalized(target.name)))
       const signature = hash({ url: bossDocumentUrl(page), title: bossDocumentSelector(page)?.name,
         options: (menu?.options ?? choices).map((item: any) => normalized(item.name)) })
       if (this.positionAttempts.has(signature)) throw new SourcingHandoff('boss_job_selection_stalled')
       this.positionAttempts.add(signature)
-      if (menu) await this.browser.click(requireSingle<any>(menuChoices, menuChoices.length ? 'boss_job_choices_ambiguous' : 'boss_job_choice_missing').ref)
-      else if (choices.length) await this.browser.click(requireSingle<any>(positionChoices(page, choices, targets), 'boss_job_choices_ambiguous').ref)
+      const clickTarget = async (ref: string) => {
+        try {
+          await this.browser.click(ref)
+        } catch (error) {
+          this.context.signal.throwIfAborted()
+          if (browserFailureCode(error) !== 'ELEMENT_OCCLUDED') throw error
+          const dismissed = await tryDismissObstruction({
+            broker: this.context.broker,
+            signal: this.context.signal,
+            reason: 'ELEMENT_OCCLUDED',
+            checkOuterFrame: true,
+            allowEscape: true,
+            log: this.context.log,
+          })
+          if (!dismissed.dismissed) throw error
+          this.positionAttempts.delete(signature)
+          return false
+        }
+        return true
+      }
+      let clicked: boolean
+      if (menu) clicked = await clickTarget(requireSingle<any>(menuChoices, menuChoices.length ? 'boss_job_choices_ambiguous' : 'boss_job_choice_missing').ref)
+      else if (choices.length) clicked = await clickTarget(requireSingle<any>(positionChoices(page, choices, targets), 'boss_job_choices_ambiguous').ref)
       else {
         // 顶部「职位名 _ 城市 薪资」自身就是招聘职位下拉触发器（没有独立的
         // 「不限职位」控件）。URL jobid 没能切到目标职位时，点它打开职位列表。
         const title = bossDocumentSelector(page)
         const triggers = page.items.filter((item: any) => visible(item, page) && positionControl(page, item) && !statesOf(item).includes('expanded')
           && (item.ref === title?.ref || item.role === 'combobox' && !['input', 'textarea'].includes(item.tagName) || ['button', 'combobox'].includes(item.role) && positionTriggers.test(normalized(item.name))))
-        await this.browser.click(requireSingle<any>(triggers, 'boss_job_selector_missing').ref)
+        clicked = await clickTarget(requireSingle<any>(triggers, 'boss_job_selector_missing').ref)
+      }
+      if (!clicked) continue
+      if ((menu || choices.length) && page.frameId) {
+        await delay(450, undefined, { signal: this.context.signal })
+        await this.browser.snapshot('dom', true)
+        await this.awaitRecommendationList()
       }
     }
     await this.applyRecommendationFilters()
@@ -457,6 +610,8 @@ export class BossSourcingDriver implements SourcingDriver {
   private async syncNetworkCandidates(tabId: number) {
     if (!this.context.readNetworkJson) return
     const responses = await this.context.readNetworkJson(tabId, /zhipin\.com\/wapi\/.*(?:geek|recommend|resume)/i).catch(() => [])
+    this.context.signal.throwIfAborted()
+    this.lastResponseCount = responses.length
     for (const resp of responses) {
       for (const entry of extractBossNetworkCandidates(resp.data)) {
         const key = entry.geekId ?? entry.encryptGeekId
@@ -495,7 +650,11 @@ export class BossSourcingDriver implements SourcingDriver {
     return locator
   }
   detailIdentity(name: string, resumeText: string) {
-    return matchBossNetworkIdentity(this.networkCandidates.values(), name, `${this.opened?.text ?? ''} ${resumeText}`)
+    const identity = matchBossNetworkIdentity(this.networkCandidates.values(), name, `${this.opened?.text ?? ''} ${resumeText}`)
+    this.context.log?.('boss_identity_lookup', { responseCount: this.lastResponseCount, networkCandidates: this.networkCandidates.size,
+      sameNameCount: [...this.networkCandidates.values()].filter(c => normalized(c.name) === normalized(name)).length,
+      matched: !!identity, cardSource: this.opened?.platformIdentity?.source ?? 'none' })
+    return identity
   }
   hasOpenResume(name?: string) { return this.resumes.hasOpen(name) }
   async returnToList() {
@@ -553,8 +712,21 @@ export class BossSourcingDriver implements SourcingDriver {
       && this.context.job.candidates.some(row => row.key === candidateKey && normalized(row.name) === targetName)
     if (!sameName && !refinedFromOpened) throw new SourcingHandoff('boss_greeting_owner_missing')
     await this.returnToList()
-    const card = requireSingle((await this.cards()).filter(card => card.sourceTab === this.opened!.sourceTab && card.sourceId === this.opened!.sourceId), 'boss_greeting_card_changed')
+    const cards = (await this.cards()).filter(card => card.sourceTab === this.opened!.sourceTab)
     const page = this.page(), position = this.proof()
+    const saved = this.context.job.candidates.find(row => row.platform === 'boss' && row.key === candidateKey)?.platformIdentity
+    const matches = cards.filter(card => card.sourceId === this.opened!.sourceId)
+    // Text and links can change on return. Only rebind a changed card with
+    // direct ID evidence on this snapshot, never by name or model inference.
+    if (saved && !matches.length) {
+      for (const candidate of cards.filter(c => normalized(c.name) === targetName)) {
+        const refs = [candidate.ref, ...candidate.evidenceRefs]
+        await this.context.broker.inspectRefs(page, refs, this.context.signal, true, true)
+        const current = bossCandidateIdentity(page, refs, this.context.broker)
+        if (current && platformIdentityKey('boss', current) === platformIdentityKey('boss', saved)) matches.push(candidate)
+      }
+    }
+    const card = requireSingle(matches, 'boss_greeting_card_changed')
     return { tabId: page.tabId, snapshotId: page.snapshotId, candidateKey, ref: card.ref, identityRef: card.ref,
       evidenceRefs: card.evidenceRefs, ...(card.profileRef ? { profileRef: card.profileRef } : {}), position: { ref: position.ref } }
   }

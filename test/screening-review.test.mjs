@@ -82,3 +82,25 @@ test('BOSS feed survives both rejected and accepted review projections, old rows
   assert.deepEqual((await service.sourcingScreening(query)).map(x => x.sourceTab), ['最新', undefined, '精选'])
   assert.equal((await service.sourcingScreening({ ...query, key })).sourceTab, '最新')
 })
+
+test('screeningWriter clears abandoned pending rows on reload/duplicate and never keeps stale pending alongside a new candidate', async t => {
+  const { job, store, service, query } = await fixture(t)
+  const write = screeningWriter(store, job)
+  const k1 = hash('zhao'), k2 = hash('wang'), k3 = hash('wu')
+  await write({ key: k1, name: '赵先生', platform: 'liepin', outcome: 'pending' })
+  await write.clearPending('liepin', k1)
+  assert.deepEqual(await service.sourcingScreening(query), [])
+
+  // Even if an earlier pending row was left behind without clearPending, a new pending candidate prunes it
+  await write({ key: k1, name: '赵先生', platform: 'liepin', outcome: 'pending' })
+  await write({ key: k2, name: '王先生', platform: 'liepin', outcome: 'pending' })
+  const rows = await service.sourcingScreening(query)
+  assert.deepEqual(rows.map(r => [r.name, r.outcome]), [['王先生', 'pending']])
+
+  // Accepted candidates whose screening row was originally pending are still projected as qualified
+  job.candidates.push({ key: k2, name: '王先生', platform: 'liepin', score: 86, coverage: 100 })
+  await store.put('sourcing-' + job.id, job)
+  await write({ key: k3, name: '吴先生', platform: 'liepin', outcome: 'pending' })
+  const after = await service.sourcingScreening(query)
+  assert.deepEqual(after.map(r => [r.name, r.outcome]), [['王先生', 'qualified'], ['吴先生', 'pending']])
+})

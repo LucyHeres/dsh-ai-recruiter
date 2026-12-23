@@ -15,7 +15,7 @@ export interface SourcingPosition {
   assessmentModelInfo?: { model: string; supportsThinkingOff: boolean; lowestEffort?: string; availableEfforts?: string[] }
 }
 export interface SourcingSearchFilters { city?: string; experience?: string; education?: string }
-export type SourcingRubricVersion = 2 | 3 | 4
+export type SourcingRubricVersion = 2 | 3 | 4 | 5
 export interface SourcingCriterion {
   id: string; label: string; quote: string; must: boolean; weight: number
   /** Absent on historical rubrics, which retain their original scoring. */
@@ -52,9 +52,11 @@ export interface CandidateListProfile {
   work: CandidateHistorySummary[]
   education: CandidateHistorySummary[]
 }
-export type BossFeed = '推荐' | '精选' | '最新'
+export type SourcingFeed = '推荐' | '精选' | '最新'
+export type BossFeed = SourcingFeed
+export type LiepinFeed = '推荐' | '最新'
 export interface SourcingCandidate {
-  sourceTab?: BossFeed
+  sourceTab?: SourcingFeed
   key: string; name: string; platform: Platform; profileUrl: string; sourceUrl: string; collectedAt: string
   /** Verified previous text-key formats, excluding mutable UI contact state. */
   identityAliases?: string[]
@@ -86,7 +88,7 @@ export interface SourcingJob extends WorkbenchJob {
   candidates: SourcingCandidate[]
   /** Verified identities read during list screening, including rejected candidates. */
   viewedCandidates?: Pick<SourcingCandidate, 'key' | 'platform' | 'identityAliases' | 'platformIdentity'>[]
-  channels: { platform: Platform; status: 'queued' | 'running' | 'completed' | 'stopped' | 'failed'; detail: string; candidateCount?: number; limit?: number }[]
+  channels: { platform: Platform; startedAt?: string; screeningStarted?: boolean; errorSummary?: string; status: 'queued' | 'running' | 'completed' | 'stopped' | 'failed'; detail: string; candidateCount?: number; limit?: number }[]
 }
 
 export interface SourcingRound {
@@ -107,7 +109,9 @@ export interface SourcingCandidateDetail {
 
 export interface CommunicationSyncResult {
   checked: number; matched: number; updated: number
-  platforms: { platform: Platform; matched: number; detail: string; status?: 'completed' | 'partial' | 'failed'; scanned?: number; unidentified?: number }[]
+  /** Newly persisted attachments only. Status-only platforms report receipts separately. */
+  newResumes: number
+  platforms: { platform: Platform; matched: number; newResumes?: number; newReceipts?: number; checked?: number; unresolvedRows?: number; detail: string; status?: 'completed' | 'partial' | 'failed'; scanned?: number; unidentified?: number }[]
 }
 
 export interface ReceivedResumeAttachment {
@@ -132,10 +136,23 @@ export interface PositionOverview extends JobOption { viewedCount: number; candi
 /** Kept separate from talent results and greeting eligibility. */
 export type ScreeningOutcome = 'pending' | 'list_mismatch' | 'list_unknown' | 'unreadable' | 'assessment_timeout' | 'assessment_failed' | 'filter_mismatch'
   | 'filter_unknown' | 'hard_conflict' | 'insufficient' | 'core_cutoff' | 'low_score' | 'qualified'
+export interface LiveEvalItem {
+  criterionId: string
+  label: string
+  state: 'match' | 'partial' | 'mismatch' | 'unknown'
+  reason: string
+}
+export interface LiveEvaluationProgress {
+  seq: number
+  total: number
+  done: number
+  latest: LiveEvalItem
+}
 export interface ScreeningSummary {
   sourceTab?: BossFeed
   key: string; name: string; platform: Platform; outcome: ScreeningOutcome
   score?: number; coverage?: number; historical?: boolean; reason?: string
+  liveEval?: LiveEvaluationProgress
 }
 export interface ScreeningReview extends ScreeningSummary {
   listAssessments?: SourcingListAssessment[]

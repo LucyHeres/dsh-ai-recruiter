@@ -704,3 +704,30 @@ test('bootstrap uses a unique configured entry among allowed tabs and preserves 
     if (expected) assert.equal(seeds[1].args.tabId, expected)
   }
 })
+
+test('ELEMENT_OCCLUDED inside an iframe automatically observes outer frameId=0 when no close control is in the iframe', async () => {
+  let generation = 0
+  const f = fixture([], async (name, args) => {
+    if (name === 'browser_snapshot') {
+      const fid = args.frameId ?? 0
+      return {
+        ...page(`s${++generation}`, 7, `${origin}/list`, fid === 0 ? ['outer-close'] : ['inner-btn']),
+        frameId: fid,
+        format: args.format ?? 'dom',
+        items: fid === 0
+          ? [{ ref: 'outer-close', role: 'button', name: '关闭', states: [] }]
+          : [{ ref: 'inner-btn', role: 'button', name: '销售经理', states: ['occluded'] }],
+      }
+    }
+    if (name === 'browser_inspect_element') return { item: { ref: 'inner-btn', role: 'button', name: '销售经理', states: ['occluded'] }, element: { tagName: 'button' } }
+    throw new Error('ELEMENT_OCCLUDED')
+  })
+  await f.execute('browser_snapshot', { tabId: 7, frameId: 5 })
+  assert.equal(f.broker.currentPage().frameId, 5)
+  const recovery = await tool(f.broker, 'browser_click').recover(new Error('ELEMENT_OCCLUDED'), { tabId: 7, snapshotId: 's1', ref: 'inner-btn' }, f.controller.signal)
+  assert.deepEqual(recovery.obstruction, { blockedFrameId: 5, activeFrameId: 0, returnFrameId: 5 })
+  assert.equal(recovery.snapshot.frameId, 0)
+  assert.equal(recovery.iframeSnapshot.frameId, 5)
+  assert.equal(f.broker.currentPage().frameId, 0, 'outer frame should be active so the model can immediately close the popup')
+  assert.match(recovery.note, /frameId=0/)
+})

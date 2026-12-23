@@ -158,10 +158,36 @@ test('reasoningMode switches assessment between fast and deep without changing n
   assert.equal(f.requests[2].reasoningEffort, 'medium', 'deep mode selects medium/high when requested')
 })
 
+test('escalateReasoning lets navigation recovery think harder; plain navigation stays fast', async () => {
+  const f = fixture({}, ['off', 'low', 'medium', 'high'])
+  const run = f.create()
+  const opts = () => ({ system: 'test', goal: {}, tools: [], signal: new AbortController().signal, maxTurns: 1, modelPurpose: 'navigation' })
+  await run({ ...opts(), reasoningMode: 'deep', escalateReasoning: true })
+  await run({ ...opts() })
+  assert.equal(f.requests[0].reasoningEffort, 'medium')
+  assert.equal(f.requests[1].reasoningEffort, 'off')
+})
+
 test('inspectAssessmentModelInfo honestly reports whether the active model supports turning thinking off', async () => {
   const noOff = await inspectAssessmentModelInfo({ get: name => ({ llm: { resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] } }) }, agentDefaultModel: { currentSelection: () => ({ provider: 'opencode-go', model: 'deepseek-v4.1-flash' }) } }[name]) })
   assert.deepEqual(noOff, { model: 'deepseek-v4.1-flash', supportsThinkingOff: false, lowestEffort: 'low', availableEfforts: ['low', 'high', 'max'] })
 
   const hasOff = await inspectAssessmentModelInfo({ get: name => ({ llm: { resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'high' }] } }) }, agentDefaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) } }[name]) })
   assert.deepEqual(hasOff, { model: 'deepseek-chat', supportsThinkingOff: true, lowestEffort: 'off', availableEfforts: ['off', 'low', 'high'] })
+})
+
+test('optionalInputImages degrades silently when the active model does not declare image input', async () => {
+  const f = fixture({}, ['low'])
+  const run = f.create()
+  const png = new Uint8Array([137, 80, 78, 71])
+  await assert.rejects(() => run({
+    system: 'test', goal: {}, tools: [], signal: new AbortController().signal, maxTurns: 1,
+    inputImages: [{ data: png, mediaType: 'image/png', name: 'strict.png' }],
+  }), /RESUME_VISION_MODEL_REQUIRED/)
+  await run({
+    system: 'test', goal: {}, tools: [], signal: new AbortController().signal, maxTurns: 1,
+    inputImages: [{ data: png, mediaType: 'image/png', name: 'recovery.png' }],
+    optionalInputImages: true,
+  })
+  assert.equal(f.requests.length, 1)
 })

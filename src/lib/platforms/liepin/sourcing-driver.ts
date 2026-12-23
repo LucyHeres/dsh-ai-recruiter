@@ -1,8 +1,10 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { randomInt } from 'node:crypto'
+import type { LiepinFeed } from '../../../shared/sourcing.js'
 import { belongsToResumeDialog } from '../../resume-detail-identity.js'
 import { platformIdentityKey } from '../../candidate-identity.js'
 import { liepinCandidateIdentity } from './candidate-identity.js'
+import { LIEPIN_FEED_ORDER, isLiepinFeedActiveNode, liepinFeedControls, liepinFeedDebugCandidates, liepinFeedRelatedRefs, selectedLiepinFeed } from './feeds.js'
 import { LiepinSearchEvidence } from './search-evidence.js'
 import { SourcingBrowser, SourcingHandoff, requireSingle } from '../../sourcing/browser.js'
 import type { ResumeLocator, SearchConfirmation, SourcingCard, SourcingDriver, SourcingDriverContext } from '../../sourcing/types.js'
@@ -11,7 +13,7 @@ import { verifyPositionEvidence } from '../../position-evidence.js'
 import { positionChoices, positionNameMatches } from '../../position-controls.js'
 import { assertCandidateQuote } from '../../candidate-evidence.js'
 import { normalized, statesOf } from '../../page-actions.js'
-import { sourcingEducationLevels, sourcingExperienceRange, verifySourcingSearchFilters } from '../../sourcing-search.js'
+import { matchesExperienceOption, sourcingEducationLevels, sourcingExperienceRange, verifySourcingSearchFilters } from '../../sourcing-search.js'
 import { greetingLabels, completedGreetingLabels } from '../../recruitment-controls.js'
 import { sourcingMode, isSourcingEntry } from '../../sourcing/source.js'
 import { liepinDefinition } from './definition.js'
@@ -28,6 +30,7 @@ const inViewport = (item: any, page: any) => {
 }
 const hasClass = (node: any, name: string) => String(node?.attributes?.class ?? '').split(/\s+/).some(token => token === name || token.startsWith(`${name}--`))
 const nameOf = (text: string) => /(?:^|\s)([\u4e00-\u9fffA-Za-z·*＊]{1,16})\s*(?=\d{2}\s*岁)/.exec(text)?.[1]
+const endLabel = /^(?:没有更多|无更多|暂无更多|暂无.*(?:数据|记录|推荐|人才|简历|结果)|没有.*(?:数据|记录|推荐|人才|简历|结果)|没有符合|已经?到底|到底了|已到.*(?:末尾|底部|最后)|已.*最后一页|已加载全部|已全部加载|已展示全部)/
 
 /** Known Liepin component semantics, paths and navigation live together here.
  * Decisions are re-derived from each current snapshot; no cached coordinates,
@@ -40,6 +43,11 @@ export class LiepinSourcingDriver implements SourcingDriver {
   private stalledAdvances = 0
   private stalledSignature?: string
   private openedSource?: string
+  private openedTab?: LiepinFeed
+  private feed?: LiepinFeed
+  private feedsInitialized = false
+  private feedsDiscovered = false
+  private remainingFeeds: LiepinFeed[] = []
   private cardView?: { page: any; cards: SourcingCard[] }
   private readonly recommendation: boolean
   private readonly entry: string
@@ -114,7 +122,10 @@ export class LiepinSourcingDriver implements SourcingDriver {
     this.page()
     await dismissLiepinPromotion(this.browser, this.context.progress)
     if (this.recommendation) return this.prepareRecommendation()
-    if (this.page().dialogs?.length) await this.returnToList()
+    if (this.page().dialogs?.length) {
+      if (this.page().dialogs.some((dialog: any) => /工作经历|项目经历|项目经验/.test(dialog.text ?? ''))) await this.returnToList()
+      else throw new SourcingHandoff('search_dialog_requires_interpretation')
+    }
     await this.revealSearchHeader()
     let positionReady = false
     for (let step = 0; step < 6; step++) {
@@ -156,10 +167,7 @@ export class LiepinSourcingDriver implements SourcingDriver {
         } else {
           const range = sourcingExperienceRange(value)
           if (!range) throw new SourcingHandoff('experience_range_unknown')
-          wanted = controls.filter(c => {
-            const actual = sourcingExperienceRange(c.name)
-            return actual && !/不限/.test(c.name) && (range[0] === range[1] ? actual[0] <= range[0] && actual[1] >= range[1] : actual[0] < range[1] && actual[1] > range[0])
-          })
+          wanted = controls.filter(c => matchesExperienceOption(range, c.name))
           if (!wanted.length) throw new SourcingHandoff('experience_options_missing')
         }
         const missing = wanted.find(c => !c.selected)
@@ -180,7 +188,45 @@ export class LiepinSourcingDriver implements SourcingDriver {
     this.stalledAdvances = 0
     return proof
   }
+  private async applyRecommendationFilters(dialog?: any) {
+    const expected = this.context.job.searchFilters ?? {}
+    const missing = (await this.controls())
+    const fields = (['education', 'experience'] as const).filter(field => {
+      if (!expected[field]) return false
+      const proofs = missing.filter(c => c.kind === 'filter' && c.field === field && c.selected).map(c => ({ field, ref: c.ref, quote: c.name, state: 'applied' as const }))
+      try { verifySourcingSearchFilters(this.evidence.filterPage(this.page(), proofs), { [field]: expected[field] }, proofs); return false } catch { return true }
+    })
+    if (fields.length || dialog) {
+      const triggers = this.page().items.filter((item: any) => readable(item) && item.role === 'button' && recommendationFilterLabel(item.name))
+      if (dialog || triggers.length === 1) {
+        if (!dialog) await this.browser.click(triggers[0].ref)
+        if (!recommendationFilterDialog(this.page())) throw new SourcingHandoff('recommendation_filter_dialog_changed')
+        for (const field of fields) for (let step = 0; step < 10; step++) {
+          const options = (await this.controls()).filter(c => c.kind === 'filter' && c.field === field && c.active)
+          const levels = field === 'education' ? sourcingEducationLevels(expected.education!) : []
+          const range = field === 'experience' ? sourcingExperienceRange(expected.experience!) : undefined
+          const wanted = options.filter(option => field === 'education'
+            ? levels.some(level => option.name.includes(level)) || levels.includes('硕士') && /MBA|EMBA/.test(option.name)
+            : matchesExperienceOption(range, option.name))
+          if (!wanted.length) break // Unsupported page narrowing is checked per candidate instead.
+          const change = options.find(c => c.selected && !/不限/.test(c.name) && !wanted.some(w => w.ref === c.ref)) ?? wanted.find(c => !c.selected)
+          if (!change) break
+          await this.context.pacer?.beforeFilterClick(this.context.signal)
+          await this.browser.click(change.ref)
+          if (step === 9) throw new SourcingHandoff('recommendation_filter_no_progress')
+        }
+        const confirms = (await this.controls()).filter(c => c.kind === 'confirm' && c.active && this.page().items.find((item: any) => item.ref === c.ref)?.role === 'button')
+        await this.context.pacer?.beforeFilterClick(this.context.signal)
+        await this.browser.click(requireSingle(confirms, 'recommendation_filter_confirmation_ambiguous').ref)
+        if (this.page().dialogs?.length) throw new SourcingHandoff('recommendation_filter_commit_unconfirmed')
+      }
+    }
+  }
   private async prepareRecommendation(): Promise<SearchConfirmation> {
+    this.feedsInitialized = false
+    this.feedsDiscovered = false
+    this.feed = undefined
+    this.remainingFeeds = []
     const dialog = recommendationFilterDialog(this.page())
     if (dialog) {
       const targets = this.context.job.platformJobs?.liepin?.length ? this.context.job.platformJobs.liepin : [{ id: '', name: this.context.job.jobName || '' }]
@@ -205,41 +251,143 @@ export class LiepinSourcingDriver implements SourcingDriver {
       await this.browser.click(requireSingle<any>(positionChoices(page, options, targets, undefined, liepinDefinition.positionAlias), 'recommendation_job_choices_ambiguous').ref)
     }
     if (!ready) throw new SourcingHandoff('recommendation_position_unverified')
-    const expected = this.context.job.searchFilters ?? {}
-    const missing = (await this.controls())
-    const fields = (['education', 'experience'] as const).filter(field => {
-      if (!expected[field]) return false
-      const proofs = missing.filter(c => c.kind === 'filter' && c.field === field && c.selected).map(c => ({ field, ref: c.ref, quote: c.name, state: 'applied' as const }))
-      try { verifySourcingSearchFilters(this.evidence.filterPage(this.page(), proofs), { [field]: expected[field] }, proofs); return false } catch { return true }
-    })
-    if (fields.length || dialog) {
-      const triggers = this.page().items.filter((item: any) => readable(item) && item.role === 'button' && recommendationFilterLabel(item.name))
-      if (dialog || triggers.length === 1) {
-        if (!dialog) await this.browser.click(triggers[0].ref)
-        if (!recommendationFilterDialog(this.page())) throw new SourcingHandoff('recommendation_filter_dialog_changed')
-        for (const field of fields) for (let step = 0; step < 10; step++) {
-          const options = (await this.controls()).filter(c => c.kind === 'filter' && c.field === field && c.active)
-          const levels = field === 'education' ? sourcingEducationLevels(expected.education!) : []
-          const range = field === 'experience' ? sourcingExperienceRange(expected.experience!) : undefined
-          const wanted = options.filter(option => field === 'education'
-            ? levels.some(level => option.name.includes(level)) || levels.includes('硕士') && /MBA|EMBA/.test(option.name)
-            : range && !/不限/.test(option.name) && (() => { const actual = sourcingExperienceRange(option.name); return actual && actual[0] <= range[1] && actual[1] >= range[0] })())
-          if (!wanted.length) break // Unsupported page narrowing is checked per candidate instead.
-          const change = options.find(c => c.selected && !/不限/.test(c.name) && !wanted.some(w => w.ref === c.ref)) ?? wanted.find(c => !c.selected)
-          if (!change) break
-          await this.context.pacer?.beforeFilterClick(this.context.signal)
-          await this.browser.click(change.ref)
-          if (step === 9) throw new SourcingHandoff('recommendation_filter_no_progress')
-        }
-        const confirms = (await this.controls()).filter(c => c.kind === 'confirm' && c.active && this.page().items.find((item: any) => item.ref === c.ref)?.role === 'button')
-        await this.context.pacer?.beforeFilterClick(this.context.signal)
-        await this.browser.click(requireSingle(confirms, 'recommendation_filter_confirmation_ambiguous').ref)
-        if (this.page().dialogs?.length) throw new SourcingHandoff('recommendation_filter_commit_unconfirmed')
-      }
-    }
+    await this.applyRecommendationFilters(dialog)
     const proof = await this.searchProof()
     this.listDocument = this.page().documentId; this.stalledAdvances = 0
     return proof
+  }
+  private async activeFeed(page: any): Promise<LiepinFeed | undefined> {
+    const selected = selectedLiepinFeed(page)
+    if (selected) return selected
+    const controls = [...liepinFeedControls(page)]
+    if (!controls.length) return
+    const broker = this.context.broker
+    const groups = controls.map(([feed, item]) => ({ feed, item, refs: liepinFeedRelatedRefs(page, feed, item) }))
+    const allRefs = [...new Set(groups.flatMap(group => group.refs))]
+    await broker.inspectRefs(page, allRefs, this.context.signal, true, true)
+    const direct = groups.filter(group => group.refs.some(ref => isLiepinFeedActiveNode(broker.getInspection(page, ref)?.element)))
+    if (direct.length === 1) return direct[0]!.feed
+    const ancestorRefSets = groups.map(group => new Set(
+      group.refs.flatMap(ref => (broker.getInspection(page, ref)?.ancestors ?? []).slice(0, 2).map((n: any) => n?.ref).filter(Boolean)),
+    ))
+    const byAncestor = groups.filter((group, index) =>
+      group.refs.some(ref => (broker.getInspection(page, ref)?.ancestors ?? []).slice(0, 2).some((node: any) =>
+        isLiepinFeedActiveNode(node) && (!node?.ref || !ancestorRefSets.some((set, other) => other !== index && set.has(node.ref))),
+      )),
+    )
+    return byAncestor.length === 1 ? byAncestor[0]!.feed : undefined
+  }
+  private feedSignature(page: any) {
+    const labels = new Set([...greetingLabels('liepin'), ...completedGreetingLabels])
+    return hash((page.items ?? []).filter((item: any) => inViewport(item, page) && (labels.has(normalized(item.name)) || endLabel.test(normalized(item.name))))
+      .map((item: any) => item.context?.text ?? item.name))
+  }
+  private hasCardsOrEnd(page: any) {
+    const labels = new Set([...greetingLabels('liepin'), ...completedGreetingLabels])
+    return (page.items ?? []).some((item: any) => inViewport(item, page)
+      && (labels.has(normalized(item.name)) && item.context?.text || endLabel.test(normalized(item.name))))
+  }
+  private async revealRecommendationFeeds(target: LiepinFeed) {
+    const hasVisibleTarget = (page: any) => {
+      const control = liepinFeedControls(page).get(target)
+      return !!control && inViewport(control, page)
+    }
+    if (hasVisibleTarget(this.page())) return
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const page = this.page(), scrollY = Number(page.viewport?.scrollY)
+      if (!Number.isFinite(scrollY) || scrollY <= 0) break
+      await this.browser.execute('browser_scroll', { tabId: page.tabId, deltaY: -Math.ceil(scrollY), purpose: 'navigation' })
+      await this.browser.snapshot('dom', true)
+      await dismissLiepinPromotion(this.browser, this.context.progress)
+      if (hasVisibleTarget(this.page())) return
+    }
+    if (hasVisibleTarget(this.page())) return
+    await this.browser.snapshot('dom', false)
+    const full = this.page()
+    const control = liepinFeedControls(full).get(target)
+    const y = Number(control?.bounds?.y), height = Number(full.viewport?.height)
+    if (control && Number.isFinite(y) && height > 0 && (y < 0 || y >= height)) {
+      await this.browser.execute('browser_scroll', { tabId: full.tabId, deltaY: Math.round(y - height / 3), purpose: 'navigation' })
+      await this.browser.snapshot('dom', true)
+      await dismissLiepinPromotion(this.browser, this.context.progress)
+    } else {
+      await this.browser.snapshot('dom', true)
+    }
+  }
+  private async switchFeed(target: LiepinFeed): Promise<SearchConfirmation> {
+    await this.revealRecommendationFeeds(target)
+    const page = this.page()
+    const control = liepinFeedControls(page).get(target)
+    if (!control || page.dialogs?.length) throw new SourcingHandoff('liepin_feed_missing')
+    const before = this.feedSignature(page)
+    await this.context.pacer?.beforeFilterClick(this.context.signal)
+    await this.browser.click(control.ref)
+    this.cardView = undefined
+    this.stalledAdvances = 0
+    this.stalledSignature = undefined
+    this.feed = undefined
+    for (let attempt = 0; attempt < 12; attempt++) {
+      await delay(250, undefined, { signal: this.context.signal })
+      await this.browser.snapshot('dom', true)
+      await dismissLiepinPromotion(this.browser, this.context.progress)
+      const current = this.page()
+      if (current.dialogs?.length) throw new SourcingHandoff('liepin_feed_dialog')
+      const selected = selectedLiepinFeed(current) ?? (attempt >= 2 ? await this.activeFeed(current) : undefined)
+      if (selected && selected !== target) continue
+      const changed = this.feedSignature(current) !== before
+      if (!changed && (!selected && attempt < 6 || selected && attempt < 3)) continue
+      if (!this.hasCardsOrEnd(current)) continue
+      await this.revealSearchHeader()
+      await this.applyRecommendationFilters()
+      const proof = await this.searchProof()
+      this.feed = target
+      this.listDocument = this.page().documentId
+      return proof
+    }
+    throw new SourcingHandoff('liepin_feed_unconfirmed')
+  }
+  // Stay on the current feed without pre-switching tabs; advance() moves to the
+  // next available feed in order only after the current list reaches the bottom.
+  async prepareBatch(): Promise<SearchConfirmation | undefined> {
+    if (!this.recommendation) return undefined
+    const page = this.page()
+    if (this.feedsDiscovered) {
+      const current = selectedLiepinFeed(page) ?? (this.stalledAdvances >= 2 ? await this.activeFeed(page) : undefined)
+      if (current && current !== this.feed && this.remainingFeeds.includes(current)) {
+        this.remainingFeeds = this.remainingFeeds.filter(tab => tab !== this.feed)
+        this.feed = current
+        this.cardView = undefined
+        this.stalledAdvances = 0
+        this.stalledSignature = undefined
+        await this.revealSearchHeader()
+        await this.applyRecommendationFilters()
+        const proof = await this.searchProof()
+        this.listDocument = this.page().documentId
+        return proof
+      }
+      return undefined
+    }
+    const controls = liepinFeedControls(page)
+    if (this.feedsInitialized && controls.size < 2) return undefined
+    this.feedsInitialized = true
+    this.feed = await this.activeFeed(page)
+    const inspectedClasses = [...controls].map(([feed, item]) => ({
+      feed, ref: item.ref,
+      cls: this.context.broker.getInspection(page, item.ref)?.element?.attributes?.class ?? null,
+    }))
+    this.context.log?.('liepin_feeds_detected', {
+      feeds: [...controls.keys()],
+      activeFeed: this.feed ?? null,
+      inspectedClasses,
+      ...(controls.size < 2 ? { feedCandidates: liepinFeedDebugCandidates(page) } : {}),
+    })
+    if (controls.size >= 2) {
+      this.feedsDiscovered = true
+      this.remainingFeeds = [...LIEPIN_FEED_ORDER]
+        .filter(tab => controls.has(tab))
+        .sort((a, b) => Number(b === this.feed) - Number(a === this.feed))
+    }
+    return undefined
   }
   async cards(options: { refresh?: boolean } = {}): Promise<SourcingCard[]> {
     await dismissLiepinPromotion(this.browser, this.context.progress)
@@ -262,7 +410,7 @@ export class LiepinSourcingDriver implements SourcingDriver {
     for (const ms of [200, 400, 800, 1600, 2400]) {
       const page = this.page()
       if (page.dialogs?.length || page.items.some((i: any) => readable(i) &&
-        ([...greetingLabels('liepin'), ...completedGreetingLabels].includes(normalized(i.name)) || /^(?:没有更多|暂无.*(?:人才|简历|结果)|没有符合|已.*最后一页)/.test(normalized(i.name))))) break
+        ([...greetingLabels('liepin'), ...completedGreetingLabels].includes(normalized(i.name)) || endLabel.test(normalized(i.name))))) break
       await delay(ms, undefined, { signal: this.context.signal })
       await this.browser.snapshot('dom', true)
     }
@@ -275,11 +423,13 @@ export class LiepinSourcingDriver implements SourcingDriver {
     this.cardView = { page: this.page(), cards: full }
     return full
   }
-  private hasEnd(page: any) { return page.items.some((i: any) => inViewport(i, page)
-    && /^(?:没有更多|暂无.*(?:人才|简历|结果)|没有符合|已.*最后一页)/.test(normalized(i.name))) }
+  private hasEnd(page: any) { return page.items.some((i: any) => inViewport(i, page) && endLabel.test(normalized(i.name))) }
   private async visibleCards(page: any): Promise<SourcingCard[]> {
     if (page.dialogs?.length) throw new SourcingHandoff('list_has_dialog')
     if (this.listDocument && page.documentId !== this.listDocument) throw new SourcingHandoff('list_document_changed')
+    const observedTab = this.recommendation ? selectedLiepinFeed(page) : undefined
+    const sourceTab = this.recommendation ? (observedTab ?? this.feed) : undefined
+    if (this.recommendation && this.feed && observedTab && observedTab !== this.feed) throw new SourcingHandoff('liepin_feed_changed')
     const result: SourcingCard[] = []
     const labels = new Set([...greetingLabels('liepin'), ...completedGreetingLabels])
     for (const item of page.items.filter((i: any) => inViewport(i, page) && labels.has(normalized(i.name)))) {
@@ -322,7 +472,7 @@ export class LiepinSourcingDriver implements SourcingDriver {
       const identity = liepinCandidateIdentity(page, [ref], this.context.broker)
       const sourceId = identity ? platformIdentityKey('liepin', identity) : hash({ name, text })
       if (result.some(r => r.sourceId === sourceId)) continue
-      result.push({ sourceId, name, text, ref, openRef: anchor.ref, evidenceRefs })
+      result.push({ ...(sourceTab ? { sourceTab } : {}), sourceId, name, text, ref, openRef: anchor.ref, evidenceRefs })
       if (result.length >= 30) break
     }
     return result
@@ -331,6 +481,7 @@ export class LiepinSourcingDriver implements SourcingDriver {
     const page = this.page()
     assertCandidateQuote(page, { ref: card.ref, name: card.name, evidenceRefs: card.evidenceRefs })
     this.openedSource = card.sourceId
+    this.openedTab = card.sourceTab as LiepinFeed | undefined
     const anchor = page.items.find((i: any) => i.ref === card.openRef)
     const y = Number(anchor?.bounds?.y), height = Number(page.viewport?.height)
     if (Number.isFinite(y) && height > 0 && (y < 0 || y >= height)) {
@@ -411,8 +562,18 @@ export class LiepinSourcingDriver implements SourcingDriver {
   async advance() {
     const cards = await this.cards({ refresh: false })
     const page = this.page()
-    const ends = page.items.filter((i: any) => inViewport(i, page) && /^(?:没有更多|暂无.*(?:人才|简历|结果)|没有符合|已.*最后一页)/.test(normalized(i.name)))
-    if (ends.length === 1) return { exhaustion: { tabId: page.tabId, snapshotId: page.snapshotId, ref: ends[0].ref, quote: normalized(ends[0].name).slice(0, 300) } }
+    const ends = page.items.filter((i: any) => inViewport(i, page) && endLabel.test(normalized(i.name)))
+    if (ends.length > 0 && this.recommendation && this.feed) {
+      const currentFeed = this.feed
+      this.remainingFeeds = this.remainingFeeds.filter(tab => tab !== currentFeed)
+      if (this.remainingFeeds.length > 0) {
+        const nextFeed = this.remainingFeeds[0]!
+        await this.context.progress?.(`「${currentFeed}」已滑到底，正在切换至「${nextFeed}」列表`)
+        const confirmation = await this.switchFeed(nextFeed)
+        return { confirmation }
+      }
+    }
+    if (ends.length > 0) return { exhaustion: { tabId: page.tabId, snapshotId: page.snapshotId, ref: ends[0]!.ref, quote: normalized(ends[0]!.name).slice(0, 300) } }
     // Timers, online hints, item counts and document scroll coordinates cannot
     // prove that the candidate list advanced. Only the visible identities do.
     const signature = hash(cards.map(card => card.sourceId).sort())
@@ -462,7 +623,9 @@ export class LiepinSourcingDriver implements SourcingDriver {
     // evidence have the same shape as preflight, then use the sole write hook.
     await this.returnToList()
     const cards = await this.cards()
-    const card = requireSingle(cards.filter(c => c.sourceId === this.openedSource && (c.name === name || normalized(c.text).includes(normalized(name)))), 'greeting_card_ambiguous')
+    const card = requireSingle(cards.filter(c => c.sourceId === this.openedSource
+      && (!this.openedTab || c.sourceTab === this.openedTab)
+      && (c.name === name || normalized(c.text).includes(normalized(name)))), 'greeting_card_ambiguous')
     const page = this.page()
     const target = requireSingle<any>(page.items.filter((i: any) => i.ref === card.ref), 'greeting_target_missing')
     // returnToList already revalidated all search filters. The DOM card tree

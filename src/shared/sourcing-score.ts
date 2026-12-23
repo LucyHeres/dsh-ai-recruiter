@@ -1,6 +1,11 @@
 import type { SourcingRubricVersion, SourcingAssessment, SourcingCandidate, SourcingCriterion } from './sourcing.js'
 
-export const SOURCING_RUBRIC_VERSION = 4
+const PARTIAL_TIER_RATIO = { near: 0.90, high: 0.75, mid: 0.5, low: 0.25 } as const
+export function partialTierPoints(weight: number, tier: keyof typeof PARTIAL_TIER_RATIO = 'mid') {
+  return Math.max(0.5, Math.min(weight - 0.5, Math.round(weight * PARTIAL_TIER_RATIO[tier] * 2) / 2))
+}
+
+export const SOURCING_RUBRIC_VERSION = 5
 export const SOURCING_MIN_ASSESSED_WEIGHT = 70
 export const SOURCING_MAX_BONUS = 10
 export const SOURCING_MAX_CRITERIA = 24
@@ -21,7 +26,7 @@ export function sourcingEvidenceFactor(row: SourcingAssessment, version: 2 | 3 =
 // Only partial credit is discretionary. The host owns both endpoints.
 export function sourcingPoints(criterion: SourcingCriterion, row: SourcingAssessment, version?: SourcingRubricVersion) {
   if (!criterion.tier) return sourcingCriterionScore(criterion.weight, row.state)
-  if (version === 4) return row.state === 'match' ? criterion.weight : row.state === 'partial' ? row.points ?? 0 : 0
+  if (version === 4 || version === 5) return row.state === 'match' ? criterion.weight : row.state === 'partial' ? row.points ?? 0 : 0
   return criterion.weight * sourcingEvidenceFactor(row, version)
 }
 

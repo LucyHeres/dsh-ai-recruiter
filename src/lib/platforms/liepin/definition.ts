@@ -3,6 +3,19 @@ import type { PlatformDefinition } from '../types.js'
 /** 猎聘：入口路径、招呼按钮文案、沟通列表语义与收到简历列表规则。
  *  这里只有纯元数据和纯页面判断，组件选择器留在驱动里。 */
 export const liepinDefinition: PlatformDefinition = {
+  sourcingSafetyPolicy: safeQuota => ({
+    openResumeIntervalMs: [4500, 8500],
+    openResumeBatchSize: [6, 9],
+    openResumeBatchPauseMs: [20000, 35000],
+    closeResumePauseMs: [1200, 2400],
+    advanceIntervalMs: [2000, 4200],
+    filterClickPauseMs: [600, 1400],
+    greetingIntervalMs: [10000, 20000],
+    greetingBatchSize: [5, 7],
+    greetingBatchPauseMs: [35000, 60000],
+    maxOpenedResumes: Math.min(300, Math.max(25, safeQuota * 3)),
+    maxAdvances: Math.min(150, Math.max(25, safeQuota)),
+  }),
   sourcingEntry: 'https://lpt.liepin.com/recommend',
   sourcingSearchEntry: 'https://lpt.liepin.com/search',
   receivedEntry: 'https://lpt.liepin.com/resume/apply',

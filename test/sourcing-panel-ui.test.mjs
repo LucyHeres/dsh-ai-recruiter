@@ -13,7 +13,7 @@ const rounds = [{...current,number:2},{...current,id:'old',number:1,candidateCou
 const summaries = people.map((person,i)=>({...person,roundId:i?'new':'old',roundNumber:i?2:1,roundCreatedAt:current.createdAt,resultKey:`${i?'new':'old'}:${person.key}`}))
 const results = {jobId:'java',roundId:'all',rounds,current,candidates:summaries}
 const details = (i) => ({jobId:'java',roundId:i?'new':'old',candidate:people[i],requirements:{criteria:[{id:'java',label:i?'新轮要求':'旧轮要求',must:true,quote:i?'新的要求':'旧的要求',weight:100}]}})
-const indexes = {jobId:2,position:3,positionLoading:4,supplement:5,platforms:6,limit:7,results:8,roundId:9,detailData:10,view:11,selectedKey:12,filter:13,detail:14,error:15,reload:16,loading:17,stopping:18,mobile:19,sort:20,detailLoading:21,minimumScore:22,syncing:23,communicationNotice:24,jobDescription:27}
+const indexes = {jobId:2,position:3,positionLoading:4,supplement:5,platforms:6,limit:7,results:8,roundId:9,detailData:10,view:11,selectedKey:12,filter:13,detail:14,error:15,reload:16,loading:17,stopping:18,mobile:19,sort:20,detailLoading:21,minimumScore:22,syncing:23,startingUpload:24,jobDescription:26,syncDialog:33,uploadDialog:34,resumeRecord:35}
 function fixture(overrides={}, locked=true, compact=false, options={}) {
   const states=[[],false,'java',position,false,'',['liepin'],10,results,'all',details(1),'results','',{score:'all',communication:'all',platform:'all'},'analysis','',0,false,false,false,'score-desc',false]
   Object.entries(overrides).forEach(([name,value])=>states[indexes[name]]=value)
@@ -379,20 +379,29 @@ test('sync reads the selected position, disables reentry and refreshes result/de
  assert.equal(view.requests[0][0],'syncCommunication');assert.equal(view.requests[0][1].jobId,'java')
  assert.equal(view.requests[0][1].roundId,'all')
  assert.equal(button(view.render(),'正在同步…').props.disabled,true)
- finish({checked:2,matched:1,updated:1,platforms:[{platform:'liepin',matched:1,detail:'已同步'}]})
+ finish({checked:2,matched:1,updated:1,newResumes:1,platforms:[{platform:'liepin',matched:1,newResumes:1,scanned:100,detail:'已同步'}]})
  await new Promise(resolve=>setImmediate(resolve))
  assert.equal(view.get('syncing'),false);assert.equal(view.get('reload'),1)
- assert.match(text(view.render()),/本次核对 2 位候选人，匹配 1 人，更新 1 人/)
+ const tree=view.render()
+ assert.match(text(tree),/本次新增\s*1\s*份简历/)
+ assert.doesNotMatch(text(tree),/读取 100 条记录/)
+ button(tree,'同步详情').props.onClick()
+ assert.match(text(view.render()),/涉及\s*2\s*人.*读取 100 条记录.*新增 1 份/)
+ button(view.render(),'同步详情').props.onClick()
+ assert.doesNotMatch(text(view.render()),/读取 100 条记录/)
+ assert.equal(view.get('syncDialog').phase,'success')
  assert.equal(button(fixture().render(),'同步平台简历').props.disabled,true,'browser task lock also protects the sync action')
 })
 test('failed/aborted sync preserves received data and changing position aborts obsolete requests',async()=>{
  const received={...results,candidates:summaries.map(row=>({...row,resumeReceived:true}))}
  const failed=fixture({results:received},false,false,{rpc:async()=>{throw new Error('请先登录平台')}})
  button(failed.render(),'同步平台简历').props.onClick();await new Promise(resolve=>setImmediate(resolve))
- assert.match(text(failed.render()),/请先登录平台/);assert.equal(failed.get('syncing'),false)
- assert.equal(find(failed.render(),row=>row.props.className==='air-feedback-toast is-error').props.role,'alert')
- assert.equal(failed.get('error'),'','sync failure also uses a transient toast')
- assert.ok(cards(failed.render()).every(row=>find(row,item=>item.props['aria-label']==='有简历已完成')))
+ const failedTree=failed.render()
+ assert.match(text(failedTree),/同步失败.*请先登录平台/);assert.equal(failed.get('syncing'),false)
+ assert.ok(find(failedTree,row=>row.props.role==='alert'))
+ assert.equal(failed.get('error'),'','sync failure is shown inside the dialog instead of a page alert')
+ assert.ok(cards(failedTree).every(row=>find(row,item=>item.props['aria-label']==='有简历已完成')))
+ assert.ok(button(failedTree,'重试'));assert.ok(button(failedTree,'关闭'))
  let finish
  const view=fixture({},false,false,{rpc:()=>new Promise(resolve=>{finish=resolve})})
  view.render();const cleanup=view.effects().find(row=>row.deps?.length===1&&row.deps[0]==='java').effect()
@@ -400,54 +409,139 @@ test('failed/aborted sync preserves received data and changing position aborts o
  cleanup();assert.equal(requestSignal.aborted,true)
  view.set('jobId','another');view.render();view.effects().find(row=>row.deps?.length===1&&row.deps[0]==='another').effect()
  finish({checked:2,matched:1,updated:1,platforms:[]});await new Promise(resolve=>setImmediate(resolve))
- assert.equal(view.get('syncing'),false);assert.equal(view.get('communicationNotice'),undefined);assert.equal(view.get('reload'),0)
+ assert.equal(view.get('syncing'),false);assert.equal(view.get('syncDialog'),undefined);assert.equal(view.get('reload'),0)
 })
 test('an incomplete platform sync shows a warning instead of a successful no-op summary',async()=>{
  const view=fixture({},false,false,{rpc:async()=>({checked:2,matched:0,updated:0,platforms:[{platform:'boss',matched:0,status:'partial',scanned:21,unidentified:2,detail:'历史候选人的身份信息不完整'}]})})
  button(view.render(),'同步平台简历').props.onClick();await new Promise(resolve=>setImmediate(resolve))
- const toast=feedbackToast(view.render());assert.equal(toast.props.role,'alert')
- assert.match(text(toast),/同步尚未完成/);assert.match(text(toast),/已读取 21 条平台记录/)
- assert.doesNotMatch(text(toast),/本次核对 2 位候选人/)
+ const tree=view.render()
+ assert.equal(view.get('syncDialog').phase,'partial')
+ assert.match(text(tree),/暂未发现新简历/)
+ assert.match(text(tree),/历史候选人的身份信息不完整/)
+ assert.ok(button(tree,'重新同步'))
+ assert.doesNotMatch(text(tree),/核对候选人\s+2/)
+ const issue=find(tree,row=>row.props.className==='air-sync-issue')
+ assert.equal(find(issue,row=>row.type==='b').props.children[0].props['aria-hidden'],'true')
+ assert.equal(find(tree,row=>row.props.className?.includes('air-resume-dialog-status')),undefined)
  assert.equal(view.get('reload'),1)
 })
 test('sync passes the displayed round and reports legacy skips separately from execution errors',async()=>{
  const view=fixture({roundId:'chosen-round'},false,false,{rpc:async()=>({checked:5,matched:1,updated:0,platforms:[{platform:'liepin',matched:1,status:'completed',scanned:100,unidentified:3,detail:'已跳过 3 条缺少平台 ID 的历史记录'}]})})
  button(view.render(),'同步平台简历').props.onClick();await new Promise(resolve=>setImmediate(resolve))
  assert.equal(view.requests[0][1].roundId,'chosen-round')
- const toast=feedbackToast(view.render());assert.equal(toast.props.role,'status')
- assert.match(text(toast),/可关联记录同步完成.*核对 2 位候选人.*另跳过 3 条/)
- assert.doesNotMatch(text(toast),/同步尚未完成/)
+ const tree=view.render()
+ assert.equal(view.get('syncDialog').phase,'success')
+ assert.match(text(tree),/暂未发现新简历/)
+ assert.match(text(tree),/已跳过 3 条缺少平台 ID 的历史记录/)
+ assert.doesNotMatch(text(tree),/同步尚未完成/)
 })
-function noticeClock(){
- let now=0,sequence=0;const timers=new Map()
- return {setTimeout(callback,delay){const id=++sequence;timers.set(id,{at:now+delay,callback});return id},clearTimeout(id){timers.delete(id)},advance(ms){now+=ms;for(const[id,timer]of timers)if(timer.at<=now){timers.delete(id);timer.callback()}},pending:()=>timers.size}
-}
-const feedbackToast=tree=>find(tree,row=>row.props.className?.startsWith('air-feedback-toast'))
-function mountNoticeTimer(view){view.render();return view.effects().find(row=>row.deps?.length===1&&row.deps[0]===view.get('communicationNotice')).effect()}
-test('sync shows a result toast only after completion and removes it after exactly six seconds',async()=>{
- let finish;const clock=noticeClock()
- const view=fixture({},false,false,{...clock,rpc:()=>new Promise(resolve=>{finish=resolve})})
+test('sync dialog stays until closed, supports cancel and retry without touching the page alert',async()=>{
+ let finish
+ const view=fixture({},false,false,{rpc:()=>new Promise(resolve=>{finish=resolve})})
  button(view.render(),'同步平台简历').props.onClick()
- assert.equal(feedbackToast(view.render()),undefined)
- finish({checked:2,matched:1,updated:1,platforms:[]});await new Promise(resolve=>setImmediate(resolve))
- const toast=feedbackToast(view.render());assert.equal(toast.props.role,'status');assert.match(text(toast),/本次核对 2 位候选人/)
- assert.equal(find(view.render(),row=>row.props.className==='air-talent-feedback'),undefined,'finished results do not occupy the toolbar')
- mountNoticeTimer(view);clock.advance(5999);assert.ok(feedbackToast(view.render()))
- clock.advance(1);assert.equal(feedbackToast(view.render()),undefined);assert.equal(clock.pending(),0)
+ const running=view.render()
+ const dialog=find(running,row=>row.props.role==='dialog')
+ assert.equal(dialog.props['aria-modal'],'true')
+ assert.match(text(running),/正在同步平台简历…/)
+ assert.equal(find(dialog,row=>row.props.role==='progressbar').props.className,'air-sync-progress')
+ assert.equal(find(dialog,row=>row.props.className?.includes('air-resume-dialog-status')),undefined)
+ assert.match(text(dialog),/猎聘/)
+ assert.doesNotMatch(text(dialog),/BOSS 直聘|前程无忧/)
+ assert.ok(button(running,'取消同步'))
+ finish({checked:2,matched:1,updated:1,newResumes:1,platforms:[{platform:'liepin',matched:1,newResumes:1,scanned:100,detail:'已同步'}]})
+ await new Promise(resolve=>setImmediate(resolve))
+ const done=view.render()
+ assert.equal(view.get('syncDialog').phase,'success')
+ const doneDialog=find(done,row=>row.props.role==='dialog')
+ assert.ok(button(doneDialog,'完成'))
+ assert.equal(button(view.render(),'正在同步…'),undefined)
+ assert.equal(find(done,row=>row.props.className?.startsWith('air-feedback-toast')),undefined)
+ button(doneDialog,'完成').props.onClick()
+ assert.equal(view.get('syncDialog'),undefined)
+ assert.equal(button(view.render(),'同步平台简历').props.disabled,false)
+ let cancelFinish
+ const cancelView=fixture({},false,false,{rpc:()=>new Promise(resolve=>{cancelFinish=resolve})})
+ button(cancelView.render(),'同步平台简历').props.onClick()
+ const signal=cancelView.requests[0][2]
+ button(cancelView.render(),'取消同步').props.onClick()
+ assert.equal(signal.aborted,true)
+ assert.equal(cancelView.get('syncDialog'),undefined)
+ assert.equal(cancelView.get('syncing'),false)
+ cancelFinish({checked:0,matched:0,updated:0,platforms:[]});await new Promise(resolve=>setImmediate(resolve))
+ assert.equal(cancelView.get('syncDialog'),undefined)
 })
-test('identical sync results receive a fresh six-second lifetime and cleanup cancels the timer',async()=>{
- const clock=noticeClock(),result={checked:2,matched:1,updated:1,platforms:[]}
- const view=fixture({},false,false,{...clock,rpc:async()=>result})
- button(view.render(),'同步平台简历').props.onClick();await new Promise(resolve=>setImmediate(resolve))
- const first=view.get('communicationNotice'),cleanup=mountNoticeTimer(view)
- clock.advance(5000)
- button(view.render(),'同步平台简历').props.onClick();await new Promise(resolve=>setImmediate(resolve))
- assert.notEqual(view.get('communicationNotice'),first)
- cleanup();mountNoticeTimer(view);clock.advance(5999);assert.ok(feedbackToast(view.render()))
- clock.advance(1);assert.equal(feedbackToast(view.render()),undefined)
- button(view.render(),'同步平台简历').props.onClick();await new Promise(resolve=>setImmediate(resolve))
- const onUnmount=mountNoticeTimer(view),notice=view.get('communicationNotice')
- onUnmount();assert.equal(clock.pending(),0);clock.advance(6000);assert.equal(view.get('communicationNotice'),notice,'an unmounted component is not updated')
+test('upload dialog reports progress, minimizes for background work, reopens on completion and opens the record drawer',async()=>{
+ const ids=['a'.repeat(64),'b'.repeat(64)]
+ const withFiles={...results,candidates:[{...summaries[0],resumeReceived:true,resumeAttachments:[{id:ids[0],fileName:'first.pdf'},{id:ids[1],fileName:'second.pdf'}]}]}
+ let finish
+ const state={activeJobId:'new',jobs:[{...current,kind:'talent_sourcing'}]}
+ const view=fixture({results:withFiles},false,false,{state,rpc:method=>method==='uploadReceivedResumes'?new Promise(resolve=>{finish=resolve}):Promise.resolve({stopping:true})})
+ const upload=button(view.render(),'简历入库（2）')
+ upload.props.onClick();upload.props.onClick()
+ assert.equal(view.requests.length,1,'double click cannot start two batch tasks')
+ assert.equal(view.requests[0][0],'uploadReceivedResumes')
+ assert.deepEqual(Array.from(view.requests[0][1].attachmentIds),[ids[0],ids[1]])
+ let tree=view.render()
+ assert.match(text(tree),/正在启动入库任务…/)
+ assert.match(text(tree),/正在连接上传服务并准备\s+2\s+份附件简历/)
+ assert.equal(button(tree,'暂不可停止').props.disabled,true)
+ finish({id:'upload-task',kind:'resume_import',status:'queued',limit:2,detail:'正在准备上传',results:[],createdAt:'',updatedAt:''})
+ await new Promise(resolve=>setImmediate(resolve))
+ tree=view.render()
+ assert.match(text(tree),/正在上传第 1 \/ 2 份简历…/)
+ assert.ok(button(tree,'后台运行'))
+ assert.ok(button(tree,'停止上传'))
+ button(tree,'后台运行').props.onClick()
+ const minimized=view.render()
+ assert.equal(view.get('uploadDialog').minimized,true)
+ assert.equal(find(minimized,row=>row.props.role==='dialog'),undefined)
+ const reopen=find(minimized,row=>row.props.className?.includes('air-talent-upload-reopen'))
+ assert.ok(reopen)
+ reopen.props.onClick()
+ assert.equal(view.get('uploadDialog').minimized,false)
+ assert.match(text(view.render()),/正在上传第 1 \/ 2 份简历…/)
+ button(view.render(),'后台运行').props.onClick()
+ state.jobs.push({id:'upload-task',kind:'resume_import',resumeSource:'platform_received',jobId:'java',status:'running',limit:2,detail:'1/2：first.pdf · 正在提交入库',results:[{key:ids[0],name:'first.pdf',stage:'sending',detail:'正在上传',updatedAt:'now'}]})
+ tree=view.render()
+ assert.ok(find(tree,row=>row.props.className?.includes('air-talent-upload-reopen')),'minimized upload stays reachable while progress updates')
+ state.jobs[1]={...state.jobs[1],status:'completed',detail:'附件上传结束',results:[{key:ids[0],name:'first.pdf',stage:'succeeded',detail:'已入库',updatedAt:'now'},{key:ids[1],name:'second.pdf',stage:'failed',detail:'格式不支持',updatedAt:'now'}]}
+ const done=view.render()
+ assert.match(text(done),/部分简历入库失败/)
+ assert.match(text(done),/已处理\s+2\s+\/\s+2\s+份，其中\s+1\s+份失败/)
+ button(done,'查看入库记录').props.onClick()
+ const records=view.render()
+ assert.equal(view.get('uploadDialog'),undefined)
+ assert.match(text(records),/入库记录.*first\.pdf.*second\.pdf/)
+ button(records,'关闭入库记录').props.onClick()
+ assert.equal(view.get('resumeRecord'),undefined)
+})
+test('upload dialog retries startup failures in place and stops a running task with remaining counts',async()=>{
+ const ids=['c'.repeat(64)]
+ const withFile={...results,candidates:[{...summaries[0],resumeReceived:true,resumeAttachments:[{id:ids[0],fileName:'third.pdf'}]}]}
+ let fail=true,finish
+ const state={activeJobId:'new',jobs:[{...current,kind:'talent_sourcing'}]}
+ const view=fixture({results:withFile},false,false,{state,rpc:(method)=>{
+   if(method==='stop')return Promise.resolve({stopping:true})
+   if(fail){fail=false;return Promise.reject(new Error('上传服务暂不可用'))}
+   return new Promise(resolve=>{finish=resolve})
+ }})
+ button(view.render(),'简历入库（1）').props.onClick();await new Promise(resolve=>setImmediate(resolve))
+ let tree=view.render()
+ assert.match(text(tree),/简历入库失败.*上传服务暂不可用/)
+ button(find(tree,row=>row.props.role==='dialog'),'重试').props.onClick();await new Promise(resolve=>setImmediate(resolve))
+ assert.equal(view.requests.filter(row=>row[0]==='uploadReceivedResumes').length,2)
+ finish({id:'upload-task',kind:'resume_import',status:'running',limit:1,detail:'正在上传 third.pdf',results:[]})
+ await new Promise(resolve=>setImmediate(resolve))
+ tree=view.render()
+ button(find(tree,row=>row.props.role==='dialog'),'停止上传').props.onClick()
+ assert.equal(view.requests.at(-1)[0],'stop')
+ tree=view.render()
+ assert.match(text(tree),/正在停止上传…/)
+ assert.equal(button(find(tree,row=>row.props.role==='dialog'),'正在停止…').props.disabled,true)
+ state.jobs.push({id:'upload-task',kind:'resume_import',resumeSource:'platform_received',jobId:'java',status:'stopped',limit:1,detail:'已停止',results:[{key:ids[0],name:'third.pdf',stage:'succeeded',detail:'已入库',updatedAt:'now'}]})
+ tree=view.render()
+ assert.match(text(tree),/已停止上传.*已入库\s+1\s+份，剩余\s+0\s+份未处理/)
+ assert.ok(button(find(tree,row=>row.props.role==='dialog'),'查看入库记录'))
 })
 test('switching positions cannot display cached results and candidate navigation uses evaluation identity',()=>{
  const switched=fixture({jobId:'different'}).render();assert.equal(cards(switched).length,0);assert.equal(find(switched,row=>row.type==='article'),undefined)
@@ -503,10 +597,10 @@ test('per-platform targets accept 200 in both layouts, warn above 50, and reject
 
 test('settings expose 4 star threshold presets and candidate lists retain results accepted under each execution threshold',()=>{
  const view=fixture({view:'requirements'},false,false,{state:{jobs:[]},finishImmediately:true})
- const radios=()=>elements(view.render()).filter(row=>row?.props?.role==='radio')
+ const radios=()=>elements(find(view.render(),row=>row.props['aria-labelledby']==='air-sourcing-minimum-stars-label')).filter(row=>row?.props?.role==='radio')
  assert.equal(radios().length,4)
  assert.equal(radios().find(r=>text(r).includes('4.0 星及以上')).props['aria-checked'],true)
- assert.match(text(find(view.render(),row=>row.props.id==='air-sourcing-minimum-score-help')),/4\.0 星及以上/)
+ assert.equal(find(view.render(),row=>row.props.id==='air-sourcing-minimum-score-help'),undefined)
  radios().find(r=>text(r).includes('3.0 星及以上')).props.onClick()
  button(view.render(),'开始寻聘').props.onClick()
  assert.equal(view.starts[0].minimumScore,58)
@@ -780,4 +874,67 @@ test('AI matching highlights render in a card with per-state icons and assessmen
   assert.deepEqual(Array.from(fullList.props.children,li=>li.props.className),['is-match','is-bonus','is-partial','is-mismatch','is-unknown'])
   const title=find(tree,row=>row.props.className==='air-sourcing-section-title')
   assert.equal(text(find(title,row=>row.type==='h4')),'逐项匹配（5 项）')
+})
+
+test('fast scoring model guidance waits for confirmation and can restore the job default',async()=>{
+  const route={provider:'local',model:'quick'}
+  const choice={...route,providerName:'服务商',name:'Quick',effort:'off',recommended:true,sample:{attempts:5,accepted:4,medianMs:6400}}
+  for(const saved of [null,route]){
+    const view=fixture({view:'requirements',position:{...position,settings:{fastModel:saved}}},false,false,{
+      state:{jobs:[]},rpc:async(method,request)=>method==='sourcingAssessmentModels'
+        ? {current:{provider:'local',model:'slow',effort:'low'},choices:[choice]} : request.settings
+    })
+    const picker=find(view.render(),el=>el.props.position?.id==='java'&&el.props.onSave&&el.props.rpc)
+    const render=view.mount(picker)
+    render()
+    const cleanup=view.effects()[0].effect()
+    await new Promise(resolve=>setImmediate(resolve))
+    const tree=render()
+    assert.deepEqual(view.requests.map(([method])=>method),['sourcingAssessmentModels'])
+    if(!saved){
+      assert.match(text(tree),/不支持快速模式/)
+      assert.doesNotMatch(text(tree),/6\.4|不改薪灵默认模型|切换为此模型/)
+      find(tree,el=>el.props.id==='air-fast-model-choice').props.onChange('0')
+    }else{
+      assert.match(text(tree),/仅用于本职位快速评分/)
+      assert.doesNotMatch(text(tree),/已切换为|已切回/)
+      button(tree,'恢复默认').props.onClick()
+    }
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.deepEqual(JSON.parse(JSON.stringify(view.requests[1])),['saveSourcingSettings',{jobId:'java',settings:{fastModel:saved?null:route}}])
+    cleanup()
+  }
+})
+
+test('Liepin partial sync explains changed conversations and preserved records',async()=>{
+ const view=fixture({},false,false,{rpc:async()=>({checked:5,matched:0,updated:0,platforms:[{platform:'liepin',matched:0,status:'partial',scanned:100,unresolvedRows:2,detail:'会话列表刷新后，无法确认部分会话对应的候选人。请等列表加载完成后重新同步。'}]})})
+ button(view.render(),'同步平台简历').props.onClick();await new Promise(resolve=>setImmediate(resolve))
+ const dialog=find(view.render(),row=>row.props.role==='dialog')
+ assert.match(text(dialog),/暂未发现新简历.*猎聘.*有会话未能核对.*会话列表刷新后.*重新同步/)
+ assert.ok(button(dialog,'重新同步'))
+})
+
+test('sync chips deduplicate the platforms in the job results and distinguish total failure',async()=>{
+ const mixed={...results,candidates:[...summaries,{...summaries[0],platform:'boss',resultKey:'another'}]}
+ let finish
+ const view=fixture({results:mixed},false,false,{rpc:()=>new Promise(resolve=>{finish=resolve})})
+ button(view.render(),'同步平台简历').props.onClick()
+ const chips=find(view.render(),row=>row.props['aria-label']==='正在同步的平台')
+ assert.equal((text(chips).match(/猎聘/g)||[]).length,1)
+ assert.match(text(chips),/BOSS 直聘/)
+ assert.doesNotMatch(text(chips),/前程无忧/)
+ finish({checked:3,matched:0,updated:0,platforms:['liepin','boss'].map(platform=>({platform,status:'failed',detail:'请先登录平台'}))})
+ await new Promise(resolve=>setImmediate(resolve))
+ const dialog=find(view.render(),row=>row.props.role==='dialog')
+ assert.match(text(dialog),/简历同步失败.*请先登录平台/)
+ assert.doesNotMatch(text(dialog),/部分记录未能核对|未找到可确认/)
+})
+
+test('refreshed links are not new files and receipt-only status has a separate label',async()=>{
+ for(const [row,expected] of [[{platform:'liepin',newResumes:0},/本次没有新简历/],[{platform:'boss',newReceipts:1},/新确认\s*1\s*人已发简历/]]){
+  const view=fixture({},false,false,{rpc:async()=>({checked:2,matched:1,updated:1,newResumes:0,platforms:[{...row,matched:1,status:'completed',detail:'已同步'}]})})
+  button(view.render(),'同步平台简历').props.onClick();await new Promise(resolve=>setImmediate(resolve))
+  const dialog=find(view.render(),row=>row.props.role==='dialog')
+  assert.match(text(dialog),expected);assert.doesNotMatch(text(dialog),/本次新增/)
+ }
 })

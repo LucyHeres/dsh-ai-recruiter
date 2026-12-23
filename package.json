@@ -1,6 +1,6 @@
 {
   "name": "dsh-ai-recruiter",
-  "version": "1.1.10",
+  "version": "1.1.2",
   "description": "AI recruitment assistant with bundled Xinzhao browser gateway and browser-control skill.",
   "type": "module",
   "main": "lib/index.js",

@@ -46,7 +46,7 @@ export function liepinConversation(response: any, contact: LiepinContact, expect
   // chat/user IDs; the requested candidate ID must occur in that evidence.
   const resumeId = expectedResumeId ? identities.has(expectedResumeId) ? expectedResumeId : undefined
     : contact.resumeId ?? (identities.size === 1 ? [...identities][0] : undefined)
-  if (!resumeId || !messages.length) return { chatMatched: messages.length > 0, resumeId: undefined, files: [] as LiepinReceivedFile[] }
+  if (!resumeId || !messages.length) return { chatMatched: messages.length > 0, hasObservedResumeId: identities.size > 0, resumeId: undefined, files: [] as LiepinReceivedFile[] }
   const files: LiepinReceivedFile[] = []
   for (const r of messages) {
     const body = business(r.payload), data = object(body?.bizData), param = json(data?.attachmentResume?.param)
@@ -54,7 +54,7 @@ export function liepinConversation(response: any, contact: LiepinContact, expect
       || !id(param?.encodeAttachmentId) || param?.userId !== contact.userId) continue
     files.push({ resumeId, conversationId: contact.imId, messageId: r.msgId, attachmentId: param.encodeAttachmentId, receivedAt: time(r.msgTime) })
   }
-  return { chatMatched: true, resumeId, files }
+  return { chatMatched: true, hasObservedResumeId: true, resumeId, files }
 }
 export function liepinAttachmentAddress(response: any) {
   const data = response?.flag === 1 ? response.data : undefined

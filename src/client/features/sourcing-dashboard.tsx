@@ -1,3 +1,4 @@
+import { formatTokens, tokenTotal } from '../components/task-token-usage.js'
 import React, { useEffect, useState } from 'react'
 import type {
   DashboardHeatmap,
@@ -7,6 +8,8 @@ import type {
   DashboardRejectSlice,
   DashboardRoundBubble,
   DashboardScoreBucket,
+  DashboardTokenBucket,
+  DashboardTokenUsage,
   SourcingDashboardData,
 } from '../../shared/sourcing-dashboard.js'
 import type { JobOption } from '../../shared/workbench.js'
@@ -29,10 +32,26 @@ interface TooltipState {
 
 const fmtPct = (v: number | null) => (v === null ? '—' : `${v}%`)
 const fmtNum = (v: number) => v.toLocaleString('zh-CN')
+const compactCount = (n: number) => n >= 100_000_000 ? `${+(n / 100_000_000).toFixed(2)}亿`
+  : n >= 10_000 ? `${+(n / 10_000).toFixed(2)}万` : fmtNum(Math.round(n))
+const fmtTok = (n: number) => `${compactCount(n)} Tokens`
+
+const TOKEN_SERIES = [
+  { key: 'inputTokens' as const, label: '未缓存输入', color: '#5132A4' },
+  { key: 'cacheReadTokens' as const, label: '缓存读取', color: '#8052E8' },
+  { key: 'cacheWriteTokens' as const, label: '缓存写入', color: '#C4B5FD' },
+  { key: 'outputTokens' as const, label: '输出', color: '#627EEA' },
+]
+
+const TOKEN_MODULE_LABEL: Record<string, string> = {
+  browser_agent: '浏览器操作与评估',
+  page_tool_agent: '页面工具调用',
+  page_model: '页面分析',
+}
 
 function clampTooltip(x: number, y: number) {
-  const maxX = typeof window !== 'undefined' ? window.innerWidth - 240 : 900
-  return { x: Math.max(12, Math.min(maxX, x + 16)), y: Math.max(12, y - 24) }
+  const maxX = typeof window !== 'undefined' ? window.innerWidth - 286 : 900
+  return { x: Math.max(12, Math.min(maxX, x + 16)), y: Math.max(12, Math.min(typeof window !== 'undefined' ? window.innerHeight - 230 : y, y - 24)) }
 }
 
 export function SourcingDashboard({
@@ -51,6 +70,8 @@ export function SourcingDashboard({
   const [error, setError] = useState('')
   const [reloadTick, setReloadTick] = useState(0)
   const [chart1Mode, setChart1Mode] = useState<'bubble' | 'heatmap'>('bubble')
+  const [tokenMode, setTokenMode] = useState<'day' | 'platform' | 'model'>('day')
+  const [hiddenTokenKeys, setHiddenTokenKeys] = useState<string[]>([])
   const [simThreshold, setSimThreshold] = useState(4.0)
   const [activeRadar, setActiveRadar] = useState<string | null>(null)
   const [tooltip, setTooltip] = useState<TooltipState | null>(null)
@@ -222,6 +243,28 @@ export function SourcingDashboard({
             <span>达标平均星级</span>
             <strong className="is-violet">{data.roi.avgScore === null ? '—' : scoreToStars(data.roi.avgScore).toFixed(1)}{data.roi.avgScore !== null && <small>★</small>}</strong>
           </div>
+          <div className="air-dash-roi-divider" aria-hidden="true" />
+          <div
+            className="air-dash-roi-stat air-dash-roi-token"
+            {...showTip({
+              title: `Token 消耗明细（${data.tokenUsage.turns} 次调用）`,
+              rows: [
+                ...TOKEN_SERIES.map(s => ({ color: s.color, label: s.label, value: formatTokens(data.tokenUsage[s.key]) })),
+                ...(data.tokenUsage.reasoningTokens > 0
+                  ? [{ color: '#94A3B8', label: '其中推理', value: formatTokens(data.tokenUsage.reasoningTokens) }]
+                  : []),
+                ...(data.tokenUsage.missingUsageTurns > 0
+                  ? [{ color: '#F59E0B', label: '未返回用量', value: `${data.tokenUsage.missingUsageTurns} 次` }]
+                  : []),
+              ],
+            })}
+          >
+            <span>Token 消耗</span>
+            <strong>
+              {data.tokenUsage.turns > data.tokenUsage.missingUsageTurns ? `${fmtTok(data.tokenUsage.totalTokens)}${data.tokenUsage.missingUsageTurns > 0 ? '*' : ''}` : '—'}
+              {data.tokenUsage.cacheRate !== null && <small>命中 {Math.round(data.tokenUsage.cacheRate)}%</small>}
+            </strong>
+          </div>
         </div>
       </section>
 
@@ -355,6 +398,46 @@ export function SourcingDashboard({
         </div>
       </section>
 
+      {/* 5.5 Token Usage Analytics Card */}
+      <section className="air-dash-card air-dash-panel" aria-label="Token 消耗趋势">
+        <div className="air-dash-panel-head">
+          <div className="air-dash-head-left">
+            <h3>Token 消耗趋势</h3>
+            {data.tokenUsage.cacheRate !== null && (
+              <span className="air-dash-pill is-blue air-dash-num">缓存命中 {data.tokenUsage.cacheRate}%</span>
+            )}
+            {data.tokenUsage.missingUsageTurns > 0 && (
+              <span className="air-dash-pill is-amber air-dash-num">未返回用量：{data.tokenUsage.missingUsageTurns} 次</span>
+            )}
+          </div>
+          <div className="air-dash-seg" role="tablist" aria-label="Token 消耗分组维度">
+            {([
+              { id: 'day', label: '按日期' },
+              { id: 'platform', label: '按平台' },
+              { id: 'model', label: '按模型' },
+            ] as const).map(item => (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={tokenMode === item.id}
+                className={`air-dash-seg-item ${tokenMode === item.id ? 'is-active' : ''}`}
+                onClick={() => setTokenMode(item.id)}
+              >{item.label}</button>
+            ))}
+          </div>
+        </div>
+        <TokenUsagePanel
+          usage={data.tokenUsage}
+          mode={tokenMode}
+          hiddenKeys={hiddenTokenKeys}
+          onToggleKey={key => setHiddenTokenKeys(prev => prev.includes(key)
+            ? prev.filter(k => k !== key)
+            : (prev.length < TOKEN_SERIES.length - 1 ? [...prev, key] : prev))}
+          showTip={showTip}
+        />
+      </section>
+
       {/* 6. Position Sourcing Ranking Table */}
       <section className="air-dash-card air-dash-table-card" aria-label="职位寻聘效果排行">
         <div className="air-dash-table-head">
@@ -378,6 +461,7 @@ export function SourcingDashboard({
                   <th className="is-right">打招呼</th>
                   <th className="is-right">简历 / 入库</th>
                   <th className="is-right">达标均星</th>
+                  <th className="is-right">Token 消耗</th>
                   <th className="is-right">操作</th>
                 </tr>
               </thead>
@@ -407,6 +491,31 @@ export function SourcingDashboard({
                         {pos.replyRate !== null && <span className="air-dash-pill is-emerald air-dash-inline-pill">{pos.replyRate}%</span>}
                       </td>
                       <td className="is-right">{pos.avgScore === null ? '—' : renderStarPill(scoreToStars(pos.avgScore), { size: 11 })}</td>
+                      <td
+                        className="is-right"
+                        {...(pos.tokens ? showTip({
+                          title: `${pos.name} · Token 拆解（${pos.tokens.turns} 次调用）`,
+                          rows: [
+                            ...TOKEN_SERIES.map(s => ({ color: s.color, label: s.label, value: formatTokens(pos.tokens![s.key]) })),
+                            ...(pos.tokens.reasoningTokens > 0
+                              ? [{ color: '#94A3B8', label: '其中推理', value: formatTokens(pos.tokens.reasoningTokens) }]
+                              : []),
+                            ...(pos.tokens.missingUsageTurns > 0
+                              ? [{ color: '#F59E0B', label: '未返回用量', value: `${pos.tokens.missingUsageTurns} 次` }]
+                              : []),
+                          ],
+                        }) : {})}
+                      >
+                        {pos.tokens && pos.tokens.turns > pos.tokens.missingUsageTurns ? (
+                          <div className="air-dash-pos-token">
+                            <strong>{fmtTok(pos.tokens.totalTokens)}{pos.tokens.missingUsageTurns > 0 ? '*' : ''}</strong>
+                            <small>
+                              {pos.tokens.cacheRate !== null ? `命中 ${Math.round(pos.tokens.cacheRate)}%` : `${pos.tokens.turns} 次调用`}
+                              {pos.imported > 0 ? ` · ${fmtTok(pos.tokens.totalTokens / pos.imported)}/份` : ''}
+                            </small>
+                          </div>
+                        ) : <span className="air-dash-muted">—</span>}
+                      </td>
                       <td className="is-right">
                         <button
                           type="button"
@@ -443,6 +552,194 @@ export function SourcingDashboard({
 // ============================================================================
 // 6 ECHARTS-STYLE INTERACTIVE SVG CHARTS
 // ============================================================================
+
+function TokenUsagePanel({
+  usage,
+  mode,
+  hiddenKeys,
+  onToggleKey,
+  showTip,
+}: {
+  usage: DashboardTokenUsage
+  mode: 'day' | 'platform' | 'model'
+  hiddenKeys: string[]
+  onToggleKey: (key: string) => void
+  showTip: TipBinder
+}) {
+  if (usage.turns === 0) {
+    return <div className="air-dash-chart-empty">暂无 Token 统计记录（统计仅覆盖插件自身发起的模型调用，运行新任务后自动累计）</div>
+  }
+
+  const activeSeries = TOKEN_SERIES.filter(s => !hiddenKeys.includes(s.key))
+  const buckets: DashboardTokenBucket[] = mode === 'day'
+    ? usage.byDay
+    : mode === 'platform'
+      ? usage.byPlatform
+      : usage.byModel.map(m => ({
+        key: m.model,
+        label: m.model,
+        inputTokens: m.inputTokens,
+        cacheReadTokens: m.cacheReadTokens,
+        cacheWriteTokens: m.cacheWriteTokens,
+        outputTokens: m.outputTokens,
+        reasoningTokens: m.reasoningTokens,
+        turns: m.turns,
+        missingUsageTurns: m.missingUsageTurns,
+      }))
+
+  const sumBucket = (b: DashboardTokenBucket) => activeSeries.reduce((acc, s) => acc + b[s.key], 0)
+  const maxVal = Math.ceil(Math.max(1, ...buckets.map(sumBucket)) / 4) * 4
+  const labelWidth = Math.max(112, ...buckets.map(b => formatTokens(tokenTotal(b)).length * 7 + 8))
+  const w = Math.max(520, 88 + buckets.length * labelWidth), h = 222, pL = 74, pR = 14, pT = 32, pB = 30
+  const cw = w - pL - pR, ch = h - pT - pB
+  const step = buckets.length ? cw / buckets.length : cw
+  const barW = Math.min(44, Math.max(16, step * 0.56))
+  const totalForShare = usage.totalTokens || 1
+  const modelColors = ['#8052E8', '#627EEA', '#A58AF1', '#5132A4', '#C4B5FD']
+
+  return (
+    <div className="air-dash-token-grid">
+      <div className="air-dash-token-chart">
+        <div className="air-dash-token-legend-row">
+          <div className="air-dash-token-legend">
+            {TOKEN_SERIES.map(s => {
+              const hidden = hiddenKeys.includes(s.key)
+              return (
+                <button
+                  key={s.key}
+                  type="button"
+                  className={`air-dash-token-legend-btn ${hidden ? 'is-off' : ''}`}
+                  aria-pressed={!hidden}
+                  onClick={() => onToggleKey(s.key)}
+                >
+                  <i style={{ background: s.color }} />
+                  <span>{s.label}</span>
+                </button>
+              )
+            })}
+          </div>
+          <span className="air-dash-panel-meta air-dash-num">
+            {usage.missingUsageTurns ? '已统计' : '合计'} {usage.turns === usage.missingUsageTurns ? '—' : formatTokens(usage.totalTokens)} · {usage.turns} 次调用
+          </span>
+        </div>
+
+        {buckets.length ? (
+          <div className="air-token-scroll" key={mode}>
+          <svg viewBox={`0 0 ${w} ${h}`} className="air-dash-svg" style={{ height: h, minWidth: w }} role="img" aria-label="Token 消耗堆叠柱状图">
+            <text x={pL - 8} y={13} textAnchor="end" fill="var(--air-muted)" fontSize={11}>Tokens</text>
+            {[0, 0.25, 0.5, 0.75, 1].map(f => {
+              const y = pT + ch * (1 - f)
+              return (
+                <g key={f}>
+                  <line
+                    x1={pL}
+                    y1={y}
+                    x2={w - pR}
+                    y2={y}
+                    stroke="var(--dash-line)"
+                    strokeDasharray={f === 0 ? undefined : '3 3'}
+                  />
+                  <text x={pL - 8} y={y + 4} textAnchor="end" fill="#94A3B8" fontSize={12}>
+                    {compactCount(maxVal * f)}
+                  </text>
+                </g>
+              )
+            })}
+            {buckets.map((b, i) => {
+              const cx = pL + step * i + step / 2
+              const x = cx - barW / 2
+              let yCursor = pT + ch
+              const total = b.turns === b.missingUsageTurns ? '用量未返回' : formatTokens(tokenTotal(b))
+              const labelText = b.label.length > 14 ? `${b.label.slice(0, 13)}…` : b.label
+              return (
+                <g
+                  key={b.key}
+                  className="air-dash-token-bar"
+                  aria-label={`${b.label}，${total}，${b.turns} 次调用`}
+                  {...showTip({
+                    title: `${b.label} · ${b.turns} 次调用`,
+                    rows: [
+                      { color: 'var(--air-accent)', label: b.missingUsageTurns ? '已统计' : '合计', value: total },
+                      ...TOKEN_SERIES.map(s => ({ color: s.color, label: s.label, value: formatTokens(b[s.key]) })),
+                      ...(b.reasoningTokens > 0 ? [{ color: '#94A3B8', label: '其中推理', value: formatTokens(b.reasoningTokens) }] : []),
+                      ...(b.missingUsageTurns > 0 ? [{ color: '#F59E0B', label: '未返回用量', value: `${b.missingUsageTurns} 次` }] : []),
+                    ],
+                  })}
+                >
+                  <rect x={cx - step / 2} y={pT} width={step} height={ch} fill="transparent" />
+                  {activeSeries.map((s, si) => {
+                    const segH = (b[s.key] / maxVal) * ch
+                    yCursor -= segH
+                    return segH > 0 ? (
+                      <rect
+                        key={s.key}
+                        x={x}
+                        y={yCursor}
+                        width={barW}
+                        height={segH}
+                        rx={si === activeSeries.length - 1 ? 3 : 0}
+                        fill={s.color}
+                      />
+                    ) : null
+                  })}
+                  <text x={cx} y={yCursor - 9} textAnchor="middle" fill="var(--air-ink)" fontSize={12} fontWeight={600}>
+                    {total}{b.missingUsageTurns > 0 && b.turns > b.missingUsageTurns ? '*' : ''}
+                  </text>
+                  <text x={cx} y={h - 9} textAnchor="middle" fill="var(--air-secondary)" fontSize={12}>
+                    {labelText}
+                  </text>
+                </g>
+              )
+            })}
+          </svg>
+          </div>
+        ) : <div className="air-dash-chart-empty">当前筛选暂无分组数据</div>}
+        <small className="air-dash-muted">{mode === 'day' ? '按任务开始日期汇总（北京时间）' : '按所选维度汇总'}{hiddenKeys.length > 0 && ' · 柱顶总量包含已隐藏类别'}{usage.missingUsageTurns > 0 && ' · * 仅包含已返回的用量'}</small>
+      </div>
+
+      <aside className="air-dash-token-side">
+        <div className="air-dash-token-side-head">
+          <span>模型分布</span>
+          <small>含缓存命中率</small>
+        </div>
+        <div className="air-dash-token-models">
+          {usage.byModel.length ? usage.byModel.map((m, idx) => {
+            const pct = Math.min(100, Math.round((m.totalTokens / totalForShare) * 1000) / 10)
+            return (
+              <div key={m.model} className="air-dash-token-model-row air-dash-num">
+                <div className="air-dash-token-model-top">
+                  <code>{m.model}</code>
+                  <span>{m.turns === m.missingUsageTurns ? '—' : formatTokens(m.totalTokens)} · {pct}%</span>
+                </div>
+                <div className="air-dash-token-bar-track">
+                  <div style={{ width: `${pct}%`, background: modelColors[idx % modelColors.length] }} />
+                </div>
+                <div className="air-dash-token-model-sub">
+                  <span>均耗 {m.turns > m.missingUsageTurns ? formatTokens(m.totalTokens / (m.turns - m.missingUsageTurns)) + '/次' : '—'}</span>
+                  <span>命中 {m.cacheRate === null ? '—' : `${Math.round(m.cacheRate)}%`}</span>
+                </div>
+              </div>
+            )
+          }) : <div className="air-dash-muted">暂无模型明细</div>}
+        </div>
+
+        {usage.byModule.length > 0 && (
+          <div className="air-dash-token-modules">
+            <div className="air-dash-token-side-head">
+              <span>按调用模块</span>
+            </div>
+            {usage.byModule.map(mod => (
+              <div key={mod.module} className="air-dash-token-mod-row air-dash-num">
+                <code>{TOKEN_MODULE_LABEL[mod.module] ?? mod.module}</code>
+                <span>{mod.turns === mod.missingUsageTurns ? '—' : `${formatTokens(mod.totalTokens)} · ${Math.round((mod.totalTokens / totalForShare) * 100)}%`}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </aside>
+    </div>
+  )
+}
 
 type TipBinder = (payload: TooltipPayload) => {
   onMouseEnter: (e: React.MouseEvent) => void

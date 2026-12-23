@@ -9,14 +9,14 @@ import { PLATFORMS, type Platform, type WorkbenchJob } from '../shared/workbench
 import type { SourcingJob, SourcingPosition } from '../shared/sourcing.js'
 import { sourcingTotalTarget, sourcingQualifiedCount } from '../shared/sourcing-score.js'
 import { deriveSourcingSearchFilters } from './sourcing-search.js'
-import { sourcingChannelReason } from '../shared/sourcing-status.js'
+import { conciseModelSummary, modelCallNotice, sourcingChannelReason } from '../shared/sourcing-status.js'
 import { sourcingPlatformsForChannels } from '../shared/published-channels.js'
 import { createSourcingSession } from './sourcing/session.js'
 import { sourcingEntry, sourcingMode } from './sourcing/source.js'
 import { recruitmentPlatform } from './platforms/registry.js'
 import { reuseRubric } from './sourcing/rubric.js'
 import { withSourcingJobDescription } from '../shared/sourcing-settings.js'
-import { assertPlatformTaskLogin } from './platform-login.js'
+import { assertPlatformTaskLogin, isPlatformRiskControl, isPlatformLoginRequired } from './platform-login.js'
 import { releaseOwnedBrowser, type BrowserOwnership } from './browser-release.js'
 
 const now = () => new Date().toISOString()
@@ -27,8 +27,8 @@ export class SourcingAgent {
   constructor(private readonly store: Store,
     private readonly call: (tool: string, args?: Record<string, unknown>, signal?: AbortSignal) => Promise<any>,
     private readonly begin: (signal?: AbortSignal) => Promise<BrowserOwnership | void>, private readonly listTools: (signal?: AbortSignal) => Promise<McpToolInfo[]>,
-    private readonly agentOf: () => BrowserAgentRunner,
-    readonly loadPosition: (jobId: string, signal?: AbortSignal) => Promise<SourcingPosition>, private readonly logger?: DeveloperLog, private readonly options: { loadPlatformJobs?: (jobId: string, platform: Platform, signal?: AbortSignal) => Promise<{ id: string; name: string }[]>; greetingPolicy?: Partial<GreetingPolicy> } = {}) {}
+    private readonly agentOf: (job: SourcingJob, signal: AbortSignal) => BrowserAgentRunner | Promise<BrowserAgentRunner>,
+    readonly loadPosition: (jobId: string, signal?: AbortSignal) => Promise<SourcingPosition>, private readonly logger?: DeveloperLog, private readonly options: { summarizeError?: (message: string, signal: AbortSignal) => Promise<string>; loadPlatformJobs?: (jobId: string, platform: Platform, signal?: AbortSignal) => Promise<{ id: string; name: string }[]>; greetingPolicy?: Partial<GreetingPolicy> } = {}) {}
   create(request: unknown): SourcingJob {
     const input = sourcingStartSpec.parse(request)
     return { kind: this.kind, id: input.id, jobId: input.jobId, platform: input.platforms[0], platforms: input.platforms,
@@ -67,7 +67,7 @@ export class SourcingAgent {
       let ownedSession: BrowserOwnership | undefined
       let interruption = ''
       try {
-        const agent = this.agentOf()
+        const agent = await this.agentOf(job, signal)
         const history = (await this.store.list<SourcingJob>(this.storagePrefix)).filter(row => row.kind === this.kind && row.jobId === job.jobId && row.requirementVersion === job.requirementVersion && row.id !== job.id)
         // Old list-only results still need their first real detail capture.
         // BOSS has no online detail page: its list card is the final source,
@@ -85,8 +85,10 @@ export class SourcingAgent {
           signal.throwIfAborted()
           if (sourcingQualifiedCount(job) >= totalTarget) break
           channel.status = 'running'
+          channel.startedAt = now()
+          channel.screeningStarted = false
           this.logger?.updateContext({ platform: channel.platform })
-          await this.progress(job, 'searching', `正在${PLATFORMS[channel.platform].label}${sourcingMode(job) === 'recommend' ? '人才推荐中按职位要求寻聘' : '按职位要求搜索人才'}`)
+          await this.progress(job, job.requirements ? 'searching' : 'preparing', `正在${PLATFORMS[channel.platform].label}${sourcingMode(job) === 'recommend' ? '人才推荐中按职位要求寻聘' : '按职位要求搜索人才'}`)
           const quota = job.limitScope === 'per_platform' ? job.limit : Math.ceil((job.limit - sourcingQualifiedCount(job)) / job.channels.filter(row => row.status === 'queued' || row === channel).length)
           channel.limit = quota
           const before = sourcingQualifiedCount(job)
@@ -100,6 +102,7 @@ export class SourcingAgent {
             if (/OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE/.test(result.message)) throw new Error(result.message)
             if (channel.status === 'running') {
               const reached = session.complete()
+              if (signal.aborted && !reached) throw new Error('This operation was aborted')
               channel.status = reached ? 'completed' : 'stopped'
               channel.detail = reached ? `本渠道已保存 ${sourcingQualifiedCount(job) - before} 位达标人选` : `${safeError(result.message)}；${session.failureDetail()}`
             }
@@ -110,10 +113,20 @@ export class SourcingAgent {
                 ? `${PLATFORMS[channel.platform].label}当前候选人有历史招呼结果待核实，本轮尚未向此人发送，已保留 ${job.candidates.length} 位候选人。请核对该人选的历史沟通记录后继续。`
                 : `${PLATFORMS[channel.platform].label}页面操作${/TIMEOUT/.test(String(error)) ? '超时' : '结果未确认'}，本轮已停止，已保留 ${job.candidates.length} 位候选人。请先检查平台页面和连接状态，确认后再开始寻聘。`
             }
-            if (signal.aborted || /OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE/.test(String(error))) throw error
+            if (isPlatformRiskControl(error) || isPlatformLoginRequired(error) || signal.aborted || /OUTCOME_UNKNOWN|RESULT_UNKNOWN|TASK_STORAGE_UNAVAILABLE/.test(String(error))) throw error
             channel.status = 'failed'; channel.detail = safeError(error)
           } finally {
             session.finish()
+          }
+          // 每次失败只摘要一次。原始渠道回执用于排查，刷新页面或查看历史不再调用模型。
+          const message = channel.status !== 'completed' && modelCallNotice(channel.detail)
+          if (message && !signal.aborted && this.options.summarizeError) {
+            try {
+              const summary = await this.options.summarizeError(message, signal)
+              channel.errorSummary = conciseModelSummary(summary)
+            } catch {
+              // 摘要服务也可能不可用，保留最初的失败原因。
+            }
           }
           await this.save(job)
           if (channel.status !== 'completed') break
@@ -121,16 +134,16 @@ export class SourcingAgent {
         job.status = job.channels.every(row => row.status === 'completed') ? 'completed' : job.channels.some(row => row.status === 'failed') && !job.candidates.length ? 'failed' : 'stopped'
         const blocked = job.channels.filter(row => ['stopped', 'failed'].includes(row.status))
         const shortages = job.channels.filter(row => row.status === 'completed' && (row.candidateCount ?? 0) < (row.limit ?? job.limit))
-        job.detail = `本轮已初筛 ${job.scanned ?? 0} 人，详情评估 ${job.evaluatedCount ?? 0} 人，已保存 ${job.candidates.length} 人（达标 ${sourcingQualifiedCount(job)} 人）${[...blocked, ...shortages].length ? `；${[...blocked, ...shortages].map(row => `${PLATFORMS[row.platform].label}：${sourcingChannelReason(row.detail)}`).join('；')}` : ''}`
+        job.detail = `本轮已初筛 ${job.scanned ?? 0} 人，详情评估 ${job.evaluatedCount ?? 0} 人，已保存 ${job.candidates.length} 人（达标 ${sourcingQualifiedCount(job)} 人）${[...blocked, ...shortages].length ? `；${[...blocked, ...shortages].map(row => `${PLATFORMS[row.platform].label}：${sourcingChannelReason(row.detail, row.errorSummary)}`).join('；')}` : ''}`
       } catch (error) {
         const unknown = /OUTCOME_UNKNOWN|RESULT_UNKNOWN/.test(String(error))
-        job.status = unknown ? 'unknown' : signal.aborted ? 'stopped' : 'failed'
+        job.status = unknown ? 'unknown' : signal.aborted || isPlatformRiskControl(error) ? 'stopped' : 'failed'
         job.detail = interruption || (!unknown && signal.aborted ? '已手动停止本轮寻聘，已有结果已保留' : safeError(error))
       }
       finally {
         for (const row of job.greetings ?? []) if (row.stage === 'sending') { row.stage = row.attemptedAt ? 'unknown' : 'skipped'; row.detail = row.attemptedAt ? '招呼结果未知，禁止重发' : '任务结束前未执行招呼'; row.updatedAt = now() }
         if (job.greetings?.some(row => row.stage === 'unknown')) job.status = 'unknown'
-        for (const channel of job.channels) if (channel.status === 'running') { channel.status = signal.aborted ? 'stopped' : 'failed'; channel.detail = job.detail }
+        for (const channel of job.channels) if (channel.status === 'running') { channel.status = signal.aborted || job.status === 'stopped' ? 'stopped' : 'failed'; channel.detail = job.detail }
         for (const channel of job.channels) if (channel.status === 'queued') { channel.status = 'stopped'; channel.detail = '前序渠道未完成，本轮已停止，该渠道尚未开始' }
         if (owned) try { await releaseOwnedBrowser((tool, args, releaseSignal) => this.call(tool, args, releaseSignal), ownedSession) } catch { job.detail += '；浏览器执行权尚未确认释放' }
         await this.progress(job, 'finished', job.detail)

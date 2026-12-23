@@ -1,3 +1,4 @@
+import { TaskTokenUsage } from '../components/task-token-usage.js'
 import React, { useEffect, useRef, useState } from 'react'
 import { ArrowLeftIcon, ArrowRightIcon, ChatBubbleIcon, CheckIcon, CopyIcon, FileTextIcon, MagnifyingGlassIcon } from '@radix-ui/react-icons'
 import { PLATFORMS, TASK_FEATURES, taskFeature, type TaskKind, type WorkbenchJob } from '../../shared/workbench.js'
@@ -47,6 +48,7 @@ export function TaskRecords({ rpc, onClose, onSelect, onCopyLog, busy, copiedId,
             <span className="air-record-copy">
               <span className="air-record-title"><b title={record.jobName || taskFeature(record.kind).label}>{record.jobName || taskFeature(record.kind).label}</b></span>
               <span className="air-record-meta"><small>{taskFeature(record.kind).label} · {PLATFORMS[record.platform].label}</small><time dateTime={record.createdAt}>{stamp(record.createdAt)}</time><small className="air-record-progress" title={taskFeature(record.kind).progressLabel}>{opening === record.id ? '正在打开…' : `${record.completed} / ${record.limit} ${taskFeature(record.kind).unit}`}</small></span>
+              <TaskTokenUsage usage={record.tokenUsage} />
             </span>
             <span className={`air-record-status is-${record.status}`}>{record.status === 'unknown' && record.kind !== 'resume_import' ? '已停止' : states[record.status]}</span>
           </button>

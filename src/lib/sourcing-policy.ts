@@ -4,7 +4,7 @@ import { identityObservation, itemText, normalized, readableIdentityRef, statesO
 import type { AgentBrowserCall } from './agent-browser-tools.js'
 import type { SourcingRubricVersion, SourcingAssessment, SourcingCandidate, SourcingCriterion, SourcingPosition, SourcingRequirements } from '../shared/sourcing.js'
 import { PLATFORM_KEYS } from '../shared/workbench.js'
-import { DEFAULT_MINIMUM_SCORE, SOURCING_MAX_BONUS, SOURCING_MAX_CRITERIA, sourcingCriterionScore, sourcingRubricScore } from '../shared/sourcing-score.js'
+import { partialTierPoints, DEFAULT_MINIMUM_SCORE, SOURCING_MAX_BONUS, SOURCING_MAX_CRITERIA, sourcingCriterionScore, sourcingRubricScore } from '../shared/sourcing-score.js'
 import { supplementParts } from './sourcing/matching-skill.js'
 import { isSourcingFilterControl } from './sourcing-search.js'
 import { resumeDetailContent } from './resume-detail-identity.js'
@@ -25,21 +25,40 @@ export const sourcingSource = (position: SourcingPosition, supplement: string) =
 // Keep the existing full-input fingerprint for cross-round duplicate prevention.
 // The independent rubric cache has its own version in sourcing/rubric.ts.
 export const sourcingVersion = (position: SourcingPosition, supplement: string) => hash({ salaryPolicyVersion: 1, listScreeningVersion: 1, fixedFieldPriorityVersion: 1, rubricVersion: 2, id: position.id, name: position.name, city: position.city, description: position.description, basicRequirements: position.basicRequirements, searchFields: position.searchFields, supplement })
+const bonusPreferencePattern = /优先|加分|最好|倾向|nice.to.have|preferred/i
+function isPurePreferenceQuote(label: string, quote: string): boolean {
+  if (bonusPreferencePattern.test(label)) return true
+  if (!bonusPreferencePattern.test(quote)) return false
+  const clauses = quote.split(/[，,；;。]+/).map(part => part.trim()).filter(Boolean)
+  const coreClauses = clauses.filter(part => !bonusPreferencePattern.test(part))
+  if (!coreClauses.length) return true
+  const prefText = clauses.filter(part => bonusPreferencePattern.test(part)).join('，')
+  const normLabel = normalized(label)
+  return normLabel.length >= 2 && normalized(prefText).includes(normLabel)
+}
 export function validateCriteria(criteria: SourcingCriterion[], source: string) {
   const tiered = criteria.some(row => row.tier !== undefined)
   if (criteria.length < 1 || criteria.length > (tiered ? SOURCING_MAX_CRITERIA : 8) || new Set(criteria.map(row => row.id)).size !== criteria.length) throw new Error('匹配维度须唯一且数量在允许范围内')
+  const rubricErrors: string[] = []
   if (tiered) {
-    if (criteria.some(row => !row.tier || !['must', 'core', 'bonus', 'verify'].includes(row.tier) || !Number.isInteger(row.weight) || row.weight < 0 || row.weight > 100
+    const badTier = criteria.filter(row => !row.tier || !['must', 'core', 'bonus', 'verify'].includes(row.tier) || !Number.isInteger(row.weight) || row.weight < 0 || row.weight > 100
       || row.must !== (row.tier === 'must') || ['must', 'verify'].includes(row.tier) && row.weight !== 0
-      || ['core', 'bonus'].includes(row.tier) && row.weight === 0)) throw new Error('SOURCING_RUBRIC_INVALID: 每项须分层，硬条件和面试核实权重为0，核心能力和加分项权重大于0')
-    if (criteria.filter(row => row.tier === 'core').reduce((sum, row) => sum + row.weight, 0) !== 100
-      || criteria.filter(row => row.tier === 'bonus').reduce((sum, row) => sum + row.weight, 0) > SOURCING_MAX_BONUS) throw new Error('SOURCING_RUBRIC_INVALID: 核心权重合计100，加分总权重不超过10')
+      || ['core', 'bonus'].includes(row.tier) && row.weight === 0)
+    if (badTier.length) rubricErrors.push(`每项须分层，硬条件和面试核实权重为0，核心能力和加分项权重大于0（异常项：${badTier.map(r => r.id).join('、')}）`)
+    const coreSum = criteria.filter(row => row.tier === 'core').reduce((sum, row) => sum + row.weight, 0)
+    const bonusSum = criteria.filter(row => row.tier === 'bonus').reduce((sum, row) => sum + row.weight, 0)
+    if (coreSum !== 100 || bonusSum > SOURCING_MAX_BONUS) {
+      rubricErrors.push(`核心权重合计100（当前${coreSum}），加分总权重不超过${SOURCING_MAX_BONUS}（当前${bonusSum}）`)
+    }
   } else if (criteria.reduce((sum, row) => sum + row.weight, 0) !== 100) throw new Error('匹配维度须唯一且权重合计 100')
   for (const row of criteria) {
     if (!normalized(row.label) || normalized(row.quote).length < 2 || !normalized(source).includes(normalized(row.quote))) throw new Error('匹配标准缺少职位要求原文依据')
     if (/性别|年龄|婚育|婚姻|民族|宗教|照片|颜值|星座/.test(row.label + row.quote)) throw new Error('匹配维度应使用岗位职责、技能和项目经历')
-    if (tiered && row.tier !== 'bonus' && /优先|加分|最好|倾向|nice.to.have|preferred/i.test(row.quote)) throw new Error('SOURCING_RUBRIC_INVALID: 明确优先或加分的要求必须保留为bonus，不占基础分或变成硬条件')
+    if (tiered && row.tier !== 'bonus' && isPurePreferenceQuote(row.label, row.quote)) {
+      rubricErrors.push(`${row.id} 明确优先或加分的要求必须保留为bonus，不占基础分或变成硬条件`)
+    }
   }
+  if (rubricErrors.length) throw new Error(`SOURCING_RUBRIC_INVALID: ${rubricErrors.join('；')}`)
 }
 /** Every host-split supplement segment must have an explicit, source-linked disposition. */
 export function validateSupplementCoverage(requirements: SourcingRequirements, supplement: string) {
@@ -55,7 +74,7 @@ export function validateSupplementCoverage(requirements: SourcingRequirements, s
       || !linked.length && !normalized(row.reason)) throw new Error('SOURCING_SUPPLEMENT_UNCOVERED: 补充要求须引用对应标准及其原文，无法评估时说明原因')
   }
 }
-function validateV4Assessment(criterion: SourcingCriterion, row: SourcingAssessment) {
+function validatePointAssessment(criterion: SourcingCriterion, row: SourcingAssessment, version: 4 | 5) {
   const scored = criterion.tier === 'core' || criterion.tier === 'bonus'
   const invalid = (why: string) => new Error(`SOURCING_POINTS_INVALID: ${criterion.id} ${why}`)
   if (!normalized(row.reason) || !row.evidenceKind || !row.confidence || row.partialLevel !== undefined)
@@ -65,6 +84,11 @@ function validateV4Assessment(criterion: SourcingCriterion, row: SourcingAssessm
   if (scored && row.state === 'partial') {
     if (row.points === undefined || !Number.isInteger(row.points * 2) || row.points <= 0 || row.points >= criterion.weight)
       throw invalid(`部分符合须给出大于0且小于${criterion.weight}的points，步长0.5`)
+    if (version === 5) {
+      const tiers = (['high', 'mid', 'low'] as const).map(t => partialTierPoints(criterion.weight, t))
+      if (row.evidenceKind === 'direct' && row.confidence !== 'low') tiers.push(partialTierPoints(criterion.weight, 'near'))
+      if (!tiers.includes(row.points)) throw invalid('部分符合须使用与证据强度相符的评分档位')
+    }
   } else if (row.points !== undefined && (!scored || row.state === 'unknown' || row.points !== (row.state === 'match' ? criterion.weight : 0))) {
     throw invalid('points与判断不符，仅部分符合的计分项需要填写')
   }
@@ -77,7 +101,7 @@ export function assessCandidate(criteria: SourcingCriterion[], assessments: Sour
     const row = assessments.find(item => item.criterionId === criterion.id)
     if (!row) throw new Error('存在未知或遗漏的匹配维度')
     if (!['match', 'partial', 'mismatch', 'unknown'].includes(row.state)) throw new Error('存在无效的匹配判断')
-    if (version === 4) validateV4Assessment(criterion, row)
+    if (version === 4 || version === 5) validatePointAssessment(criterion, row, version)
     if (row.state !== 'unknown') {
       if (!normalized(row.quote) || ![row.quote, ...(row.evidenceQuotes ?? [])].every(quote => normalized(quote) && normalized(resumeText).includes(normalized(quote)))) throw new Error(`SOURCING_ASSESSMENT_EVIDENCE_MISSING: ${criterion.id} 的分析证据引用不在当前候选人的已读简历中，请从宿主已采集原文引用，未提及应填 unknown`)
       coverage += criterion.weight
@@ -92,6 +116,9 @@ export function assessCandidate(criteria: SourcingCriterion[], assessments: Sour
 
 const blockedControl = /沟通|打招呼|开聊|发送|联系|索要|交换|购买|付费|支付|解锁|下载|导出|收藏|不合适|邀约|邀请|删除|保存|提交简历|举报|投递|申请|屏蔽|短信|拨打|\b(?:send|greet|chat|purchase|pay|unlock|download|export|favorite|delete|submit|apply|report)\b/i
 const searchField = /搜索|搜人才|关键词|关键字|职位|城市|地区|地点|经验|学历|薪资|行业|职能|search|keyword/i
+export const SAFE_DISMISS_LABEL = /^(?:关闭(?:此|当前)?(?:弹窗|窗口|对话框|提示|浮层|广告|引导)?|我知道了|知道了|暂不需要|暂不开启|暂不|以后再说|下次再说|稍后再说|跳过(?:引导)?|不再提示|取消|close(?:[-_\s]+(?:dialog|modal|popup|window|btn|icon|circle|outline))?|dismiss|skip|not\s+now|cancel|×|✕|✖|╳)$/i
+export const OVERLAY_CONTAINER_CLASS = /(?:^|[\s_-])(?:modal|dialog|popup|popover|drawer|mask|overlay|layer|guide|tips|toast|banner|activity|notice|float|vip|intro|novice|ad)(?:$|[\s_-])/i
+const CLOSE_CLASS_TOKEN = /(?:^|[-_])(?:close(?:[-_](?:btn|button|icon|wrap|box|img|svg|x|circle|outline))?|guanbi|dismiss|cancel[-_]icon)(?:$|[-_])/i
 /** Inspection can establish the meaning of an otherwise unnamed close icon.
  * A bare cross/class without foreground ownership is not sufficient. */
 export function inspectedSourcingClose(page: any, ref: string, inspection: any) {
@@ -99,13 +126,13 @@ export function inspectedSourcingClose(page: any, ref: string, inspection: any) 
   if (!item || !element || element.visible === false || element.ref && element.ref !== ref) return false
   if (blockedControl.test(normalized(item.name))) return false
   if (statesOf(item).some(state => ['hidden', 'invisible', 'blocked_by_dialog', 'disabled'].includes(state))) return false
-  const closeLabel = /^(?:关闭(?:此|当前)?(?:弹窗|窗口|对话框|提示|浮层|广告)?|close(?: (?:dialog|modal|popup|window))?|×)$/i
   const attributes = element.attributes ?? {}
-  if ([attributes['aria-label'], attributes.title].some(label => closeLabel.test(normalized(label)))) return true
-  const isClose = String(attributes.class ?? '').split(/\s+/).some(token => /^(?:(?:[\w-]+[-_])?close(?:[-_](?:btn|button|icon))?)$/i.test(token))
+  if ([attributes['aria-label'], attributes.title].some(label => SAFE_DISMISS_LABEL.test(normalized(label)))) return true
+  const isClose = String(attributes.class ?? '').split(/\s+/).some(token => CLOSE_CLASS_TOKEN.test(token))
+    || /^[×✕✖╳]$/.test(normalized(item.name))
   const foreground = page.dialogs?.some((dialog: any) => dialog.closeRef === ref || dialog.ref === item.dialogRef)
     || inspection.ancestors?.some((node: any) => ['dialog', 'alertdialog'].includes(node.role ?? node.attributes?.role)
-      || /(?:^|[\s_-])(?:modal|dialog|popup|popover|drawer)(?:$|[\s_-])/i.test(String(node.attributes?.class ?? '')))
+      || OVERLAY_CONTAINER_CLASS.test(String(node.attributes?.class ?? '')))
   return !!(isClose && foreground)
 }
 /** The model chooses navigation from observed semantics. Code rejects business

@@ -20,7 +20,7 @@ export const isPlatformLoginRequired = (error: unknown) => error instanceof Plat
 export class PlatformRiskControlError extends Error {
   readonly code = 'PLATFORM_RISK_CONTROL'
   constructor(platform?: Platform, reason = '检测到平台安全验证或频率限制') {
-    super(`${platform ? PLATFORMS[platform].label : '招聘平台'}触发风控保护（${reason}），已立即停止任务并保留当前页面与已有结果；请先在浏览器人工处理并稍后再试。`)
+    super(`${platform ? PLATFORMS[platform].label : '招聘平台'}触发风控保护（${reason}），已自动暂停并保留当前页面与已有结果。请在浏览器人工处理后手动重新开始。`)
     this.name = 'PlatformRiskControlError'
   }
 }
@@ -28,13 +28,13 @@ export const isPlatformRiskControl = (error: unknown) => error instanceof Platfo
   || (error as { code?: unknown })?.code === 'PLATFORM_RISK_CONTROL'
 
 const RISK_URL_PATTERN = /\/(?:verify|verification|captcha|risk|security-check|antispam|forbidden|blocked)(?:[/.]|$)/i
-const RISK_DIALOG_PATTERN = /(?:滑动完成拼图|拖动下方滑块|向右滑动(?:完成)?验证|安全验证|人机验证|行为验证|图形验证码|点击图中|操作(?:过于)?频繁|访问(?:过于)?频繁|请求(?:过于)?频繁|请稍后再试|检测到异常(?:操作|访问)?|异常访问|账号(?:存在)?异常|账号(?:已被)?(?:限制|封禁|冻结|停用)|触发风控|安全校验)/
-const RISK_TOAST_PATTERN = /(?:滑动完成拼图|拖动下方滑块|安全验证|人机验证|行为验证|操作(?:过于)?频繁|访问(?:过于)?频繁|请求(?:过于)?频繁|账号(?:已被)?(?:限制|封禁|冻结|停用)|触发风控)/
+const RISK_DIALOG_PATTERN = /(?:账[号户]行为异常|滑动完成拼图|拖动下方滑块|向右滑动(?:完成)?验证|安全验证|人机验证|行为验证|图形验证码|点击图中|操作(?:过于)?频繁|访问(?:过于)?频繁|请求(?:过于)?频繁|请稍后再试|检测到异常(?:操作|访问)?|异常访问|账号(?:存在)?异常|账号(?:已被)?(?:限制|封禁|冻结|停用)|触发风控|安全校验)/
+const RISK_TOAST_PATTERN = /(?:账[号户]行为异常|滑动完成拼图|拖动下方滑块|安全验证|人机验证|行为验证|操作(?:过于)?频繁|访问(?:过于)?频繁|请求(?:过于)?频繁|账号(?:已被)?(?:限制|封禁|冻结|停用)|触发风控)/
 const RESUME_CONTENT_PATTERN = /工作经历|项目经历|项目经验/
 
 /**
  * 识别页内风控/滑块/限流弹窗或提示。
- * 只检查风控 URL、非简历正文的前景弹窗以及 alert/status 提示节点，
+ * 检查风控 URL、整页验证、非简历正文的前景弹窗以及 alert/status 提示节点，
  * 避免误把候选人简历里的“安全验证”“访问控制”等技术词汇当成风控。
  */
 export function platformPageRiskReason(page: any): string | undefined {
@@ -46,20 +46,30 @@ export function platformPageRiskReason(page: any): string | undefined {
       if (RISK_URL_PATTERN.test(url.pathname)) return '页面已跳转至安全验证或风控路径'
     } catch { /* No observed URL. */ }
   }
+  const items = Array.isArray(page.items) ? page.items : []
+  const visible = items.filter((item: any) => !Array.isArray(item?.states) || !item.states.some((state: string) => state === 'hidden' || state === 'invisible'))
   for (const dialog of Array.isArray(page.dialogs) ? page.dialogs : []) {
     const text = String(dialog?.text ?? dialog?.name ?? '').replace(/\s+/g, ' ').trim()
     if (!text || RESUME_CONTENT_PATTERN.test(text)) continue
     const match = RISK_DIALOG_PATTERN.exec(text)
     if (match) return `弹窗提示“${match[0]}”`
   }
-  for (const item of Array.isArray(page.items) ? page.items : []) {
+  for (const item of visible) {
     if (!['alert', 'alertdialog', 'status'].includes(String(item?.role ?? ''))) continue
-    const states = Array.isArray(item?.states) ? item.states : []
-    if (states.some((s: string) => ['hidden', 'invisible'].includes(s))) continue
     const text = String(item?.name ?? '').replace(/\s+/g, ' ').trim()
     if (!text || text.length > 200 || RESUME_CONTENT_PATTERN.test(text)) continue
     const match = RISK_TOAST_PATTERN.exec(text)
     if (match) return `页面提示“${match[0]}”`
+  }
+  // Full-page challenges may have no dialog role and keep the original URL.
+  const heading = /^(?:账[号户]行为异常|安全验证|人机验证)$/
+  if (heading.test(String(page.title ?? '').trim())
+    || visible.some((item: any) => item?.role === 'heading' && heading.test(String(item.name).trim()))) return '页面要求安全验证'
+  const text = String(page.text || visible.map((item: any) => item?.name).join(' ')).replace(/\s+/g, '')
+  if (!RESUME_CONTENT_PATTERN.test(text)) {
+    if (/账[号户]行为异常/.test(text)) return '页面提示账号行为异常'
+    if (/(?:操作|访问|请求)(?:过于)?频繁.{0,16}稍后再试/.test(text)) return '页面提示访问频繁'
+    if (/安全验证|人机验证|图形验证码/.test(text) && /点击验证|拖动下方滑块|滑动完成拼图/.test(text)) return '页面要求安全验证'
   }
   return undefined
 }
@@ -74,9 +84,9 @@ export function platformPageNeedsLogin(page: any): boolean {
   return false
 }
 export function assertPlatformPageLogin(page: any, platform?: Platform, action = '开始寻聘') {
-  if (platformPageNeedsLogin(page)) throw new PlatformLoginRequiredError(platform, action)
   const risk = platformPageRiskReason(page)
   if (risk) throw new PlatformRiskControlError(platform, risk)
+  if (platformPageNeedsLogin(page)) throw new PlatformLoginRequiredError(platform, action)
 }
 
 /** 扩展的 service worker 被 Chrome 挂起后，网关会返回 PLUGIN_TOOL_PIPELINE_ERROR。 */
@@ -104,13 +114,15 @@ async function detectByChannelSession(call: Call, platform: Platform, signal?: A
     const result = await call('browser_channel_login', {
       channelType: PLATFORMS[platform].channelType, policy: { allowedOrigins: [...PLATFORMS[platform].origins], riskLevel: 'read' }
     }, signal)
+    const risk = platformPageRiskReason(result)
+    if (risk) throw new PlatformRiskControlError(platform, risk)
     if (typeof result?.loggedIn !== 'boolean') return undefined
     const who = [result.accountName, result.companyName].filter(Boolean).join(' · ')
     return result.loggedIn
       ? { status: 'logged_in', detail: who ? `已登录：${who}` : '已登录' }
       : { status: 'logged_out', detail: '当前平台未登录，请完成登录后刷新' }
   } catch (error) {
-    if (signal?.aborted) throw error
+    if (signal?.aborted || isPlatformRiskControl(error)) throw error
     return undefined
   }
 }
@@ -122,9 +134,16 @@ export async function assertPlatformTaskLogin(call: Call, platform: Platform, ac
   if (session?.status !== 'logged_out') return
   const policy = { allowedOrigins: [...PLATFORMS[platform].origins], riskLevel: 'browser_mutation' }
   try {
-    if (!await findPlatformTab(call, platform, policy, signal)) await openPlatformTab(call, platform, policy, signal)
+    const tabId = await findPlatformTab(call, platform, policy, signal)
+    if (!tabId) await openPlatformTab(call, platform, policy, signal)
+    else if (action === '开始寻聘') {
+      // A challenge can also invalidate the channel session. Inspect the existing tab without navigating.
+      const snapshot = await call('browser_snapshot', { tabId, viewportOnly: true, policy: { ...policy, riskLevel: 'read' } }, signal)
+      const risk = platformPageRiskReason(snapshot?.output ?? snapshot) ?? platformPageRiskReason(snapshot?.snapshot ?? snapshot?.output?.snapshot)
+      if (risk) throw new PlatformRiskControlError(platform, risk)
+    }
   } catch (error) {
-    if (signal?.aborted) throw error
+    if (signal?.aborted || isPlatformRiskControl(error)) throw error
   }
   throw new PlatformLoginRequiredError(platform, action)
 }

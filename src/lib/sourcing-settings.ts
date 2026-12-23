@@ -12,6 +12,7 @@ export const sourcingSettingsPatchSpec = z.object({
   minimumScore: z.number().int().min(0).max(100).optional(),
   autoGreet: z.boolean().optional(),
   deepThinking: z.boolean().optional(),
+  fastModel: z.object({ provider: z.string().trim().min(1).max(256), model: z.string().trim().min(1).max(512) }).strict().nullable().optional(),
 }).strict()
 type SettingsRecord = { jobId: string; settings: SourcingSettings; updatedAt: string }
 // This prefix must not overlap task records listed with `sourcing-`.
@@ -30,6 +31,7 @@ async function readSavedSettings(store: Store, jobId: string): Promise<SourcingS
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))[0]
   const settings = defaultSourcingSettings()
   if (latest) for (const field of Object.keys(sourcingSettingsPatchSpec.shape) as (keyof SourcingSettings)[]) {
+    if (field === 'fastModel') continue
     const parsed = sourcingSettingsPatchSpec.shape[field].safeParse(latest[field])
     if (parsed.success && parsed.data !== undefined) Object.assign(settings, { [field]: parsed.data })
   }

@@ -13,13 +13,14 @@ export type SearchConfirmation = z.infer<typeof sourcingSearchConfirmationSpec>
 export type ResumeLocator = { tabId: number; snapshotId: string; identityRef: string; resumeRefs: string[] }
 /** A source is immutable during assessment. Its key binds the model result to
  * one captured candidate, independently of changing browser refs. */
-export type SourcingCard = { sourceTab?: BossFeed; sourceId: string; name: string; text: string; ref: string; openRef: string; evidenceRefs: string[]; profileRef?: string; platformIdentity?: PlatformCandidateIdentity }
+export type SourcingCard = { sourceTab?: BossFeed; sourceId: string; name: string; text: string; ref: string; openRef: string; greetingRef?: string; evidenceRefs: string[]; profileRef?: string; platformIdentity?: PlatformCandidateIdentity }
 export type SourcingDriverContext = {
   broker: AgentBrowserTools; job: SourcingJob; signal: AbortSignal; progress?: (message: string) => Promise<void>; pacer?: SourcingPacer
   log?: (event: string, fields: Record<string, unknown>) => void
   openBackgroundTab?: (url: string) => Promise<number | undefined>
   closeTab?: (tabId: number) => Promise<void>
-  readNetworkJson?: (tabId: number, urlPattern: RegExp) => Promise<{ url: string; data: any }[]>
+  readNetworkJson?: (tabId: number, urlPattern: RegExp, fields?: string[]) => Promise<{ url: string; data: any }[]>
+  capturePageImage?: (page: { tabId: number; frameId?: number; url?: string }, signal?: AbortSignal) => Promise<{ data: Uint8Array; mediaType: 'image/png'; name?: string } | undefined>
 }
 export interface SourcingDriver {
   recognizes(): Promise<boolean>
@@ -53,8 +54,10 @@ export type SourcingOperations = {
   tools: BrowserAgentTool[]
   recoveryTools(agent: BrowserAgentRunner): BrowserAgentTool[]
   preview(card: SourcingCard, signal: AbortSignal): Promise<{ text: string; duplicate: boolean; candidateKey?: string }>
+  onScreeningStart?(): void
   setAppliedUiFilters?(fields: readonly ('city' | 'education' | 'experience')[]): void
   setCityFilterPolicy?(policy: CityFilterPolicy): void
+  skipGreeting?(candidateKey: string, error: unknown): Promise<boolean>
   setDetailIdentity?(identity: PlatformCandidateIdentity | undefined): void
   complete(): boolean
   remaining(): number

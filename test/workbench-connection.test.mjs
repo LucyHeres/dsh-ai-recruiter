@@ -10,6 +10,8 @@ function fixture(ensure, version = '3.2.42') {
   const service = Object.create(Workbench.prototype), calls = []
   let ready = false
   Object.assign(service, { active: null, operation: false, disposed: false, connecting: false })
+  const records = new Map()
+  service.store = { put: async (key, value) => { records.set(key, value) }, find: async key => records.get(key) ?? null }
   service.extensionDetector = { read: async () => ({ status: 'installed' }) }
   service.call = async (tool, args, signal) => {
     calls.push({ tool, args, signal })

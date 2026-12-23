@@ -14,12 +14,13 @@ import { sourcingCriterionScore } from '../lib/shared/sourcing-score.js'
 import { DeveloperLog } from '../lib/lib/developer-log.js'
 import { recruitmentPlatform } from '../lib/lib/platforms/registry.js'
 import { recruitmentMatchingSkill } from '../lib/lib/browser-skill.js'
+import { sourcingConclusion } from '../lib/shared/sourcing-status.js'
 
 const position = { id: 'job-1', name: 'Java 后端工程师', platforms: ['liepin', 'boss'], description: 'Java 后端开发，支付经验优先', city: '上海', department: '研发', fetchedAt: new Date().toISOString() }
 const criteria = [{ id: 'java', label: 'Java 后端开发', quote: 'Java 后端开发', must: true, weight: 60 }, { id: 'pay', label: '支付经验', quote: '支付经验优先', must: false, weight: 40 }]
 const assessments = [{ criterionId: 'java', state: 'match', quote: 'Java 后端开发', reason: '有明确项目职责' }, { criterionId: 'pay', state: 'unknown', quote: '', reason: '未提及支付项目' }]
 // New task definitions separate the preferred payment experience from core ability.
-const withGuides = rows => rows.map(row => ({ ...row, guide: { full: '独立负责'+row.label, half: '协助'+row.label, zero: '明确未参与'+row.label } }))
+const withGuides = rows => rows.map(row => ({ ...row, guide: { full: '实际完成'+row.label, half: '协助'+row.label, zero: '明确未参与'+row.label } }))
 const modelCriteria = [{ ...criteria[0], tier: 'core', must: false, weight: 100 }, { ...criteria[1], tier: 'bonus', weight: 10 }]
 const defineCriteria = rows => rows === criteria ? modelCriteria : rows.map(row => ({ ...row, tier: row.tier ?? 'core', must: row.tier === 'must' }))
 test('criterion contributions preserve half-points and round only the final total', () => {
@@ -287,6 +288,8 @@ test('verified exhausted results may complete below target before the next platf
   assert.equal(runs, 2); assert.equal(out.job.candidates.length, 2)
   assert.equal(out.job.status, 'completed')
   assert.deepEqual(out.job.channels.map(row => row.candidateCount), [1, 1])
+  assert.ok(out.job.channels.every(row => row.startedAt && row.screeningStarted))
+  assert.ok(out.job.channels[1].startedAt > out.job.channels[0].startedAt)
 })
 
 test('sourcing diagnostics explain a rejected entry and an unsaved candidate without copying page text', async () => {
@@ -461,6 +464,19 @@ test('cancellation stops recording and releases browser ownership while retainin
   assert.equal(out.job.status, 'stopped'); assert.equal(out.job.candidates.length, 0); assert.equal(out.released, 1)
   const end=out.diagnostics.find(row=>row.event==='sourcing.channel_finished')
   assert.equal(end.aborted,true);assert.equal(end.candidatePending,true);assert.equal(end.candidateCount,0)
+})
+test('manual cancellation returned as a stopped workflow result is persisted and displayed as 手动停止', async () => {
+  const out = await fixture(async tools => { await search(tools); await select(tools); tools.control.abort() }, {
+    result: { status: 'stopped', message: 'BROWSER_AGENT_CANCELLED', turns: 1, modelMs: 0, toolMs: 0 },
+  })
+  assert.equal(out.job.status, 'stopped')
+  assert.equal(out.job.detail, '已手动停止本轮寻聘，已有结果已保留')
+  assert.equal(out.job.channels[0].status, 'stopped')
+  assert.equal(out.job.channels[0].detail, '已手动停止本轮寻聘，已有结果已保留')
+  assert.equal(out.released, 1)
+  const conclusion = sourcingConclusion(out.job)
+  assert.equal(conclusion?.label, '手动停止')
+  assert.equal(conclusion?.attention, false)
 })
 test('resume fragments survive scrolling and analyses can cite earlier verified chunks', async () => {
   const out = await fixture(async tools => {
@@ -1079,23 +1095,23 @@ test('supplement coverage is enforced before navigation and previous-role stabil
   assert.equal(out.job.status, 'completed', out.job.detail)
   assert.equal(out.job.candidates[0].score, 55)
   assert.equal(out.job.candidates[0].scoring.bonusScore, 5)
-  assert.equal(out.job.requirements.rubricVersion, 4)
+  assert.equal(out.job.requirements.rubricVersion, 5)
   assert.deepEqual(out.job.requirements.supplementCoverage, coverage)
 })
 
-test('v4 keeps a 77.5% direct partial below 80 and preserves supporting evidence without greeting', async () => {
+test('v5 keeps a 90% direct partial below 91 and preserves supporting evidence without greeting', async () => {
   const out = await fixture(async tools => {
     await search(tools)
     await select(tools)
     await tools.openResume()
     const decision = await tools.execute('sourcing_record_candidate', { ...tools.identity(), identityRef:'resume', resumeRefs:['resume'],
-      scope:'online', fields:[], assessments:[{...assessments[0],state:'partial',points:77.5},assessments[1]],analysis:'大部分有直接证据' })
+      scope:'online', fields:[], assessments:[{...assessments[0],state:'partial',points:90},assessments[1]],analysis:'大部分有直接证据' })
     assert.equal(decision.skipped,true)
     await finishExhausted(tools,'平台确认没有更多结果')
-  }, {minimumScore:80,autoGreet:true})
-  assert.equal(out.screening[0].score,78)
-  assert.equal(out.screening[0].scoring.version,4)
-  assert.equal(out.screening[0].assessments[0].points,77.5)
+  }, {minimumScore:91,autoGreet:true})
+  assert.equal(out.screening[0].score,90)
+  assert.equal(out.screening[0].scoring.version,5)
+  assert.equal(out.screening[0].assessments[0].points,90)
   assert.equal(out.job.skippedLowScore,1)
   assert.equal(out.job.candidates.length,0)
   assert.equal(out.calls.includes('greeting_click'),false)

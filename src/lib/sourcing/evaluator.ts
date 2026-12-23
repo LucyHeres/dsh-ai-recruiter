@@ -8,9 +8,10 @@ import { recordSpec, filterAssessmentsSpec, listAssessmentsSpec } from './contra
 import { assessCandidateFilters } from './candidate-filters.js'
 import { assessListCandidate } from './list-screening.js'
 import { hash } from '../store.js'
-import { SOURCING_MAX_CRITERIA } from '../../shared/sourcing-score.js'
+import { SOURCING_MAX_CRITERIA, partialTierPoints } from '../../shared/sourcing-score.js'
 import { assessmentInstructions } from './matching-skill.js'
 import { resolveSalaryAssessment, SALARY_MATCHING_PROMPT } from './salary.js'
+import { clearLiveEval, createLiveEvalObserver } from './live-eval.js'
 import type { CityFilterPolicy } from './types.js'
 
 const DETAIL_CITY_RULE: Record<CityFilterPolicy, string> = {
@@ -28,15 +29,25 @@ const decisionSpec = recordSpec.shape.assessments.element.omit({ quote: true, ev
 // Short wire format only. Reconstruct the original assessment before any
 // validation, scoring or persistence. Keep explicit criterion IDs so a missing
 // or reordered answer can never shift the evidence to another criterion.
+export { partialTierPoints }
+const REVIEW_MARGIN = 5
+const reviewSpec = z.object({
+  e: z.number().int().nonnegative(), l: z.enum(['near', 'high', 'mid', 'low']), r: z.string().trim().min(1).max(400),
+}).strict()
 const compactDecision = z.object({
   id: z.string().min(1), s: decisionSpec.shape.state, e: decisionSpec.shape.evidenceId,
   r: z.string().min(1).max(400), p: decisionSpec.shape.points,
+  l: z.enum(['high', 'mid', 'low']).optional(),
   k: z.enum(['direct', 'inferred']).optional(), c: z.enum(['high', 'medium', 'low']).optional(),
   more: decisionSpec.shape.evidenceIds, q: decisionSpec.shape.verificationQuestion,
 }).strict()
-function expandDecision({ id, s, e, r, p, k, c, more, q }: z.infer<typeof compactDecision>, criterion?: SourcingRequirements['criteria'][number]) {
+const compactV5 = compactDecision.omit({ p: true }).extend({
+  l: reviewSpec.shape.l.optional(), check: reviewSpec.optional(),
+})
+function expandDecision({ id, s, e, r, p, l, k, c, more, q }: z.infer<typeof compactDecision> | (z.infer<typeof compactV5> & { p?: undefined }), criterion?: SourcingRequirements['criteria'][number]) {
   const scored = criterion && (criterion.tier === 'core' || criterion.tier === 'bonus')
-  const resolvedPoints = p != null ? p : (scored && s === 'partial' ? Math.max(0.5, Math.min(criterion.weight - 0.5, Math.round(criterion.weight * 0.5 * 2) / 2)) : undefined)
+  const tier = l === 'near' && (k !== 'direct' || !c || c === 'low') ? 'high' : l
+  const resolvedPoints = p != null ? p : (scored && s === 'partial' ? partialTierPoints(criterion.weight, tier ?? 'mid') : undefined)
   return { criterionId: id, state: s, evidenceId: e, reason: r,
     evidenceKind: k ?? (s === 'unknown' ? 'inferred' as const : 'direct' as const),
     confidence: c ?? (s === 'unknown' ? 'low' as const : 'medium' as const),
@@ -88,18 +99,19 @@ export class AssessmentRetryFailed extends Error {
 export async function evaluateSources(agent: BrowserAgentRunner, requirements: SourcingRequirements, sources: AssessmentSource[],
   signal: AbortSignal, logger?: DeveloperLog, mode: 'preview' | 'detail' = 'detail', candidateFilters: SourcingSearchFilters = {},
   onSlowModel?: (info: { model: string; elapsedSeconds: number; reason: 'slow' | 'max-tokens-retry' }) => Promise<void> | void,
-  cityFilterPolicy: CityFilterPolicy = 'expected_only', onTimeoutRetry?: () => Promise<void> | void, minimumScore?: number): Promise<SourcingJudgement[]> {
+  cityFilterPolicy: CityFilterPolicy = 'expected_only', onTimeoutRetry?: () => Promise<void> | void, minimumScore?: number,
+  liveTarget?: { jobId: string; candidateKey: string }, allowSplit = true): Promise<SourcingJudgement[]> {
   signal.throwIfAborted()
   if (!sources.length || sources.length > 3 || new Set(sources.map(s => s.sourceId)).size !== sources.length) throw new Error('SOURCING_ASSESSMENT_BATCH_INVALID')
   // One task runner owns this cache. Recovery can change refs/source IDs while
   // leaving the exact assessment input unchanged; do not pay for it twice.
   const cache = assessmentCache.get(agent) ?? new Map<string, SourcingJudgement>()
   assessmentCache.set(agent, cache)
-  const keyOf = (source: AssessmentSource) => hash({ requirements, mode, candidateFilters, cityFilterPolicy, minimumScore: minimumScore ?? null, name: source.name, text: source.text })
+  const keyOf = (source: AssessmentSource) => hash({ requirements, mode, candidateFilters, cityFilterPolicy, minimumScore: minimumScore ?? null, allowSplit, name: source.name, text: source.text })
   const missing = sources.filter(source => !cache.has(keyOf(source)))
   if (missing.length) {
     // Retry only the isolated, read-only scoring call. Never replay browser actions.
-    const assess = () => evaluateFreshSources(agent, requirements, missing, signal, logger, mode, candidateFilters, onSlowModel, cityFilterPolicy, minimumScore)
+    const assess = () => evaluateFreshSources(agent, requirements, missing, signal, logger, mode, candidateFilters, onSlowModel, cityFilterPolicy, minimumScore, liveTarget, allowSplit)
     const timeout = /^(?:SOURCING_ASSESSMENT_INCOMPLETE: )?BROWSER_AGENT_(?:MODEL_TURN_TIMEOUT|DURATION_BUDGET)\b/
     const validationExhausted = /^(?:SOURCING_ASSESSMENT_INCOMPLETE: )?BROWSER_AGENT_(?:TURN_BUDGET|REPEATED_FAILURE)\b/
     let rows: SourcingJudgement[]
@@ -222,10 +234,23 @@ function sanitizeAssessmentArgs(args: unknown, criteria: SourcingRequirements['c
               const rounded = Math.round(item.p * 2) / 2
               if (rounded > 0 && rounded < criterion.weight) item.p = rounded
             }
+            const rawLevel = item.l ?? item.partialLevel
+            if (!scored || state !== 'partial' || typeof rawLevel !== 'string') {
+              delete item.l
+            } else {
+              const mapped = ({ high: 'high', substantial: 'high', mid: 'mid', moderate: 'mid', medium: 'mid', low: 'low', limited: 'low' } as Record<string, string>)[rawLevel.trim().toLowerCase()]
+              if (mapped) item.l = mapped
+              else delete item.l
+            }
+            if (rubricVersion === 5) {
+              if (scored && state === 'partial' && rawLevel === 'near') item.l = 'near'
+              delete item.p
+              if (!scored || state !== 'partial' || !reviewSpec.safeParse(item.check).success) delete item.check
+            } else delete item.check
             if ('partialLevel' in item) delete item.partialLevel
             // Strip any stray keys outside compactDecision schema
             for (const key of Object.keys(item)) {
-              if (!['id', 's', 'e', 'r', 'p', 'k', 'c', 'more', 'q'].includes(key)) delete item[key]
+              if (!['id', 's', 'e', 'r', 'p', 'l', 'k', 'c', 'more', 'q', 'check'].includes(key)) delete item[key]
             }
           } else {
             // Non-compact explicit payload: preserve strict V4 points/partialLevel validation;
@@ -294,35 +319,40 @@ function upperBoundScore(allCriteria: SourcingRequirements['criteria'], primaryA
   return { hardConflict, maxPossibleScore: Math.min(100, Math.round(maxBase + maxBonus)) }
 }
 
+type ReviewOptions = Map<string, SourcingJudgement['assessments'][number]>
+
 async function runDetailBatch(
   agent: BrowserAgentRunner, requirements: SourcingRequirements, batchCriteria: SourcingRequirements['criteria'],
   sources: AssessmentSource[], inputs: { sourceId: string; name: string; evidence: { id: number; text: string }[] }[],
   signal: AbortSignal, logger: DeveloperLog | undefined, candidateFilters: SourcingSearchFilters,
   onSlowModel: ((info: { model: string; elapsedSeconds: number; reason: 'slow' | 'max-tokens-retry' }) => Promise<void> | void) | undefined,
   cityFilterPolicy: CityFilterPolicy, includeMeta: boolean,
+  onStreamChunk?: (chunk: import('@deepseek-ai/dsh-llm').StreamChunk) => void,
+  reviews?: Map<string, ReviewOptions>,
 ): Promise<SourcingJudgement[]> {
-  const isV4 = requirements.rubricVersion === 4
+  const pointBased = requirements.rubricVersion === 4 || requirements.rubricVersion === 5
   const criteriaById = new Map(batchCriteria.map(c => [c.id, c]))
   const decisions = requirements.rubricVersion ? decisionSpec.extend({ evidenceKind: z.enum(['direct', 'inferred']), confidence: z.enum(['high', 'medium', 'low']) }) : decisionSpec
   const judgement = modelJudgement.extend({ assessments: z.array(decisions).min(1).max(SOURCING_MAX_CRITERIA) })
   const withFilters = Object.keys(candidateFilters).length ? judgement.extend({ filterAssessments: z.array(filterAssessmentsSpec.element.omit({ quote: true }).extend({ evidenceId: z.number().int().nonnegative().nullable() })).max(3).default([]) }) : judgement
   const rowSpec = withFilters.extend({ candidateName: z.string().trim().min(1).max(40).optional(), fields: recordSpec.shape.fields.default([]) })
   const resultSpec = z.object({ candidates: z.array(rowSpec).min(1).max(3) }).strict()
-  const compact = isV4 ? z.object({ candidates: z.array(rowSpec.extend({
-    assessments: z.array(compactDecision).min(batchCriteria.length).max(requirements.criteria.length),
+  const compact = pointBased ? z.object({ candidates: z.array(rowSpec.extend({
+    assessments: z.array(requirements.rubricVersion === 5 ? compactV5 : compactDecision).min(batchCriteria.length).max(requirements.criteria.length),
   })).length(sources.length) }).strict() : undefined
   const wire = wireSourceMap(sources)
   const wireInputs = inputs.map(item => ({ ...item, sourceId: wire.toWire(item.sourceId) }))
   let accepted: SourcingJudgement[] | undefined
   const result = await agent({
-    system: assessmentInstructions(requirements.rubricVersion) + '\n当前阶段：评估候选人。你只评估候选人原文，不操作浏览器。调用 sourcing_submit_assessments 一次提交全部人选。按 sourceId 区分每个人，逐项评估全部 criteria。rubricVersion=4 时按定性状态评估即可（match/partial/mismatch/unknown），p 可省略由系统自动按定性换算星级，不得计算总分。match/partial/mismatch 必须选择该人 evidence 数组里的 evidenceId，可用evidenceIds补充其他片段；不能抄写原文、杜撰编号或使用其他人的证据；缺少依据用 unknown 和 evidenceId=null。reason用一句短句概括关键行为和差距，避免重复职位要求或简历原文。只在缺少关键证据时附核实问题；单段足够时省略evidenceIds，不输出空数组或额外说明。不得按年龄、性别、婚育、照片评分。'
+    system: assessmentInstructions(requirements.rubricVersion) + '\n当前阶段：评估候选人。你只评估候选人原文，不操作浏览器。调用 sourcing_submit_assessments 一次提交全部人选。按 sourceId 区分每个人，逐项评估全部 criteria。按定性状态评估（match/partial/mismatch/unknown），不得计算总分。match/partial/mismatch 必须选择该人 evidence 数组里的 evidenceId，可用evidenceIds补充其他片段；不能抄写原文、杜撰编号或使用其他人的证据；缺少依据用 unknown 和 evidenceId=null。reason用一句短句概括关键行为和差距，避免重复职位要求或简历原文。只在缺少关键证据时附核实问题；单段足够时省略evidenceIds，不输出空数组或额外说明。不得按年龄、性别、婚育、照片评分。'
       + (Object.keys(candidateFilters).length ? `逐项核验candidateFilters，放入filterAssessments，判断与证据编号规则相同。${DETAIL_CITY_RULE[cityFilterPolicy]}；经验按实际工作年限和要求范围判断；学历按最低学历及以上判断。推荐来源不代表符合；未提及用unknown，不猜测。` : '')
-      + (compact ? '本次 assessments 使用短字段：id=criterionId，s=state，e=evidenceId，r=reason（控制在10至20字，只写决定性事实与差距），k=evidenceKind，c=confidence；无需花时间算精确 p，可省略 p、more、q，勿填 null。按顺序每项一次，直接调用工具，不要展开长篇推演。' : '')
+      + (compact ? '本次 assessments 使用短字段：id=criterionId，s=state，e=evidenceId，r=reason（10至20字，写决定性事实与差距），k=evidenceKind，c=confidence。计分项 partial 必填 l 档位。按顺序每项一次，省略空字段。' : '')
+      + (requirements.rubricVersion === 5 ? 'l 仅用 near/high/mid/low，near 必须显式 k=direct 且 c=medium 或 high。提交前在本次调用内核对遗漏、等价能力、重复扣分和超出原文的门槛。明显错误直接纠正。若核心 partial 另有未引用的直接证据支持不同档位，可在该项附 check={e:另一证据编号,l:复核档位,r:具体依据与差距}，可升可降，无新证据省略。' : '')
       + (includeMeta ? 'candidateName 是从该人原文逐字提取的候选人真实姓名或脱敏称呼（如「徐先生」「安超」），不要把「电话沟通」「立即Hi聊」「刚刚活跃」等按钮或状态词当作姓名；原文未出现姓名时省略。fields 是可选基本信息；value 必须逐字摘录，不补单位、不改写。未明确提及的薪资等字段必须省略。' : '本次为补充维度评估，省略 candidateName 与 fields。'),
     goal: { mode: 'detail', currentDate: new Date().toISOString().slice(0, 10), rubricVersion: requirements.rubricVersion, criteria: batchCriteria,
-      ...(requirements.basicFilters && !isV4 ? { authoritativeBasicFilters: requirements.basicFilters } : {}),
+      ...(requirements.basicFilters && !pointBased ? { authoritativeBasicFilters: requirements.basicFilters } : {}),
       ...(Object.keys(candidateFilters).length ? { candidateFilters } : {}), candidates: wireInputs },
-    signal, logger, modelPurpose: 'assessment', maxTurns: 3, maxOutputTokens: 8192, modelTurnTimeoutMs: DETAIL_TIMEOUT_MS, maxDurationMs: DETAIL_TIMEOUT_MS, slowModelThresholdMs: 0, onSlowModel, isComplete: () => !!accepted,
+    signal, logger, modelPurpose: 'assessment', maxTurns: 3, maxOutputTokens: 8192, modelTurnTimeoutMs: DETAIL_TIMEOUT_MS, maxDurationMs: DETAIL_TIMEOUT_MS, slowModelThresholdMs: 0, onSlowModel, onStreamChunk, isComplete: () => !!accepted,
     tools: [{ name: 'sourcing_submit_assessments', description: '提交匹配判断和证据编号；宿主从该人原文还原引用、核验并换算星级。',
       readOnly: false, inputSchema: z.toJSONSchema(compact ?? resultSpec) as Record<string, unknown>,
       execute: async args => {
@@ -344,7 +374,8 @@ async function runDetailBatch(
         const input = parsedInput.data
         const resolvedCandidates = input.candidates.map(row => ({ ...row, sourceId: wire.toReal(row.sourceId) }))
         if (resolvedCandidates.length !== sources.length || new Set(resolvedCandidates.map(c => c.sourceId)).size !== sources.length) throw new Error('SOURCING_ASSESSMENT_SOURCE_MISMATCH: 每份来源必须且只能返回一次')
-        const compiled: SourcingJudgement[] = resolvedCandidates.map(row => {
+        const pendingReviews = new Map<string, ReviewOptions>()
+        const compiled: SourcingJudgement[] = resolvedCandidates.map((row, rowIndex) => {
           const source = sources.find(s => s.sourceId === row.sourceId), observed = inputs.find(s => s.sourceId === row.sourceId)
           if (!source || !observed) throw new Error('SOURCING_ASSESSMENT_SOURCE_MISMATCH: 不得使用其他人选或旧来源')
           const rawAssessments = row.assessments.map(({ evidenceId, evidenceIds, partialLevel, ...decision }) => {
@@ -352,9 +383,9 @@ async function runDetailBatch(
             if (decision.state !== 'unknown' && !evidence) throw new Error(`SOURCING_ASSESSMENT_EVIDENCE_MISSING: ${row.sourceId}/${decision.criterionId} 请选该人已有编号，未提及用unknown和null`)
             const additional = decision.state === 'unknown' ? [] : [...new Set(evidenceIds ?? [])].filter(id => id !== evidenceId).map(id => observed.evidence[id])
             if (additional.some(item => !item)) throw new Error('SOURCING_ASSESSMENT_EVIDENCE_MISSING: 补充证据编号不属于当前候选人')
-            const state = requirements.rubricVersion !== 4 && decision.state === 'match' && (decision.evidenceKind === 'inferred' || decision.confidence === 'low') ? 'partial' as const : decision.state
+            const state = !pointBased && decision.state === 'match' && (decision.evidenceKind === 'inferred' || decision.confidence === 'low') ? 'partial' as const : decision.state
             return { ...decision, state,
-              ...(requirements.rubricVersion === 4 && partialLevel ? { partialLevel } : {}),
+              ...(pointBased && partialLevel ? { partialLevel } : {}),
               ...(requirements.rubricVersion === 3 && decision.state === 'partial' ? { partialLevel: partialLevel ?? 'moderate' as const } : {}),
               quote: evidence?.text ?? '', ...(additional.length ? { evidenceQuotes: [evidence!.text, ...additional.map(item => item!.text)] } : {}) }
           })
@@ -367,6 +398,23 @@ async function runDetailBatch(
           for (const item of rawAssessments) {
             const c = criteriaById.get(item.criterionId)
             if (c) assessCandidate([c], [item], source.text, requirements.rubricVersion)
+          }
+          if (reviews && wireParsed?.success && requirements.rubricVersion === 5) {
+            const options: ReviewOptions = new Map()
+            for (const wireRow of wireParsed.data.candidates[rowIndex]!.assessments) {
+              if (!('check' in wireRow) || !wireRow.check) continue
+              const { e, l, r } = wireRow.check
+              const item = answered.get(wireRow.id), criterion = criteriaById.get(wireRow.id)
+              const quote = observed.evidence[e]?.text
+              if (!item || item.state !== 'partial' || criterion?.tier !== 'core' || !quote ||
+                  item.evidenceKind !== 'direct' || item.confidence === 'low' || wireRow.k !== 'direct' ||
+                  !wireRow.c || wireRow.c === 'low' || !wireRow.l || r === item.reason) continue
+              const quotes = item.evidenceQuotes ?? [item.quote]
+              if (quotes.some(q => normalized(q) === normalized(quote)) || quotes.length >= 4) continue
+              const points = partialTierPoints(criterion.weight, l)
+              if (points !== item.points) options.set(criterion.id, { ...item, points, reason: r, evidenceQuotes: [...quotes, quote] })
+            }
+            pendingReviews.set(row.sourceId, new Map([...reviews.get(row.sourceId) ?? [], ...options]))
           }
           const proposed = 'fields' in row ? row.fields as SourcingJudgement['fields'] : []
           const fields = proposed.filter(field => normalized(field.value) && normalized(source.text).includes(normalized(field.value)))
@@ -388,6 +436,7 @@ async function runDetailBatch(
           return { sourceId: row.sourceId, ...(candidateName ? { candidateName } : {}), fields, assessments: batchCriteria.map(c => answered.get(c.id)!), filterAssessments, listAssessments: [] }
         })
         signal.throwIfAborted()
+        for (const [id, options] of pendingReviews) reviews?.set(id, options)
         accepted = compiled
         return { accepted: true, count: accepted.length }
       } }],
@@ -400,12 +449,13 @@ async function runDetailBatch(
 async function evaluateFreshSources(agent: BrowserAgentRunner, requirements: SourcingRequirements, sources: AssessmentSource[],
   signal: AbortSignal, logger: DeveloperLog | undefined, mode: 'preview' | 'detail', candidateFilters: SourcingSearchFilters,
   onSlowModel?: (info: { model: string; elapsedSeconds: number; reason: 'slow' | 'max-tokens-retry' }) => Promise<void> | void,
-  cityFilterPolicy: CityFilterPolicy = 'expected_only', minimumScore?: number): Promise<SourcingJudgement[]> {
+  cityFilterPolicy: CityFilterPolicy = 'expected_only', minimumScore?: number,
+  liveTarget?: { jobId: string; candidateKey: string }, allowSplit = true): Promise<SourcingJudgement[]> {
   if (mode === 'preview') return evaluateListSources(agent, requirements, sources, signal, logger, onSlowModel, cityFilterPolicy)
   const inputs = sources.map(source => ({ sourceId: source.sourceId, name: source.name, evidence: numberEvidence(source.text) }))
-  const isV4 = requirements.rubricVersion === 4
-  const verifyCriteria = isV4 ? requirements.criteria.filter(c => c.tier === 'verify') : []
-  const modelCriteria = isV4 && verifyCriteria.length && verifyCriteria.length < requirements.criteria.length
+  const pointBased = requirements.rubricVersion === 4 || requirements.rubricVersion === 5
+  const verifyCriteria = pointBased ? requirements.criteria.filter(c => c.tier === 'verify') : []
+  const modelCriteria = pointBased && verifyCriteria.length && verifyCriteria.length < requirements.criteria.length
     ? requirements.criteria.filter(c => c.tier !== 'verify')
     : requirements.criteria
   const defaultVerifyRow = (criterion: SourcingRequirements['criteria'][number]) => ({
@@ -425,12 +475,22 @@ async function evaluateFreshSources(agent: BrowserAgentRunner, requirements: Sou
     evidenceKind: 'inferred' as const,
     confidence: 'low' as const,
   })
+  const reviews = requirements.rubricVersion === 5 && minimumScore ? new Map<string, ReviewOptions>() : undefined
   const assemble = (row: SourcingJudgement, sourceText: string, extraRows: SourcingJudgement['assessments'] = [], fastCutoff = false): SourcingJudgement => {
     const byCriterion = new Map([...row.assessments, ...extraRows].map(item => [item.criterionId, item]))
     const assessments = requirements.criteria.map(c =>
       byCriterion.get(c.id) ?? (c.tier === 'verify' ? defaultVerifyRow(c) : defaultCutoffRow(c)),
     )
-    assessCandidate(requirements.criteria, assessments, sourceText, requirements.rubricVersion)
+    const initial = assessCandidate(requirements.criteria, assessments, sourceText, requirements.rubricVersion)
+    const margin = (minimumScore ?? 0) - initial.score
+    if (reviews && !fastCutoff && margin > 0 && margin <= REVIEW_MARGIN && !initial.scoring?.needsReview &&
+        initial.verdict !== 'unqualified' && !row.filterAssessments.some(f => f.state === 'mismatch')) {
+      const options = reviews.get(row.sourceId)
+      const revised = assessments.map(item => options?.get(item.criterionId) ?? item)
+      const final = assessCandidate(requirements.criteria, revised, sourceText, requirements.rubricVersion)
+      try { logger?.write('info', 'sourcing.borderline_review', { before: initial.score, after: final.score, minimumScore, changes: options?.size ?? 0 }) } catch {}
+      return { ...row, assessments: revised }
+    }
     return { ...row, assessments, ...(fastCutoff ? { fastCutoff: true } : {}) }
   }
 
@@ -442,7 +502,7 @@ async function evaluateFreshSources(agent: BrowserAgentRunner, requirements: Sou
   const statsKey = hash({ requirements, minimumScore: minimumScore ?? null, candidateFilters, cityFilterPolicy })
   const stats = statsMap.get(statsKey)
   const adaptivelyDisabled = !!stats && stats.primaryCalls >= ADAPTIVE_MIN_SAMPLES && stats.cutoffs / stats.primaryCalls < ADAPTIVE_MIN_CUTOFF_RATE
-  const split = !adaptivelyDisabled && isV4 && sources.length === 1 && typeof minimumScore === 'number' && minimumScore > 0 && modelCriteria.length >= 6
+  const split = allowSplit && !adaptivelyDisabled && pointBased && sources.length === 1 && typeof minimumScore === 'number' && minimumScore > 0 && modelCriteria.length >= 6
     ? selectPrimaryCriteria(modelCriteria, minimumScore)
     : undefined
 
@@ -455,33 +515,53 @@ async function evaluateFreshSources(agent: BrowserAgentRunner, requirements: Sou
     } catch {}
   }
 
-  if (split) {
-    const primaryBatch = await runDetailBatch(agent, requirements, split.primary, sources, inputs, signal, logger, candidateFilters, onSlowModel, cityFilterPolicy, true)
-    const first = primaryBatch[0]!
-    const filterFailed = first.filterAssessments.some(f => f.state === 'mismatch')
-    const { hardConflict, maxPossibleScore } = upperBoundScore(requirements.criteria, first.assessments, split.secondary)
-    const isCutoff = filterFailed || hardConflict || maxPossibleScore < minimumScore!
-    const currentStats = statsMap.get(statsKey) ?? { primaryCalls: 0, cutoffs: 0 }
-    currentStats.primaryCalls++
-    if (isCutoff) currentStats.cutoffs++
-    statsMap.set(statsKey, currentStats)
-    if (isCutoff) {
-      try {
-        logger?.write('info', 'sourcing.fast_core_cutoff', {
-          evaluated: split.primary.length, skipped: split.secondary.length, maxPossibleScore, minimumScore, filterFailed, hardConflict,
-        })
-      } catch {}
-      return [assemble(first, sources[0]!.text, [], true)]
+  const singleLive = liveTarget && sources.length === 1 ? liveTarget : undefined
+  try {
+    if (split) {
+      const primaryObserver = singleLive
+        ? createLiveEvalObserver({ ...singleLive, criteria: modelCriteria, total: modelCriteria.length, offset: 0 })
+        : undefined
+      const primaryBatch = await runDetailBatch(agent, requirements, split.primary, sources, inputs, signal, logger, candidateFilters, onSlowModel, cityFilterPolicy, true, primaryObserver?.onChunk, reviews)
+      const first = primaryBatch[0]!
+      const filterFailed = first.filterAssessments.some(f => f.state === 'mismatch')
+      const { hardConflict, maxPossibleScore } = upperBoundScore(requirements.criteria, first.assessments, split.secondary)
+      // Don't prune a borderline candidate when the same response already supplied
+      // evidence that could change the decision. No additional review call.
+      const options = reviews?.get(first.sourceId)
+      const reviewedMax = options?.size && maxPossibleScore < minimumScore! && maxPossibleScore >= minimumScore! - REVIEW_MARGIN
+        ? upperBoundScore(requirements.criteria, first.assessments.map(a => options.get(a.criterionId) ?? a), split.secondary).maxPossibleScore
+        : maxPossibleScore
+      const isCutoff = filterFailed || hardConflict || Math.max(maxPossibleScore, reviewedMax) < minimumScore!
+      const currentStats = statsMap.get(statsKey) ?? { primaryCalls: 0, cutoffs: 0 }
+      currentStats.primaryCalls++
+      if (isCutoff) currentStats.cutoffs++
+      statsMap.set(statsKey, currentStats)
+      if (isCutoff) {
+        try {
+          logger?.write('info', 'sourcing.fast_core_cutoff', {
+            evaluated: split.primary.length, skipped: split.secondary.length, maxPossibleScore, minimumScore, filterFailed, hardConflict,
+          })
+        } catch {}
+        return [assemble(first, sources[0]!.text, [], true)]
+      }
+      const secondaryObserver = singleLive
+        ? createLiveEvalObserver({ ...singleLive, criteria: modelCriteria, total: modelCriteria.length, offset: split.primary.length, initialSeq: primaryObserver?.currentSeq() })
+        : undefined
+      const secondaryBatch = await runDetailBatch(agent, requirements, split.secondary, sources, inputs, signal, logger, {}, onSlowModel, cityFilterPolicy, false, secondaryObserver?.onChunk, reviews)
+      return [assemble(first, sources[0]!.text, secondaryBatch[0]!.assessments, false)]
     }
-    const secondaryBatch = await runDetailBatch(agent, requirements, split.secondary, sources, inputs, signal, logger, {}, onSlowModel, cityFilterPolicy, false)
-    return [assemble(first, sources[0]!.text, secondaryBatch[0]!.assessments, false)]
-  }
 
-  const batch = await runDetailBatch(agent, requirements, modelCriteria, sources, inputs, signal, logger, candidateFilters, onSlowModel, cityFilterPolicy, true)
-  return batch.map(row => {
-    const source = sources.find(s => s.sourceId === row.sourceId)!
-    return assemble(row, source.text)
-  })
+    const observer = singleLive
+      ? createLiveEvalObserver({ ...singleLive, criteria: modelCriteria, total: modelCriteria.length, offset: 0 })
+      : undefined
+    const batch = await runDetailBatch(agent, requirements, modelCriteria, sources, inputs, signal, logger, candidateFilters, onSlowModel, cityFilterPolicy, true, observer?.onChunk, reviews)
+    return batch.map(row => {
+      const source = sources.find(s => s.sourceId === row.sourceId)!
+      return assemble(row, source.text)
+    })
+  } finally {
+    if (singleLive) clearLiveEval(singleLive.jobId, singleLive.candidateKey)
+  }
 }
 
 async function evaluateListSources(agent: BrowserAgentRunner, requirements: SourcingRequirements, sources: AssessmentSource[],

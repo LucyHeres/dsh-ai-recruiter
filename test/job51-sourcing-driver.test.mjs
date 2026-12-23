@@ -89,14 +89,17 @@ test('job51 推荐页与搜索页控件识别', () => {
 })
 
 test('job51 独立详情页简历正文读取核验与同页稳定缓存', async () => {
-  const broker = {}
+  const page = {
+    tabId: 101, snapshotId: 'first',
+    url: 'https://ehire.51job.com/Revision/talent/resume/detail?resumeId=669471715&jobId=159966116',
+    text: '通知\n3\n手机版\n帮助\n人才ID:669471715 辛女士 33岁 6年经验 本科\n工作经历\n2022.03-2026.10 杭州惠雷信息科技 ERP实施顾问，负责SAP与ERP全流程实施与交付。\n教育经历\n信阳农林学院 物流管理 本科\n举报\n水印公司 水印公司',
+  }
+  const broker = { currentPage: () => page, tools: [
+    { name: 'browser_scroll', execute: async () => ({ atEnd: true, scrollY: 0 }) },
+    { name: 'browser_snapshot', execute: async () => {} },
+  ] }
   const first = await readJob51Resume({
-    broker,
-    page: {
-      tabId: 101,
-      url: 'https://ehire.51job.com/Revision/talent/resume/detail?resumeId=669471715&jobId=159966116',
-      text: '通知\n3\n手机版\n帮助\n人才ID:669471715 辛女士 33岁 6年经验 本科\n工作经历\n2022.03-2026.10 杭州惠雷信息科技 ERP实施顾问，负责SAP与ERP全流程实施与交付。\n教育经历\n信阳农林学院 物流管理 本科\n举报\n水印公司 水印公司',
-    },
+    broker, page,
     candidate: { name: '辛女士', listText: '辛女士 33岁 6年 本科' },
     input: { identityRef: 'ref_1', resumeRefs: ['ref_1'] },
     signal: new AbortController().signal,
@@ -195,4 +198,68 @@ test('AI 评估顺带提取候选人真实姓名，拒绝按钮词与原文未�
   assert.equal(preview.candidateName, '徐先生')
   const [detail] = await evaluateSources(mockAgent, requirements, [{ sourceId: 's2', name: '电话沟通', text: resumeText }], new AbortController().signal, undefined, 'detail')
   assert.equal(detail.candidateName, '徐先生')
+})
+
+test('job51 异步加载后固定评分正文，保存时更新页面但不覆盖证据，同名简历相互隔离', async () => {
+  const initial = '张先生 工作经历 负责企业管理软件的实施交付与客户培训'
+  const full = initial + '\n项目经历 完成上线验收'
+  const other = full + '，另有售前经验'
+  const versions = [initial, initial, initial, full, full, full + '\n异步推荐内容', other, other, other]
+  const ends = [false, true, true, true, true, true]
+  const positions = [600, 900, 1200, 1200, 0, 0]
+  let page, index = 0, resumeId = '669471715'
+  const broker = {
+    currentPage: () => page,
+    tools: [{ name: 'browser_scroll', execute: async ({ tabId, deltaY }) => {
+      assert.equal(tabId, 101)
+      assert.ok(deltaY > 0)
+      return { output: { atEnd: ends.shift(), scrollY: positions.shift() } }
+    } }, { name: 'browser_snapshot', execute: async () => {
+      page = { tabId: 101, snapshotId: String(index), text: versions[index++],
+        url: 'https://ehire.51job.com/Revision/talent/resume/detail?resumeId=' + resumeId }
+    } }],
+  }
+  const driver = recruitmentPlatform('job51').createSourcingDriver({
+    broker, job: { jobId: '1', jobName: '实施顾问' }, signal: new AbortController().signal,
+  })
+  const snapshot = () => driver.readDetailSnapshot(101, '张先生', resumeId)
+  const capture = () => readJob51Resume({ broker, page, signal: new AbortController().signal, candidate: { name: '张先生' } })
+  assert.equal((await snapshot()).text, full)
+  assert.equal(index, 5)
+  assert.equal((await capture()).resumeText, full)
+  const fresh = await snapshot()
+  assert.equal(fresh.page.snapshotId, '5')
+  assert.equal(fresh.text, full)
+  assert.equal((await capture()).resumeText, full)
+  await assert.rejects(readJob51Resume({ broker, page, signal: new AbortController().signal, candidate: { name: '李先生' } }), /CANDIDATE_EVIDENCE_INVALID/)
+  resumeId = '669471716'
+  assert.equal((await snapshot()).text, full + '，另有售前经验')
+  assert.equal((await capture()).resumeText, full + '，另有售前经验')
+})
+
+test('job51 未到底时不缓存已有正文，滚动停滞后可重新读取，切换简历或取消立即停止', async () => {
+  const initial = { tabId: 101, snapshotId: 's1', documentId: 'doc1',
+    url: 'https://ehire.51job.com/Revision/talent/resume/detail?resumeId=669471715',
+    text: '张先生 工作经历 负责企业管理软件的实施交付与客户培训' }
+  const controller = new AbortController()
+  let page = initial, scrolls = 0
+  const broker = { currentPage: () => page, tools: [
+    { name: 'browser_scroll', execute: async () => {
+      scrolls++
+      if (scrolls === 5) controller.abort()
+      return { atEnd: false, moved: false, scrollY: 0 }
+    } },
+    { name: 'browser_snapshot', execute: async ({ viewportOnly }) => {
+      assert.equal(viewportOnly, false)
+      if (scrolls === 4) page = { ...initial, url: initial.url.replace('669471715', '669471716') }
+    } },
+  ] }
+  const read = () => readJob51Resume({ broker, page: initial, candidate: { name: '张先生' }, signal: controller.signal })
+  await assert.rejects(read(), /resume_detail_incomplete/)
+  assert.equal(scrolls, 3)
+  await assert.rejects(read(), /CANDIDATE_EVIDENCE_INVALID/)
+  assert.equal(scrolls, 4)
+  page = initial
+  await assert.rejects(read(), { name: 'AbortError' })
+  assert.equal(scrolls, 5)
 })

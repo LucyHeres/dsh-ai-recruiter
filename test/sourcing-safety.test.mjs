@@ -253,3 +253,38 @@ test('screenListRelevance rejects clearly irrelevant cards and fails open on err
   const failOpen = await screenListRelevance(async () => { throw new Error('MODEL_FAILED') }, req, sources, new AbortController().signal)
   assert.equal(failOpen.size, 0)
 })
+
+test('all platforms count actual detail time once and leave list screening alone', async () => {
+  for (const platform of ['boss', 'liepin', 'job51']) {
+    let now = 0
+    const sleeps = []
+    const pacer = new SourcingPacer(platform, 10, {}, { now: () => now, sleep: async ms => { sleeps.push(ms); now += ms } })
+    const controller = new AbortController()
+    await pacer.waitForDetail(controller.signal)
+    assert.deepEqual(sleeps, [])
+    pacer.beginDetail()
+    now += 3100
+    pacer.beginDetail()
+    await pacer.waitForDetail(controller.signal)
+    await pacer.waitForDetail(controller.signal)
+    assert.deepEqual(sleeps, [6900])
+    pacer.beginDetail()
+    now += 13000
+    await pacer.waitForDetail(controller.signal)
+    assert.deepEqual(sleeps, [6900])
+    pacer.beginDetail()
+    controller.abort()
+    await assert.rejects(pacer.waitForDetail(controller.signal), { name: 'AbortError' })
+  }
+})
+
+test('full-page account challenges take priority over login without matching security resumes', () => {
+  for (const platform of ['boss', 'liepin', 'job51']) {
+    for (const page of [
+      { isLoginPage: true, text: '账号行为异常 请点击下方图形验证码进行安全验证 点击验证 退出当前账号' },
+      { url: 'https://example.com/safe/verify' },
+      { items: [{ role: 'heading', name: '账号行为异常' }] },
+    ]) assert.throws(() => assertPlatformPageLogin(page, platform), isPlatformRiskControl)
+  }
+  assert.equal(platformPageRiskReason({ text: '工作经历 设计安全验证和滑动完成拼图功能' }), undefined)
+})

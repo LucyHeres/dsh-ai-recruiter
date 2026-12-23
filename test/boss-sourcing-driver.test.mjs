@@ -30,8 +30,9 @@ async function fixture(options = {}) {
   const store = new Store(dir, 'test'); await store.init()
   let revision = 0, detail = false, returned = false, selected = options.selected !== false
   let stale = !!options.staleCanvas, canvasFailure = false
-  let popup = !!options.recoverObstruction
-  let frameMode = false, frameNavigations = 0
+  const controller = new AbortController()
+  let popup = !!options.recoverObstruction || !!options.blocked, reloads = 0
+  let frameMode = false, frameNavigations = 0, startupLoads = 0
   let frameReads = 0, frameJobId = options.frameJobId ?? 'job123', positionMenu = !!options.menuInitiallyOpen
   let visualMode = false, canvasY = 0, transcriptions = 0, contactMade = false
   const images = new Map(), messages = []
@@ -117,7 +118,19 @@ async function fixture(options = {}) {
       { ref: 'popup-close', role: 'div', tagName: 'div', name: '', dialogRef: 'obstruction', bounds: { x: 900, y: 120, width: 24, height: 24 } }] } : {}),
   } }
   const call = async (name, args) => {
-    if (name === 'browser_list_tabs') return { tabs: [{ tabId: 1, url: entry }] }
+    if (name === 'browser_network_requests') return { requests: options.networkDetail && detail
+      ? [{ url: 'https://www.zhipin.com/wapi/zpjob/view/geek/info/v2', status: 200, mimeType: 'application/json', responseRef: 'net1' }] : [] }
+    if (name === 'browser_network_response') return { data: { zpData: { geekId: 88776655, geekInfo: { geekBaseInfo: { name: '张先生', schoolName: '某大学', companyName: '甲公司' } } } } }
+    if (name === 'browser_history') {
+      assert.equal(args.action, 'reload')
+      assert.equal(args.tabId, 1)
+      assert.equal(args.policy.riskLevel, 'browser_mutation')
+      if (!startupLoads++) return { tabId: 1, url: entry }
+      reloads++
+      frameMode = false; detail = false; visualMode = false; popup = !!options.stillBlocked
+      return { tabId: 1, url: entry }
+    }
+    if (name === 'browser_list_tabs') return { tabs: [{ tabId: 1, url: options.leftTab && navigationCalls ? 'https://www.zhipin.com/web/chat/index' : entry }] }
     if (name === 'browser_list_frames') {
       if (stale) return { frames: [{ frameId: 0, documentId: `${entry}:111.222` },
         ...(options.frame ? [{ frameId: 1, documentId: `${frameEntry}:333.444` }] : []),
@@ -130,17 +143,21 @@ async function fixture(options = {}) {
       return { frames: [{ frameId: 0, documentId: `${frameMode ? frameEntry : entry}:555.666` }] }
     }
     if (name === 'browser_navigate') {
+      if (args.url === entry && !startupLoads++) return { tabId: 1, url: entry }
       frameNavigations++
       assert.fail(`BOSS must keep its recommendation document embedded, received navigation: ${args.url}`)
     }
     if (name === 'browser_snapshot') {
+      if (options.blockAfterGreeting && contactMade && !reloads) popup = true
       snapshots++; revision++
+      if (options.lateChallenge && navigationCalls) return { ...page(), title: '安全验证' }
       visualMode = args.frameId === 2
       if (visualMode) {
         if (options.recoverCanvas && !stale && !canvasFailure) { canvasFailure = true; throw Error('PAGE_CHANGED') }
         return page()
       }
       if (args.frameId === 1) { frameReads++; frameMode = true }
+      else if (args.frameId === 0 && options.reload && navigationCalls) frameMode = false // verify the outer tab before reload
       else { assert.equal(frameMode, false, 'refresh must retain the selected iframe') }
       if (options.truncatedClose && detail && !args.viewportOnly) return { ...page(), items: listItems(), truncated: true,
         coverage: { totalItems: 1268, returnedItems: 850, omittedItems: 418, nextOffset: 850 } }
@@ -161,7 +178,7 @@ async function fixture(options = {}) {
     assert.equal(args.snapshotId, page().snapshotId)
     if (name === 'browser_inspect_element') return { item: page().items.find(item => item.ref === args.ref),
       element: { ref: args.ref, visible: true, attributes: { class: args.ref === 'card' ? 'card-inner' : args.ref === 'popup-close' ? 'modal-close' : args.ref === 'visual-close' || args.ref === 'stale-close' && !options.unverifiedStaleClose ? 'close-btn' : '' } },
-      ancestors: args.ref === 'name' ? [{ ref: 'card', tagName: 'div', attributes: { class: 'card-inner' } }]
+      ancestors: args.ref === 'name' ? [{ ref: 'card', tagName: 'div', attributes: { class: 'card-inner', id: returned && feed === '推荐' ? options.returnId : options.initialId } }]
         : args.ref === 'card' ? [{ tagName: 'div', attributes: { class: 'candidate-card-wrap' } }]
         : ['visual-close', 'stale-close'].includes(args.ref) ? [{ tagName: 'div', attributes: { class: 'lib-standard-resume' } }] : [] }
     inputs.push({ name, ref: args.ref })
@@ -191,10 +208,14 @@ async function fixture(options = {}) {
       if (options.unknownStaleClose) throw Error('TOOL_CALL_OUTCOME_UNKNOWN')
       if (!options.staleCloseNoChange) stale = false
     }
-    if (args.ref === 'close' || args.ref === 'visual-close') { detail = false; returned = true }
+    if (args.ref === 'close' || args.ref === 'visual-close') {
+      detail = false; returned = true
+      if (options.changedCard) cardItems.find(item => item.ref === 'greet').context.text = text + ' 简历已查看 立即沟通'
+    }
     if (args.ref === 'greet') {
       assert.equal(options.autoGreet, true)
       assert.equal(args.policy.riskLevel, 'business_write')
+      if (options.unknownGreeting) throw Error('TOOL_CALL_OUTCOME_UNKNOWN')
       greetings++
       contactMade = true
     }
@@ -207,7 +228,7 @@ async function fixture(options = {}) {
     requirements: { keyword: 'Java', listCriteria: [{ field: 'education', requirement: '本科', quote: '本科' }], criteria: [{ id: 'java', label: 'Java开发', quote: 'Java开发', must: true, weight: 100 }] },
     candidates: [], results: [], greetings: [], channels: [{ platform: 'boss', status: 'running', detail: '' }], events: [] }
   const agent = async opts => {
-    if (opts.inputImages?.length) {
+    if (opts.inputImages?.length && opts.tools[0]?.name === 'sourcing_submit_resume_text') {
       transcriptions++
       await opts.tools[0].execute({ candidateName: options.wrongImageName ? '其他人' : '张先生', text: full.replace('工作经历', '工作履历'), complete: !options.unreadableImages }, opts.signal)
       return { status: 'completed', message: 'transcribed', turns: 1, modelMs: 0, toolMs: 0 }
@@ -237,7 +258,12 @@ async function fixture(options = {}) {
         await opts.beforeTurn(opts.signal)
         return { status: opts.isComplete() ? 'completed' : 'stopped', message: 'recovered Canvas', turns: 1, modelMs: 0, toolMs: 0 }
       }
-      return { status: 'stopped', message: 'unknown BOSS structure', turns: 1, modelMs: 0, toolMs: 0 }
+      if (options.manualStop) controller.abort()
+      if (options.explicitStop) {
+        await opts.tools.find(t => t.name === 'sourcing_finish').execute({ status: 'stopped', reason: '推荐列表加载超时' }, opts.signal)
+        return { status: 'completed', message: '目标已完成', turns: 1, modelMs: 0, toolMs: 0 }
+      }
+      return { status: 'stopped', message: options.stopMessage ?? 'unknown BOSS structure', turns: 1, modelMs: 0, toolMs: 0 }
     }
     assessments++
     assert.equal(opts.modelPurpose, 'assessment')
@@ -252,7 +278,8 @@ async function fixture(options = {}) {
   try {
     const previous = new Set(options.legacyContactState ? [hash({ platform: 'boss', identity: normalized(`${text} ${options.legacyContactState}`) })] : [])
     const session = await createSourcingSession({ job, channel: job.channels[0], quota: job.limit, before: 0, previous, store,
-      signal: new AbortController().signal, agent, call, listTools: async () => infos, save: async () => {}, progress: async (_job, _phase, message) => {
+      signal: controller.signal, agent, call, listTools: async () => options.reload ? [...infos,
+        info('browser_history', false, { tabId: props.tabId, action: { enum: ['back', 'forward', 'reload'] } }, ['tabId', 'action'])] : infos, save: async () => {}, progress: async (_job, _phase, message) => {
         messages.push(message)
         if (options.externalCloseAfterDiscard && /未保存本次人选/.test(message)) { detail = false; returned = true }
       },
@@ -261,7 +288,7 @@ async function fixture(options = {}) {
       if (!options.allowFailure) throw error
       return { status: 'failed', message: error.message }
     })
-    return { result, job, inputs, routes, navigationCalls, assessments, greetings, snapshots, scrolls, frameNavigations, frameMode, frameReads, transcriptions, messages }
+    return { result, job, inputs, routes, navigationCalls, assessments, greetings, reloads, snapshots, scrolls, frameNavigations, frameMode, frameReads, transcriptions, messages }
   } finally { await rm(dir, { recursive: true, force: true }) }
 }
 
@@ -709,6 +736,7 @@ test('BOSS applies recommendation UI filters and skips redundant LLM screening f
 
   const call = async (name, args = {}) => {
     if (name === 'browser_list_tabs') return { tabs: [{ tabId: 1, url: 'https://www.zhipin.com/web/chat/recommend', active: true }] }
+    if (name === 'browser_navigate') { assert.equal(args.url, entry); return { tabId: 1, url: entry } }
     if (name === 'browser_list_frames') return { frames: [] }
     if (name === 'browser_snapshot') return page()
     if (name === 'browser_inspect_element') return { element: { visible: true, css: { pointerEvents: 'auto' }, attributes: {} }, ancestors: [] }
@@ -809,6 +837,10 @@ test('BOSS candidate identity extracts geek IDs from card DOM, detail URL and ne
     { kind: 'geek', id: '44556677', source: 'detail_url' },
   )
 
+  assert.deepEqual(bossCandidateIdentity({ ...domPage, items: [
+    { ref: 'name', href: '/web/geek/resume?geekId=88776655' },
+  ] }, ['name'], broker({})), { kind: 'geek', id: '88776655', source: 'card_attr' })
+  assert.deepEqual(extractBossNetworkCandidates({ geekId: 9007199254740992, geekName: '张先生' }), [])
   const candidates = extractBossNetworkCandidates({
     code: 0,
     zpData: {
@@ -957,4 +989,119 @@ test('BOSS greeting accepts detail-refined candidate name present in the opened 
 
   await assert.rejects(() => driver.greeting('李四', key), /boss_greeting_owner_missing/)
   await assert.rejects(() => driver.greeting('张凌', 'b'.repeat(64)), /boss_greeting_owner_missing/)
+})
+
+test('BOSS prepareSearch hands off to AI once when UI filters cannot be applied, then resumes cleanly', async () => {
+  const page = {
+    tabId: 1, snapshotId: 's1', frameId: 3, frameInteraction: 'same-origin',
+    url: 'https://www.zhipin.com/web/chat/recommend',
+    frameUrl: 'https://www.zhipin.com/web/frame/recommend/?jobid=job-bj',
+    items: [
+      { ref: 'title', role: 'div', name: '销售经理 _ 北京 11-16K', bounds: { x: 840, y: 12, width: 220, height: 32 } },
+      { ref: 'filter-renamed', role: 'button', name: '更多筛选', bounds: { x: 700, y: 12, width: 80, height: 32 } },
+      { ref: 'card-btn', role: 'button', name: '打招呼', context: { text: '张三 26岁 2年 本科 期望 北京 销售经理' } },
+    ],
+  }
+  const driver = new BossSourcingDriver({
+    broker: {
+      currentPage: () => page,
+      tools: [{ name: 'browser_list_frames', execute: async () => ({ frames: [] }) }],
+      getInspection: () => undefined,
+    },
+    job: {
+      jobId: 'j1', jobName: '销售经理',
+      platformJobs: { boss: [{ id: 'job-bj', name: '销售经理' }] },
+      searchFilters: { city: '北京市', experience: '1–3年', education: '本科' },
+      candidates: [],
+    },
+    signal: new AbortController().signal,
+  })
+
+  await assert.rejects(() => driver.prepareSearch(), /boss_filters_not_applied/)
+  const proof = await driver.prepareSearch()
+  assert.equal(proof.mode, 'position')
+  assert.equal(proof.ref, 'title')
+})
+
+test('BOSS rebinds changed list text using the saved detail ID and fresh DOM evidence', async () => {
+  const f = await fixture({ frame: true, document: true, truncatedRoot: true, canvas: true, autoGreet: true,
+    networkDetail: true, returnId: '_88776655-0', changedCard: true })
+  assert.equal(f.job.candidates[0].platformIdentity?.id, '88776655')
+  assert.equal(f.job.greetings[0].stage, 'succeeded', JSON.stringify(f.messages))
+  assert.equal(f.greetings, 1)
+  assert.equal(f.navigationCalls, 0)
+})
+
+test('BOSS skips only the unverified greeting and keeps scanning without navigation retries', async () => {
+  for (const opts of [{ changedCard: true }, { initialId: '_88776655-0', returnId: '_88776656-0' }]) {
+    const f = await fixture({ frame: true, document: true, truncatedRoot: true, canvas: true, autoGreet: true,
+      limit: 2, exhaustAfterDiscard: true, ...opts })
+    assert.equal(f.result.status, 'completed', JSON.stringify(f.routes))
+    assert.equal(f.job.greetings[0].stage, 'skipped')
+    assert.equal(f.job.greetings[0].attemptedAt, undefined)
+    assert.equal(f.greetings, 0)
+    assert.equal(f.navigationCalls, 0)
+    assert.ok(f.scrolls > 0)
+    assert.ok(f.messages.some(m => m.includes('未发送')))
+  }
+})
+
+test('BOSS uncertain dispatch is never downgraded to an unsent skip', async () => {
+  const f = await fixture({ canvas: true, autoGreet: true, unknownGreeting: true, allowFailure: true })
+  assert.equal(f.job.greetings[0].stage, 'unknown')
+  assert.equal(f.inputs.filter(i => i.ref === 'greet').length, 1)
+})
+
+test('BOSS skips a conflicted ID then sends only to the next verified candidate', async () => {
+  const f = await fixture({ frame: true, document: true, feeds: true, distinctFeeds: true, endAllFeeds: true,
+    autoGreet: true, returnId: '_999999-0', limit: 2 })
+  assert.equal(f.result.status, 'completed', JSON.stringify(f.routes))
+  assert.deepEqual(f.job.greetings.map(row => [row.platformIdentity.id, row.stage]), [['12345', 'skipped'], ['45678', 'succeeded']])
+  assert.equal(f.greetings, 1)
+  assert.equal(f.navigationCalls, 0)
+})
+
+test('BOSS reloads the same tab once and resumes after an explicit page stop', async () => {
+  const f = await fixture({ reload: true, blocked: true, explicitStop: true })
+  assert.equal(f.reloads, 1)
+  assert.equal(f.result.status, 'completed')
+  assert.equal(f.job.candidates.length, 1)
+  assert.equal(f.job.scanned, 1)
+  assert.ok(f.messages.some(m => m.includes('自动刷新')))
+})
+
+test('BOSS reload keeps the first greeting and remaining quota across feed revalidation', async () => {
+  const f = await fixture({ frame: true, document: true, feeds: true, distinctFeeds: true, endAllFeeds: true,
+    autoGreet: true, limit: 2, reload: true, blockAfterGreeting: true, stopMessage: 'BROWSER_AGENT_NO_PROGRESS_BUDGET' })
+  assert.equal(f.reloads, 1, JSON.stringify(f.routes))
+  assert.equal(f.result.status, 'completed')
+  assert.equal(f.job.scanned, 2)
+  assert.deepEqual(f.job.greetings.map(row => row.platformIdentity.id), ['12345', '45678'])
+  assert.equal(f.greetings, 2)
+})
+
+test('BOSS stops with a readable explanation after one unsuccessful reload', async () => {
+  const f = await fixture({ reload: true, blocked: true, stillBlocked: true, stopMessage: 'BROWSER_AGENT_REPEATED_FAILURE: browser_snapshot' })
+  assert.equal(f.reloads, 1)
+  assert.equal(f.navigationCalls, 2)
+  assert.equal(f.job.channels[0].status, 'stopped')
+  assert.match(f.job.channels[0].detail, /自动刷新并重试后仍无法继续/)
+})
+
+test('BOSS does not reload unrelated tabs, safety stops, uncertain writes or model errors', async () => {
+  for (const opts of [{ leftTab: true, stopMessage: '列表卡住' }, { stopMessage: '页面需要登录' },
+    { stopMessage: '页面触发风控' }, { stopMessage: '页面操作 OUTCOME_UNKNOWN' },
+    { stopMessage: 'BROWSER_AGENT_MODEL_FAILED: 页面分析失败' }, { stopMessage: '列表滚动次数已满，为保护账号安全已自动暂停' }]) {
+    const f = await fixture({ reload: true, blocked: true, allowFailure: true, ...opts })
+    assert.equal(f.reloads, 0, opts.stopMessage)
+    assert.equal(f.greetings, 0)
+  }
+})
+
+test('BOSS checks fresh risk and cancellation state immediately before reloading', async () => {
+  for (const opts of [{ lateChallenge: true }, { manualStop: true }]) {
+    const f = await fixture({ reload: true, blocked: true, allowFailure: true, stopMessage: '列表未加载', ...opts })
+    assert.equal(f.reloads, 0)
+    assert.match(f.result.message, opts.manualStop ? /aborted/i : /风控/)
+  }
 })

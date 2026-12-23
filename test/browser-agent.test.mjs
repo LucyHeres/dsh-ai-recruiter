@@ -11,7 +11,8 @@ const errorsCompiled = ts.transpileModule(errorsSource, { compilerOptions: { tar
 const errorsUrl = `data:text/javascript;base64,${Buffer.from(errorsCompiled).toString('base64')}`
 const contextSource = ts.transpileModule(await readFile(new URL('../src/lib/llm-message-source.ts', import.meta.url), 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText
 const contextUrl = `data:text/javascript;base64,${Buffer.from(contextSource).toString('base64')}`
-const moduleSource = compiled.replace(/from ['"]@deepseek-ai\/dsh-llm['"]/g, `from ${JSON.stringify(import.meta.resolve('@deepseek-ai/dsh-llm'))}`)
+const modelErrors = ts.transpileModule(await readFile(new URL('../src/shared/model-error.ts', import.meta.url), 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText
+const moduleSource = compiled.replace('../shared/model-error.js', `data:text/javascript;base64,${Buffer.from(modelErrors).toString('base64')}`).replace(/from ['"]@deepseek-ai\/dsh-llm['"]/g, `from ${JSON.stringify(import.meta.resolve('@deepseek-ai/dsh-llm'))}`)
   .replace(/from ['"]\.\/browser-errors\.js['"]/g, `from ${JSON.stringify(errorsUrl)}`)
   .replace(/from ['"]\.\/llm-message-source\.js['"]/g, `from ${JSON.stringify(contextUrl)}`)
 const { runBrowserAgent } = await import(`data:text/javascript;base64,${Buffer.from(moduleSource).toString('base64')}`)
@@ -394,7 +395,7 @@ test('a stream that keeps ending without a finish stops after the bounded retry'
   assert.equal(incomplete.at(-1).finished, false)
 })
 
-test('a provider error finish is surfaced with its real cause and retried once', async () => {
+test('a provider error finish surfaces its real cause without reissuing the request', async () => {
   let attempt = 0
   const logs = []
   const llm = { async *stream() {
@@ -403,12 +404,12 @@ test('a provider error finish is surfaced with its real cause and retried once',
   } }
   const output = await runBrowserAgent(llm, route, options([], {
     logger: { write: (_l, event, fields) => logs.push({ event, ...fields }) } }))
-  assert.equal(attempt, 2, '提供方失败应在同一轮内重试一次')
+  assert.equal(attempt, 1)
   assert.match(output.message, /BROWSER_AGENT_MODEL_FAILED/)
   assert.match(output.message, /RATE_LIMITED/)
   assert.match(output.message, /too many requests/)
   const incomplete = logs.filter(row => row.event === 'browser_agent.model_incomplete')
-  assert.equal(incomplete.length, 2)
+  assert.equal(incomplete.length, 1)
   assert.equal(incomplete[0].finishKind, 'error')
   assert.equal(incomplete[0].failureCode, 'RATE_LIMITED')
   assert.equal(incomplete[0].failureStatus, 429)

@@ -5,10 +5,12 @@ import type { ResumeCaptureContext } from '../types.js'
 import type { CityFilterPolicy, ResumeLocator, SearchConfirmation, SourcingCard, SourcingDriver, SourcingDriverContext } from '../../sourcing/types.js'
 import { SourcingBrowser, SourcingHandoff, requireSingle } from '../../sourcing/browser.js'
 import { hash } from '../../store.js'
+import { browserFailureCode } from '../../browser-errors.js'
 import { assertCandidateQuote } from '../../candidate-evidence.js'
 import { normalized, statesOf } from '../../page-actions.js'
 import { greetingLabels, completedGreetingLabels } from '../../recruitment-controls.js'
 import { sourcingMode, isSourcingEntry } from '../../sourcing/source.js'
+import { tryDismissObstruction } from '../../sourcing/obstruction.js'
 import { assertPlatformPageLogin } from '../../platform-login.js'
 import { job51Definition } from './definition.js'
 import { Job51SearchEvidence } from './search-evidence.js'
@@ -22,14 +24,47 @@ const inViewport = (item: any, page: any) => {
   if (!b || !v || ![b.x, b.y, b.width, b.height, v.width, v.height].every(Number.isFinite)) return true
   return b.width > 0 && b.height > 0 && b.x >= 0 && b.y >= 0 && b.x + b.width <= v.width && b.y + b.height <= v.height
 }
-const hasClass = (node: any, name: string) => String(node?.attributes?.class ?? '').split(/\s+/).includes(name)
+// The DOM snapshot can expose the same label as a div. Use it only to locate its enclosing card.
+const cardLabel = (name: string) => greetingLabels('job51').has(name) || completedGreetingLabels.has(name)
+const cardMarker = (item: any) => (item.role === 'button' || item.role === 'div') && cardLabel(normalized(item.name))
 
-const JOB51_NON_NAME = /^(?:回复快|急切求职|来源于推荐|求职意向|电话沟通|拨打电话|立即Hi聊|立即HI聊|立即沟通|继续沟通|打招呼|已沟通|合适|不合适|本科|硕士|博士|大专|中专|高中|在职|离职|面议|不限|.*活跃)$/i
+const JOB51_NON_NAME = /^(?:回复快|急切求职|来源于推荐|求职意向|电话沟通|拨打电话|精选|立即Hi聊|立即HI聊|立即沟通|继续沟通|打招呼|已沟通|合适|不合适|本科|硕士|博士|大专|中专|高中|在职|离职|面议|不限|.*活跃)$/i
+
+// Preserve the response variants consumed by extractJob51ListEntries.
+const rowFields = ['userid', 'resumeId', 'resume_id', 'name', 'age', 'resume_name', 'resumeName', 'top_school_name',
+  'recent_work_info.recent_company', 'work_list.company_name', 'edu_list.school_name', 'job_intention.expect_job_area_value',
+  ...['base_info', 'baseInfo'].flatMap(prefix => ['resume_name', 'resumeName', 'age', 'top_school_name'].map(key => prefix + '.' + key))]
+export const job51ListFields = ['', 'data.'].flatMap(root => [
+  root + 'requestid', root + 'requestId', ...['list', 'items'].flatMap(list => rowFields.map(key => root + list + '.' + key)),
+])
+
+// Only accept a single detail ID inside this card. Never forward arbitrary link parameters.
+export function job51CardResumeId(page: any, cardRef: string) {
+  const items = new Map<string, any>(page.items.map((item: any) => [item.ref, item]))
+  const ids = new Set<string>()
+  for (const item of items.values()) {
+    if (!item.href || !isDetailPage({ url: item.href })) continue
+    const url = new URL(item.href)
+    if (url.username || url.password) continue
+    const seen = new Set<string>()
+    for (let node = item; node && !seen.has(node.ref); node = items.get(node.parentRef)) {
+      if (node.ref === cardRef) {
+        for (const id of url.searchParams.getAll('resumeId')) {
+          if (!/^[A-Za-z0-9_-]{4,64}$/.test(id)) return
+          ids.add(id)
+        }
+        break
+      }
+      seen.add(node.ref)
+    }
+  }
+  return ids.size === 1 ? [...ids][0] : undefined
+}
 
 /** 从 51job 卡片文本中提取候选人姓名（支持全名及“辛女士/落先生”脱敏称呼）。 */
 export function job51NameOf(text: string): string | undefined {
   const clean = normalized(text)
-  const beforeActivity = /(?:^|\s)([\u4e00-\u9fffA-Za-z·*＊]{1,16})\s+(?:[\u4e00-\u9fff0-9]{0,8}活跃|电话沟通|拨打电话)/.exec(clean)?.[1]
+  const beforeActivity = /(?:^|\s)([\u4e00-\u9fffA-Za-z·*＊]{1,16})\s+(?:精选|[\u4e00-\u9fff0-9]{0,8}活跃|电话沟通|拨打电话)/.exec(clean)?.[1]
   if (beforeActivity && !JOB51_NON_NAME.test(beforeActivity)) return beforeActivity
   const beforeAge = /(?:^|\s)([\u4e00-\u9fffA-Za-z·*＊]{1,16})\s*(?=\d{2}\s*岁)/.exec(clean)?.[1]
   if (beforeAge && !JOB51_NON_NAME.test(beforeAge)) return beforeAge
@@ -43,22 +78,28 @@ const isDetailPage = (page: any) => {
   } catch { return false }
 }
 
-/** 放行 51job 只读卡片点击和新手引导关闭（「知道了」）。 */
-export function job51ReadOnlyControl(page: any, ref: string, broker: AgentBrowserTools) {
+// Resume cards must go through background tab creation, including during recovery.
+export function job51ReadOnlyControl(page: any, ref: string) {
   const item = page?.items?.find((row: any) => row.ref === ref)
-  if (!item) return false
-  if (/^(?:知道了|我知道了)$/.test(normalized(item.name))) return true
-  const detail = broker.getInspection(page, ref)
-  return item.role === 'section' && [detail?.element, ...(detail?.ancestors ?? [])].some(node => hasClass(node, 'resume-card') || hasClass(node, 'card'))
+  return !!item && /^(?:知道了|我知道了)$/.test(normalized(item.name))
 }
 
 const job51ResumeCache = new WeakMap<AgentBrowserTools, Map<string, { resumeText: string; truncated: boolean }>>()
-function cacheJob51Resume(broker: AgentBrowserTools, page: any, name: string, resumeText: string, truncated: boolean) {
-  const cacheKey = `${page.tabId ?? ''}:${job51ResumeIdFromUrl(page.url) ?? normalized(name)}`
+function resumeCacheKey(page: any, name: string) {
+  return `${page.tabId ?? ''}:${job51ResumeIdFromUrl(page.url) ?? normalized(name)}`
+}
+
+// 预读、正式评分和保存复核共用同一份原文。复核仍需先验证最新页面的身份和登录状态。
+function pinJob51Resume(broker: AgentBrowserTools, page: any, name: string, body: string) {
+  const key = resumeCacheKey(page, name)
   let perBroker = job51ResumeCache.get(broker)
   if (!perBroker) { perBroker = new Map(); job51ResumeCache.set(broker, perBroker) }
-  perBroker.set(cacheKey, { resumeText, truncated })
+  const cached = perBroker.get(key)
+  if (cached) return cached
+  const capture = { resumeText: body.slice(0, 30000), truncated: body.length > 30000 }
+  perBroker.set(key, capture)
   while (perBroker.size > 64) perBroker.delete(perBroker.keys().next().value!)
+  return capture
 }
 
 /** 裁掉 51job 详情页的顶部导航栏与底部水印噪声，只保留稳定简历正文。 */
@@ -75,44 +116,61 @@ export function extractJob51ResumeBody(rawText: string, name: string): string {
   return text.trim()
 }
 
-/** 51job 独立标签页简历正文读取：核验 URL 路径、候选人姓名与经历段落，
- *  并对同一详情页（tabId + resumeId）缓存首次完整正文，避免页面异步组件变动导致二次核验重读。 */
-export async function readJob51Resume(context: ResumeCaptureContext) {
-  const { broker, page, candidate } = context
-  if (!isDetailPage(page)) return undefined
-  const text = String(page.text ?? '').trim()
-  const normText = normalized(text)
-  if (!normText.includes(normalized(candidate.name))) {
-    throw new Error('CANDIDATE_EVIDENCE_INVALID: 详情页未包含当前已选候选人姓名')
-  }
-  if (!/(?:工作经历|工作经验|项目经历|项目经验|教育经历)[\s\S]{12,}/.test(text)) {
-    throw new Error('SOURCING_RESUME_DETAIL_REQUIRED: 详情页尚未加载完整简历正文')
-  }
-  const cacheKey = `${page.tabId ?? ''}:${job51ResumeIdFromUrl(page.url) ?? normalized(candidate.name)}`
-  let perBroker = job51ResumeCache.get(broker)
-  if (!perBroker) { perBroker = new Map(); job51ResumeCache.set(broker, perBroker) }
-  const cached = perBroker.get(cacheKey)
-  if (cached) {
-    return {
-      page,
-      resumeText: cached.resumeText,
-      truncated: cached.truncated,
-      foregroundSource: cached.resumeText,
-      evidence: undefined,
+const hasExperience = (text: string) => /(?:工作经历|工作经验|项目经历|项目经验|教育经历)[\s\S]{12,}/.test(text)
+
+// 只在独立详情标签页滚动。滚轮回执描述的是实际滚动容器，不能用 window.scrollY 推断内层容器到底。
+async function collectJob51Detail(broker: AgentBrowserTools, signal: AbortSignal, initial: any, name: string) {
+  const { tabId, documentId } = initial
+  const resumeId = job51ResumeIdFromUrl(initial.url)
+  const browser = new SourcingBrowser(broker, signal)
+  let page = initial
+  let lastEnd: { body: string; y: number; container?: boolean } | undefined
+  let stalled = 0
+  const verify = () => {
+    signal.throwIfAborted()
+    assertPlatformPageLogin(page, 'job51')
+    if (page.tabId !== tabId || !isDetailPage(page) || job51ResumeIdFromUrl(page.url) !== resumeId
+      || (documentId && documentId !== page.documentId) || !normalized(page.text).includes(normalized(name))) {
+      throw new Error('CANDIDATE_EVIDENCE_INVALID: 简历详情与当前候选人不一致')
     }
   }
-  const body = extractJob51ResumeBody(text, candidate.name)
-  const resumeText = body.slice(0, 30000)
-  const truncated = body.length > 30000
-  cacheJob51Resume(broker, page, candidate.name, resumeText, truncated)
-  return {
-    page,
-    resumeText,
-    truncated,
-    foregroundSource: resumeText,
-    evidence: undefined,
+  verify()
+  const cached = job51ResumeCache.get(broker)?.get(resumeCacheKey(page, name))
+  if (cached) {
+    if (!hasExperience(page.text)) throw new SourcingHandoff('resume_detail_incomplete')
+    return { page, ...cached, foregroundSource: cached.resumeText }
   }
+  for (let step = 0; step < 24; step++) {
+    const deltaY = Math.max(200, Math.min(1000, Math.floor((page.viewport?.height || 800) * 0.8)))
+    const result: any = await browser.execute('browser_scroll', { tabId, deltaY, purpose: 'navigation' })
+    const receipt = result?.output ?? result
+    if (receipt?.tabId != null && receipt.tabId !== tabId) throw new SourcingHandoff('detail_identity_unverified')
+    const atEnd = receipt?.atEnd === true
+    stalled = !atEnd && (receipt?.moved === false || receipt?.atEnd == null) ? stalled + 1 : 0
+    await delay(atEnd ? 350 : 120, undefined, { signal })
+    await browser.execute('browser_snapshot', { tabId, format: 'dom', viewportOnly: false })
+    page = browser.page()
+    verify()
+    if (stalled >= 3) break
+    if (!atEnd) { lastEnd = undefined; continue }
+    const body = extractJob51ResumeBody(page.text, name)
+    const y = receipt.scrollY ?? receipt.after?.y ?? (receipt.container ? undefined : page.viewport?.scrollY)
+    if (!Number.isFinite(y)) throw new SourcingHandoff('resume_detail_incomplete')
+    if (lastEnd && lastEnd.y === y && lastEnd.container === receipt.container && lastEnd.body === body
+      && hasExperience(body) && normalized(body).includes(normalized(name))) {
+      const capture = pinJob51Resume(broker, page, name, body)
+      return { page, ...capture, foregroundSource: capture.resumeText }
+    }
+    lastEnd = { body, y, container: receipt.container }
+  }
+  throw new SourcingHandoff('resume_detail_incomplete')
 }
+
+export async function readJob51Resume({ broker, page, candidate, signal }: ResumeCaptureContext) {
+  if (!isDetailPage(page)) return undefined
+  return collectJob51Detail(broker, signal, page, candidate.name)
+}
+
 
 type Job51ListEntry = { resumeId: string; requestId?: string; name: string; age?: string; company?: string; school?: string; expectCity?: string }
 
@@ -181,7 +239,8 @@ export class Job51SourcingDriver implements SourcingDriver {
   private listTabId?: number
   private listDocument?: string
   private detailTabId?: number
-  private readonly prefetchedTabs = new Map<string, number>()
+  private detailResumeId?: string
+  private readonly prefetchedTabs = new Map<string, { tabId: number; resumeId: string }>()
   private openedName?: string
   private openedSource?: string
   private detailGreetingAttempts = 0
@@ -191,6 +250,7 @@ export class Job51SourcingDriver implements SourcingDriver {
   private cardView?: { page: any; cards: SourcingCard[] }
   private readonly resumeIndex = new Map<string, Job51ListEntry>()
   private networkAttached = false
+  private indexReloaded = false
 
   /** 前程无忧部分账号或单份简历不展示独立期望城市，统一允许把当前居住地视作期望城市。 */
   cityFilterPolicy(): CityFilterPolicy {
@@ -261,7 +321,7 @@ export class Job51SourcingDriver implements SourcingDriver {
 
   private async syncResumeIndex(tabId: number) {
     if (!this.context.readNetworkJson) return
-    const responses = await this.context.readNetworkJson(tabId, /ehirej\.51job\.com\/resume\/.*(?:recommend_resume_list|search.*list|resume_list)/i).catch(() => [])
+    const responses = await this.context.readNetworkJson(tabId, /ehirej\.51job\.com\/resume\/.*(?:recommend_resume_list|search.*list|resume_list)/i, job51ListFields).catch(() => [])
     this.networkAttached = true
     for (const resp of responses) {
       for (const entry of extractJob51ListEntries(resp.data)) {
@@ -270,18 +330,27 @@ export class Job51SourcingDriver implements SourcingDriver {
     }
   }
 
+  private async reloadForResumeIndex(page: any, cards: readonly SourcingCard[]): Promise<boolean> {
+    if (this.resumeIndex.size || this.indexReloaded || !this.context.readNetworkJson || !cards.length) return false
+    if (cards.some(c => !!job51CardResumeId(page, c.openRef))) return false
+    const reloadTool = this.browser.broker.tools.find(t => t.name === 'browser_history')
+    const navTool = this.browser.broker.tools.find(t => t.name === 'browser_navigate')
+    if (!reloadTool && !navTool) return false
+    this.indexReloaded = true
+    if (reloadTool) await this.browser.execute('browser_history', { tabId: page.tabId, action: 'reload', purpose: 'navigation' })
+    else await this.browser.execute('browser_navigate', { tabId: page.tabId, url: this.entry, purpose: 'navigation' })
+    await delay(800, undefined, { signal: this.context.signal })
+    await this.browser.snapshot('dom', true)
+    return true
+  }
+
   async prepareSearch(): Promise<SearchConfirmation> {
     const initial = this.page()
     if (!this.networkAttached && this.context.readNetworkJson) {
       await this.syncResumeIndex(initial.tabId)
-      // 若复用的是任务启动前已加载的旧推荐页，刷新一次即可捕获列表接口的 resumeId，后续全程后台打开不切屏
-      if (this.recommendation && !this.resumeIndex.size) {
-        await this.browser.execute('browser_navigate', { tabId: initial.tabId, url: this.entry, purpose: 'navigation' }).catch(() => undefined)
-        await delay(1200, undefined, { signal: this.context.signal })
-        await this.browser.snapshot('dom', true)
-      }
     }
-    // 51job SPA 冷加载时职位栏可能晚于顶层文档出现，有界等待职位控件渲染完成
+    // 51job SPA 冷加载时职位栏可能晚于顶层文档出现，有界等待职位控件渲染完成；
+    // 若加载期已出现引导/营销弹窗，提前清理或交棒，避免干等 7 秒。
     for (const ms of [0, 400, 800, 1400, 2000, 2600]) {
       if (ms) {
         await delay(ms, undefined, { signal: this.context.signal })
@@ -290,6 +359,21 @@ export class Job51SourcingDriver implements SourcingDriver {
         await this.browser.snapshot('dom', true)
       }
       if ((await this.controls()).some(c => c.kind === 'position')) break
+      const current = this.page()
+      if (current.dialogs?.length || ms === 800) {
+        await this.dismissGuideOverlay()
+        if ((await this.controls()).some(c => c.kind === 'position')) break
+        const dismissed = await tryDismissObstruction({
+          broker: this.context.broker,
+          signal: this.context.signal,
+          reason: 'job51_startup',
+          checkOuterFrame: false,
+          allowEscape: false,
+          log: this.context.log,
+        })
+        if (dismissed.dismissed && (await this.controls()).some(c => c.kind === 'position')) break
+        if (this.page().dialogs?.length) throw new SourcingHandoff('job51_dialog_requires_interpretation')
+      }
     }
     await this.dismissGuideOverlay()
     let positionReady = false
@@ -340,6 +424,12 @@ export class Job51SourcingDriver implements SourcingDriver {
 
     const page = this.page()
     await this.syncResumeIndex(page.tabId)
+    // 新开标签页场景下，网络监听可能在首屏列表请求之后才启动，导致 resumeIndex 为空。
+    // 监听就绪后触发一次同页重载即可稳定捕获首屏列表接口的 resumeId。
+    const currentCards = !this.resumeIndex.size && !this.indexReloaded && this.context.readNetworkJson
+      ? await this.visibleCards(page).catch(() => [])
+      : []
+    if (await this.reloadForResumeIndex(page, currentCards)) return this.prepareSearch()
     this.listTabId = page.tabId
     this.listDocument = page.documentId
     const proof = await this.positionProof(await this.controls())
@@ -350,10 +440,9 @@ export class Job51SourcingDriver implements SourcingDriver {
     if (page.dialogs?.length) throw new SourcingHandoff('list_has_dialog')
     if (this.listDocument && page.documentId !== this.listDocument) throw new SourcingHandoff('list_document_changed')
     const result: SourcingCard[] = []
-    const labels = new Set([...greetingLabels('job51'), ...completedGreetingLabels])
     const byRef = new Map<string, any>((page.items ?? []).map((i: any) => [i.ref, i]))
 
-    for (const item of page.items.filter((i: any) => inViewport(i, page) && i.role === 'button' && labels.has(normalized(i.name)))) {
+    for (const item of page.items.filter((i: any) => inViewport(i, page) && cardMarker(i))) {
       // 向上查找卡片容器 section（51job 每张卡片为 section.e）
       let cardNode: any
       const visited = new Set<string>()
@@ -373,18 +462,20 @@ export class Job51SourcingDriver implements SourcingDriver {
       const name = job51NameOf(text)
       if (!name || text.length < 40 || [...text.matchAll(/\d{2}\s*岁/g)].length !== 1) continue
 
-      const evidenceRefs = [cardNode.ref]
-      assertCandidateQuote(page, { ref: item.ref, name, evidenceRefs })
+      // The action label can have no candidate context. The single-person section
+      // carries both the name and the evidence used by preview, select and reopen.
+      const identity = { ref: cardNode.ref, name, evidenceRefs: [] }
+      assertCandidateQuote(page, identity)
       const canonical = job51CandidateTextIdentity(text).canonical
       const sourceId = hash({ platform: 'job51', identity: canonical || text })
       if (result.some(r => r.sourceId === sourceId)) continue
-      result.push({ sourceId, name, text, ref: item.ref, openRef: cardNode.ref, evidenceRefs })
+      result.push({ sourceId, text, ...identity, openRef: cardNode.ref, greetingRef: item.ref })
       if (result.length >= 30) break
     }
     return result
   }
 
-  async cards(options?: { refresh?: boolean }) {
+  async cards(options?: { refresh?: boolean }): Promise<SourcingCard[]> {
     if (options?.refresh === false) {
       const current = this.page()
       if (this.cardView && this.cardView.page === current) return this.cardView.cards
@@ -398,17 +489,20 @@ export class Job51SourcingDriver implements SourcingDriver {
     }
     await this.browser.snapshot('dom', true)
     await this.dismissGuideOverlay()
-    const labels = new Set([...greetingLabels('job51'), ...completedGreetingLabels])
     for (const ms of [300, 600, 1000, 1600, 2400, 3000]) {
       const page = this.page()
       if (page.dialogs?.length || this.hasEnd(page)
-        || page.items.some((i: any) => readable(i) && i.role === 'button' && labels.has(normalized(i.name)))) break
+        || page.items.some((i: any) => readable(i) && cardMarker(i))) break
       await delay(ms, undefined, { signal: this.context.signal })
       await this.browser.snapshot('dom', true)
     }
     const page = this.page()
     await this.syncResumeIndex(page.tabId)
     const cards = await this.visibleCards(page)
+    if (await this.reloadForResumeIndex(page, cards)) {
+      await this.prepareSearch()
+      return this.cards({ refresh: true })
+    }
     if (cards.length || this.hasEnd(page)) {
       this.cardView = { page, cards }
       return cards
@@ -420,10 +514,11 @@ export class Job51SourcingDriver implements SourcingDriver {
     return full
   }
 
-  private async listTabs(): Promise<{ tabId: number; url: string; title?: string }[]> {
-    const value: any = await this.browser.execute('browser_list_tabs', {})
-    const tabs = Array.isArray(value) ? value : value?.tabs ?? []
-    return tabs.map((t: any) => ({ tabId: Number(t.tabId ?? t.id), url: String(t.url ?? ''), title: t.title }))
+  private detailEntry(page: any, card: SourcingCard): Job51ListEntry | undefined {
+    const linkId = job51CardResumeId(page, card.openRef)
+    const matched = matchJob51ResumeEntry(card, [...this.resumeIndex.values()])
+    if (matched && linkId && matched.resumeId !== linkId) return
+    return matched ?? (linkId ? { resumeId: linkId, name: card.name } : undefined)
   }
 
   private buildDetailUrl(matched: Job51ListEntry) {
@@ -437,20 +532,17 @@ export class Job51SourcingDriver implements SourcingDriver {
     return `https://ehire.51job.com/Revision/talent/resume/detail?${params.toString()}`
   }
 
-  private async readDetailSnapshot(tabId: number, name: string) {
+  private async readDetailSnapshot(tabId: number, name: string, resumeId: string) {
     for (const ms of [0, 300, 600, 1200, 2000]) {
       if (ms) await delay(ms, undefined, { signal: this.context.signal })
       await this.browser.execute('browser_snapshot', { tabId, format: 'dom', viewportOnly: false })
       const page = this.browser.page()
       assertPlatformPageLogin(page, 'job51')
-      if (!isDetailPage(page)) continue
+      if (page.tabId !== tabId || !isDetailPage(page) || job51ResumeIdFromUrl(page.url) !== resumeId) continue
       const text = String(page.text ?? '')
       if (!normalized(text).includes(normalized(name))) continue
-      if (!/(?:工作经历|工作经验|项目经历|项目经验|教育经历)[\s\S]{12,}/.test(text)) continue
-      const body = extractJob51ResumeBody(text, name)
-      const resumeText = body.slice(0, 30000)
-      cacheJob51Resume(this.context.broker, page, name, resumeText, body.length > 30000)
-      return { page, text: resumeText }
+      const capture = await collectJob51Detail(this.context.broker, this.context.signal, page, name)
+      return { page: capture.page, text: capture.resumeText }
     }
     return undefined
   }
@@ -458,20 +550,21 @@ export class Job51SourcingDriver implements SourcingDriver {
   /** 串行预读同批已过初筛的后台详情页正文并保留标签页，供并发评分后逐一复用，不重复打开网页。 */
   async prefetchDetails(cards: readonly SourcingCard[], beforeOpen: (card: SourcingCard) => Promise<void>) {
     if (!this.context.openBackgroundTab) return []
-    const listTabId = this.listTabId ?? this.browser.page().tabId
+    const listPage = this.page()
+    const listTabId = listPage.tabId
     const results: { sourceId: string; name: string; tabId: number; text: string }[] = []
     try {
       await this.syncResumeIndex(listTabId)
       for (const card of cards) {
         this.context.signal.throwIfAborted()
         if (this.prefetchedTabs.has(card.sourceId)) continue
-        const matched = matchJob51ResumeEntry(card, [...this.resumeIndex.values()])
+        const matched = this.detailEntry(listPage, card)
         if (!matched) continue
         await beforeOpen(card)
         const tabId = await this.context.openBackgroundTab(this.buildDetailUrl(matched))
         if (!tabId) continue
-        this.prefetchedTabs.set(card.sourceId, tabId)
-        const loaded = await this.readDetailSnapshot(tabId, card.name)
+        this.prefetchedTabs.set(card.sourceId, { tabId, resumeId: matched.resumeId })
+        const loaded = await this.readDetailSnapshot(tabId, card.name, matched.resumeId)
         if (!loaded) {
           this.prefetchedTabs.delete(card.sourceId)
           await this.context.closeTab?.(tabId).catch(() => undefined)
@@ -490,7 +583,7 @@ export class Job51SourcingDriver implements SourcingDriver {
   async releasePrefetched() {
     const tabIds = [...this.prefetchedTabs.values()]
     this.prefetchedTabs.clear()
-    for (const tabId of tabIds) {
+    for (const { tabId } of tabIds) {
       if (tabId !== this.detailTabId && tabId !== this.listTabId) {
         await this.context.closeTab?.(tabId).catch(() => undefined)
       }
@@ -498,12 +591,13 @@ export class Job51SourcingDriver implements SourcingDriver {
   }
 
   async open(card: SourcingCard): Promise<ResumeLocator> {
-    const prefetchedTabId = this.prefetchedTabs.get(card.sourceId)
-    if (prefetchedTabId !== undefined) {
+    const prefetched = this.prefetchedTabs.get(card.sourceId)
+    if (prefetched !== undefined) {
       this.prefetchedTabs.delete(card.sourceId)
       this.openedSource = card.sourceId
       this.openedName = card.name
-      this.detailTabId = prefetchedTabId
+      this.detailTabId = prefetched.tabId
+      this.detailResumeId = prefetched.resumeId
       this.detailGreetingAttempts = 0
       this.listGreetingAttempts = 0
       return this.resume(card.name)
@@ -515,59 +609,40 @@ export class Job51SourcingDriver implements SourcingDriver {
     this.openedSource = card.sourceId
     this.openedName = card.name
     this.detailTabId = undefined
+    this.detailResumeId = undefined
     this.detailGreetingAttempts = 0
     this.listGreetingAttempts = 0
 
-    // 优先使用从列表接口捕获的 resumeId，通过宿主后台打开（active: false），彻底避免 window.open 抢焦点切屏
-    await this.syncResumeIndex(page.tabId)
-    const matched = matchJob51ResumeEntry(card, [...this.resumeIndex.values()])
-    if (matched && this.context.openBackgroundTab) {
-      const tabId = await this.context.openBackgroundTab(this.buildDetailUrl(matched))
-      if (tabId) {
-        this.detailTabId = tabId
-        return this.resume(card.name)
-      }
+    for (let attempt = 0; attempt < 2 && this.context.openBackgroundTab; attempt++) {
+      if (attempt) await delay(450, undefined, { signal: this.context.signal })
+      await this.syncResumeIndex(page.tabId)
+      this.context.signal.throwIfAborted()
+      const entry = this.detailEntry(page, card)
+      if (!entry) continue
+      const tabId = await this.context.openBackgroundTab(this.buildDetailUrl(entry))
+      if (!tabId) break // Never replay a possibly successful open.
+      this.detailTabId = tabId
+      this.detailResumeId = entry.resumeId
+      return this.resume(card.name)
     }
-
-    // 兜底：未捕获到 resumeId 时回退到点击卡片打开
-    const beforeIds = new Set((await this.listTabs()).map(t => t.tabId))
-    await this.context.broker.inspectRefs(page, [card.openRef], this.context.signal, true, true)
-    await this.browser.click(card.openRef)
-
-    for (const ms of [300, 500, 800, 1200, 1800]) {
-      await delay(ms, undefined, { signal: this.context.signal })
-      const tabs = await this.listTabs()
-      const opened = tabs.find(t => !beforeIds.has(t.tabId) && isDetailPage(t))
-      if (opened) {
-        this.detailTabId = opened.tabId
-        return this.resume(card.name)
-      }
-    }
-    throw new SourcingHandoff('candidate_detail_tab_missing')
+    throw new Error('JOB51_BACKGROUND_DETAIL_UNAVAILABLE')
   }
 
   async resume(name: string): Promise<ResumeLocator> {
-    if (this.detailTabId === undefined) throw new SourcingHandoff('candidate_detail_unknown')
-    for (const ms of [0, 300, 600, 1200, 2000]) {
-      if (ms) await delay(ms, undefined, { signal: this.context.signal })
-      await this.browser.execute('browser_snapshot', { tabId: this.detailTabId, format: 'dom', viewportOnly: false })
-      const page = this.browser.page()
-      assertPlatformPageLogin(page, 'job51')
-      if (!isDetailPage(page)) continue
-      const text = String(page.text ?? '')
-      if (!normalized(text).includes(normalized(name))) continue
-      if (!/(?:工作经历|工作经验|项目经历|项目经验|教育经历)[\s\S]{12,}/.test(text)) continue
-      const root = page.items.find((i: any) => readable(i) && normalized(i.name).includes(normalized(name)))
-        ?? page.items.find((i: any) => readable(i))
-      if (!root) throw new SourcingHandoff('detail_identity_unverified')
-      return { tabId: page.tabId, snapshotId: page.snapshotId, identityRef: root.ref, resumeRefs: [root.ref] }
-    }
-    throw new SourcingHandoff('candidate_detail_unknown')
+    if (this.detailTabId === undefined || !this.detailResumeId) throw new SourcingHandoff('candidate_detail_unknown')
+    const loaded = await this.readDetailSnapshot(this.detailTabId, name, this.detailResumeId)
+    if (!loaded) throw new SourcingHandoff('candidate_detail_unknown')
+    const { page } = loaded
+    const root = page.items.find((i: any) => readable(i) && normalized(i.name).includes(normalized(name)))
+      ?? page.items.find((i: any) => readable(i))
+    if (!root) throw new SourcingHandoff('detail_identity_unverified')
+    return { tabId: page.tabId, snapshotId: page.snapshotId, identityRef: root.ref, resumeRefs: [root.ref] }
   }
 
   async returnToList(): Promise<SearchConfirmation | void> {
     const closing = this.detailTabId
     this.detailTabId = undefined
+    this.detailResumeId = undefined
     this.openedName = undefined
     if (closing !== undefined && closing !== this.listTabId && this.context.closeTab) {
       await this.context.closeTab(closing).catch(() => undefined)
@@ -602,11 +677,22 @@ export class Job51SourcingDriver implements SourcingDriver {
     const anchor = [...cards].reverse().map(c => page.items.find((i: any) => i.ref === c.openRef)).find(i => i && inViewport(i, page))
     if (!anchor) throw new SourcingHandoff('candidate_scroll_anchor_unverified')
     const scrollRatio = this.stalledAdvances ? randomInt(72, 89) / 100 : randomInt(45, 66) / 100
-    await this.browser.execute('browser_scroll', {
-      ...this.browser.locator(anchor.ref),
-      deltaY: Math.min(900, Math.max(160, Math.floor(Number(page.viewport?.height ?? 600) * scrollRatio))),
-      purpose: 'navigation',
-    })
+    try {
+      await this.browser.execute('browser_scroll', {
+        ...this.browser.locator(anchor.ref),
+        deltaY: Math.min(900, Math.max(160, Math.floor(Number(page.viewport?.height ?? 600) * scrollRatio))),
+        purpose: 'navigation',
+      })
+    } catch (error) {
+      // 列表刷新会使旧卡片引用失效。重新观察后交给主循环筛选，不重放旧滚动。
+      if (browserFailureCode(error) !== 'PAGE_CHANGED' || this.stalledAdvances) throw error
+      await this.browser.execute('browser_snapshot', { tabId: page.tabId, format: 'dom', viewportOnly: true })
+      const fresh = this.page()
+      if (fresh.tabId !== page.tabId || fresh.documentId !== page.documentId || fresh.url !== page.url) throw error
+      this.stalledSignature = signature
+      this.stalledAdvances = 1
+      return {}
+    }
     for (const ms of [0, 150, 350, 700]) {
       if (ms) await delay(ms, undefined, { signal: this.context.signal })
       await this.browser.snapshot('dom', true)
@@ -695,14 +781,14 @@ export class Job51SourcingDriver implements SourcingDriver {
     let card = requireSingle(cards.filter(c => c.sourceId === this.openedSource && (c.name === name || normalized(c.text).includes(normalized(name)))), 'greeting_card_ambiguous')
     // 若列表卡片首次点击因悬停重渲染导致 ELEMENT_NOT_FOUND，先 hover 触发卡片重渲染并等待稳定后再取新快照
     if (this.listGreetingAttempts > 0) {
-      await this.browser.execute('browser_hover', { ...this.browser.locator(card.ref), purpose: 'navigation' }).catch(() => undefined)
+      await this.browser.execute('browser_hover', { ...this.browser.locator(card.greetingRef ?? card.ref), purpose: 'navigation' }).catch(() => undefined)
       await delay(250, undefined, { signal: this.context.signal })
       cards = await this.cards()
       card = requireSingle(cards.filter(c => c.sourceId === this.openedSource && (c.name === name || normalized(c.text).includes(normalized(name)))), 'greeting_card_ambiguous')
     }
     this.listGreetingAttempts++
     const page = this.page()
-    const target = requireSingle<any>(page.items.filter((i: any) => i.ref === card.ref && greetingLabels('job51').has(normalized(i.name))), 'greeting_target_missing')
+    const target = requireSingle<any>(page.items.filter((i: any) => i.ref === card.greetingRef && i.role === 'button' && greetingLabels('job51').has(normalized(i.name))), 'greeting_target_missing')
     const position = await this.positionProof(await this.controls())
     return {
       tabId: page.tabId,

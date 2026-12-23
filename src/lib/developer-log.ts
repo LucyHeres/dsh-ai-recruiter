@@ -5,6 +5,7 @@ import { mkdir, lstat, open, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { sanitizeHttpLog } from './http-log.js'
 import { browserFailureReason } from './browser-errors.js'
+import type { ModelTokenEvent } from './token-usage.js'
 
 export type DeveloperLogLevel = 'debug' | 'info' | 'warn' | 'error' | 'off'
 type Fields = Record<string, unknown>
@@ -23,6 +24,7 @@ const LOCAL_ERRORS: Record<string, string> = {
   '未识别到 BOSS 已收简历入口，已停止；不会采集其他沟通列表': 'RECEIVED_RESUME_ENTRY_MISSING',
 }
 const PRIVATE_FIELD = /token|cookie|authorization|session|nonce|password|secret|credential|fileKey|fileUrl|uploadUrl|base64|headers|body|response|payload|raw|identity|fileName|candidateName|^name$|^text$|^args$/i
+const TOKEN_COUNT_FIELD = /^(?:input|output|cacheRead|cacheWrite|reasoning|total)Tokens$/
 
 /** 不输出查询串和 fragment，包括可能携带凭据的 documentId。 */
 export function logPageUrl(value: unknown): string | undefined {
@@ -41,7 +43,8 @@ function safeValue(value: unknown, depth = 0): unknown {
     .replace(/\b1[3-9]\d{9}\b/g, '[电话]').slice(0, 600)
   if (Array.isArray(value)) return value.slice(0, 30).map(item => safeValue(item, depth + 1))
   if (typeof value === 'object') return Object.fromEntries(Object.entries(value).slice(0, 60)
-    .filter(([key]) => !PRIVATE_FIELD.test(key)).map(([key, item]) => [key, safeValue(item, depth + 1)]))
+    .filter(([key, item]) => (TOKEN_COUNT_FIELD.test(key) && typeof item === 'number') || !PRIVATE_FIELD.test(key))
+    .map(([key, item]) => [key, safeValue(item, depth + 1)]))
   return undefined
 }
 
@@ -69,6 +72,7 @@ export class DeveloperLog {
   readonly directory: string
   readonly runId = randomUUID()
   private readonly context = new AsyncLocalStorage<Fields>()
+  private readonly tokenListeners = new Set<(event: ModelTokenEvent) => void>()
   private queue: Promise<void> = Promise.resolve()
   private pending = 0
   private sequence = 0
@@ -79,6 +83,24 @@ export class DeveloperLog {
     return this.context.run({ ...this.context.getStore(), ...fields }, action)
   }
   updateContext(fields: Fields) { const current = this.context.getStore(); if (current) Object.assign(current, fields) }
+  onTokenUsage(listener: (event: ModelTokenEvent) => void): () => void {
+    this.tokenListeners.add(listener)
+    return () => { this.tokenListeners.delete(listener) }
+  }
+  recordTokenUsage(event: Omit<ModelTokenEvent, 'taskId' | 'platform'> & Partial<Pick<ModelTokenEvent, 'taskId' | 'platform'>>) {
+    if (!this.tokenListeners.size) return
+    const ctx = this.context.getStore()
+    const payload: ModelTokenEvent = {
+      ...event,
+      ...(ctx?.loginCheck === true ? { loginCheck: true } : {}),
+      ...(typeof ctx?.syncJobId === 'string' ? { syncJobId: ctx.syncJobId } : {}),
+      taskId: event.taskId ?? (typeof ctx?.taskId === 'string' ? ctx.taskId : undefined),
+      platform: event.platform ?? (typeof ctx?.platform === 'string' ? ctx.platform : undefined),
+    }
+    for (const listener of this.tokenListeners) {
+      try { listener(payload) } catch { /* 统计监听器异常不影响业务流程。 */ }
+    }
+  }
   write(level: Exclude<DeveloperLogLevel, 'off'>, event: string, fields: Fields = {}) {
     this.enqueue(level, event, safeValue({ ...this.context.getStore(), ...fields }) as Fields)
   }

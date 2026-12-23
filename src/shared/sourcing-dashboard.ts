@@ -71,6 +71,68 @@ export interface DashboardRadarSeries {
   imported: number
 }
 
+export type TokenModule = 'browser_agent' | 'page_tool_agent' | 'page_model'
+
+export interface TokenCounters {
+  inputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  outputTokens: number
+  reasoningTokens: number
+  turns: number
+  missingUsageTurns: number
+}
+
+export interface DashboardTokenBucket {
+  key: string
+  label: string
+  inputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  outputTokens: number
+  reasoningTokens: number
+  turns: number
+  missingUsageTurns: number
+}
+
+export interface DashboardTokenModelRow extends TokenCounters {
+  model: string
+  billedInputTokens: number
+  totalTokens: number
+  cacheRate: number | null
+}
+
+export interface DashboardTokenModuleRow {
+  module: string
+  totalTokens: number
+  turns: number
+  missingUsageTurns: number
+}
+
+export interface DashboardTokenUsage extends TokenCounters {
+  billedInputTokens: number
+  totalTokens: number
+  cacheRate: number | null
+  byDay: DashboardTokenBucket[]
+  byPlatform: DashboardTokenBucket[]
+  byModel: DashboardTokenModelRow[]
+  byModule: DashboardTokenModuleRow[]
+}
+
+export interface DashboardPositionTokenSummary {
+  totalTokens: number
+  billedInputTokens: number
+  inputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  outputTokens: number
+  reasoningTokens: number
+  cacheRate: number | null
+  turns: number
+  missingUsageTurns: number
+  byModule: DashboardTokenModuleRow[]
+}
+
 export interface DashboardPositionRow {
   id: string
   name: string
@@ -85,6 +147,7 @@ export interface DashboardPositionRow {
   avgScore: number | null
   threshold: number
   replyRate: number | null
+  tokens?: DashboardPositionTokenSummary
 }
 
 export interface SourcingDashboardData {
@@ -126,4 +189,5 @@ export interface SourcingDashboardData {
   radarAxes: string[]
   radarSeries: DashboardRadarSeries[]
   positions: DashboardPositionRow[]
+  tokenUsage: DashboardTokenUsage
 }

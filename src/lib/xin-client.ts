@@ -73,8 +73,8 @@ const bool = (): XinOperationField => ({ kind: 'bool' })
 export const XIN_OPERATIONS = {
   /** 与灵听相同的业务登录态检查；不以 HTTP 200 代替业务成功。 */
   predata: { path: '/support/service/storm/ajax-get-predata-v2', method: 'GET', encoding: 'none', kind: 'read', auth: 'session', fields: {} },
-  /** 取得文件服务上传地址（返回纯字符串 URL，不是对象）。 */
-  getUploadUrl: { path: '/recruitment/service/ajax-register-get-upload-url', method: 'GET', encoding: 'none', kind: 'read', auth: 'session', fields: {} },
+  /** 取得文件服务上传地址；主站接口返回 { url }。 */
+  getUploadUrl: { path: '/site/ajax-get-upload-url', method: 'GET', encoding: 'none', kind: 'read', auth: 'session', fields: {} },
   channelList: { path: '/recruitment/service/ajax-get-channel-list-setting', method: 'GET', encoding: 'none', kind: 'read', auth: 'session', fields: { status: int(true, [0, 1]) } },
   /** 薪招取职位/公司初始数据。 */
   extensionInit: { path: '/recruitment/service/ajax-extension-get-init', method: 'GET', encoding: 'none', kind: 'read', auth: 'extension', fields: {} },
@@ -515,12 +515,7 @@ export class XinClient {
     return { ok: true, data: parsed.data }
   }
 
-  /**
-   * 取得上传地址。
-   *
-   * 招聘侧该接口的 `data` 是**纯字符串 URL**（与主站 `/site/ajax-get-upload-url`
-   * 返回 `data.url` 不同），两种形态都兼容，避免因部署差异取不到地址。
-   */
+  /** 取得上传地址；兼容主站 `data.url` 与纯字符串 URL 两种返回形态。 */
   async uploadUrl(signal?: AbortSignal): Promise<XinResult<string>> {
     const result = await this.call('getUploadUrl', {}, signal)
     if (!result.ok) return result

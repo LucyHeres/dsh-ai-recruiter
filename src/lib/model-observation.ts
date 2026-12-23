@@ -12,7 +12,7 @@ export function modelPageObservation(page: any, slice: ObservationSlice = {}) {
   const dialogs = Array.isArray(page?.dialogs) ? page.dialogs : []
   const foreground = new Set(dialogs.map((item: any) => item.ref))
   const dismissal = (item: any) => !statesOf(item).some(state => ['blocked_by_dialog', 'occluded', 'disabled'].includes(state))
-    && /^(?:关闭|close(?:[-_ ](?:circle|outline))?|×|✕)$/i.test(normalized(item.name))
+    && /^(?:关闭(?:此|当前)?(?:弹窗|窗口|对话框|提示|浮层|广告|引导)?|我知道了|知道了|暂不需要|暂不开启|以后再说|下次再说|稍后再说|跳过(?:引导)?|不再提示|close(?:[-_\s]*(?:circle|outline|dialog|modal|popup))?|dismiss|×|✕|✖|╳)$/i.test(normalized(item.name))
   const rank = (item: any) => foreground.has(item.ref) || foreground.has(item.dialogRef) ? 0
     : statesOf(item).includes('focused') || dismissal(item) ? 1 : statesOf(item).some(state => ['blocked_by_dialog', 'occluded'].includes(state)) ? 4 : 2
   const query = String(slice.query ?? '').normalize('NFKC').toLocaleLowerCase().trim()

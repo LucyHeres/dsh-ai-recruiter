@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { evaluateSources, numberEvidence } from '../lib/lib/sourcing/evaluator.js'
 import { runSourcingWorkflow } from '../lib/lib/sourcing/fast-runner.js'
+import { SourcingPacer } from '../lib/lib/sourcing/safety-pacing.js'
 import { SourcingHandoff } from '../lib/lib/sourcing/browser.js'
 import { recruitmentMatchingSkill } from '../lib/lib/browser-skill.js'
 import { hash } from '../lib/lib/store.js'
@@ -82,7 +83,7 @@ function fixture(overrides = {}) {
   let cardReads = 0
   const cards = [1, 2, 3].map(i => ({ sourceId: String(i), name: `陈${i}先生`, text: 'Java开发', ref: `name${i}`, evidenceRefs: [`card${i}`] }))
   const job = { requirements, candidates: [], searchFilters: {}, jobName: 'Java', limit: 2 }
-  const page = () => ({ tabId: 1, snapshotId: `s${revision}`, items: [] })
+  const page = () => ({ tabId: 1, snapshotId: `s${revision}`, items: overrides.pageItems?.() ?? [] })
   const broker = { currentPage: page, tools: [{ name: 'browser_snapshot', execute: async () => { revision++; return page() } }] }
   const driver = {
     recognizes: async () => true,
@@ -131,6 +132,10 @@ function fixture(overrides = {}) {
       return done
     }
     if (options.tools[0]?.name !== 'sourcing_submit_assessments') {
+      if (overrides.directFallback) {
+        fallbackCalls++; events.push('fallback')
+        return overrides.fallback?.(options, ops) ?? { ...done, status: 'stopped' }
+      }
       const collect = options.tools.find(tool => tool.name === 'sourcing_collect')
       try {
         await collect.execute({}, options.signal)
@@ -151,7 +156,7 @@ function fixture(overrides = {}) {
     await options.tools[0].execute({ candidates: options.goal.candidates.map(s => { const row = judgement(s); if (options.goal.mode === 'preview') { delete row.fields; delete row.assessments; row.listAssessments = [{ field: 'education', state: 'match', evidenceId: 0, reason: '原文证据' }] }; return row }) }, options.signal)
     return done
   }
-  return { run: () => runSourcingWorkflow({ createSourcingDriver: () => driver }, { broker, job, signal: signal() }, ops, agent,
+  return { run: () => runSourcingWorkflow({ createSourcingDriver: () => driver }, { broker, job, pacer: overrides.pacer, signal: signal(), ...(overrides.capturePageImage ? { capturePageImage: overrides.capturePageImage } : {}) }, ops, agent,
     { system: 'fallback', goal: {}, tools, signal: signal() }), driver, job, events, assessedBatches, selections, counts: () => ({ recorded, assessmentCalls, fallbackCalls }) }
 }
 
@@ -163,7 +168,7 @@ function ownDetails(f) {
   f.driver.returnToList = async () => { const result = await close(); opened = undefined; return result }
 }
 
-for (const code of ['RESUME_IMAGE_UNREADABLE', 'RESUME_IMAGE_INCOMPLETE']) test(`a single ${code} owned resume is skipped and the next candidate can complete the quota`, async () => {
+for (const code of ['RESUME_IMAGE_UNREADABLE', 'RESUME_IMAGE_INCOMPLETE', 'RESUME_TEXT_INCOMPLETE']) test(`a single ${code} owned resume is skipped and the next candidate can complete the quota`, async () => {
   let reads = 0
   const f = fixture({ limit: 1, hooks: { sourcing_read_resume: async () => {
     if (++reads === 1) throw Error(`${code}: 当前图片未完整识别`)
@@ -738,4 +743,194 @@ test('long sha256 sourceId is shortened on the wire and mapped back without caus
   }, requirements, [{ sourceId: realHash, name: '陈先生', text: 'Java开发' }], signal(), undefined, 'detail')
   assert.equal(seenWireId, 'c0')
   assert.equal(res.sourceId, realHash)
+})
+
+test('filter handoff credits unique page state progress and resumes cleanly after more than 8 filter steps', async () => {
+  let preparations = 0, currentItems = [{ role: 'button', name: '筛选', states: [] }]
+  const f = fixture({
+    searchReady: false,
+    directFallback: true,
+    pageItems: () => currentItems,
+    driver: {
+      prepareSearch: async () => {
+        if (++preparations === 1) throw new SourcingHandoff('boss_filters_not_applied')
+        return { tabId: 1, snapshotId: 's0', ref: 'position', mode: 'position', filters: [] }
+      },
+    },
+    fallback: async options => {
+      assert.equal(options.maxTurnsWithoutProgress, 8)
+      const seenKeys = new Set()
+      // Simulate 10 distinct filter clicks (more than 8) without stalling.
+      for (let step = 1; step <= 10; step++) {
+        currentItems = [{ role: 'option', name: `条件${step}`, states: ['selected'] }]
+        await options.beforeTurn(options.signal)
+        seenKeys.add(options.progressKey())
+      }
+      assert.ok(seenKeys.size >= 10, `each unique filter state must advance progressKey, got ${seenKeys.size}`)
+      await options.tools.find(t => t.name === 'sourcing_confirm_search').execute({})
+      await options.beforeTurn(options.signal)
+      assert.equal(options.isComplete(), true)
+      return done
+    },
+  })
+  const result = await f.run()
+  assert.equal(result.status, 'completed')
+  assert.equal(f.counts().recorded, 2)
+})
+
+test('filter handoff degrades gracefully to per-candidate screening when AI stalls without aborting the run', async () => {
+  let preparations = 0
+  const f = fixture({
+    searchReady: false,
+    directFallback: true,
+    driver: {
+      prepareSearch: async () => {
+        if (++preparations === 1) throw new SourcingHandoff('boss_filters_not_applied')
+        return { tabId: 1, snapshotId: 's0', ref: 'position', mode: 'position', filters: [] }
+      },
+    },
+    fallback: async options => {
+      // Simulate AI stalling with unchanged page state across 5 turns; beforeTurn must degrade and finish via fixed route.
+      for (let turn = 0; turn < 5 && !options.isComplete(); turn++) {
+        await options.beforeTurn(options.signal)
+      }
+      assert.equal(options.isComplete(), true, 'stalled filter handoff must degrade cleanly and complete sourcing')
+      return done
+    },
+  })
+  const result = await f.run()
+  assert.equal(result.status, 'completed')
+  assert.equal(preparations, 2)
+  assert.equal(f.counts().recorded, 2)
+  assert.ok(f.events.some(e => e.includes('页面筛选未能自动应用，已自动改用逐人原文初筛继续寻聘')))
+})
+
+test('recovery attaches an optional screenshot for AI vision fallback and ignores capture errors', async () => {
+  const png = new Uint8Array([137, 80, 78, 71])
+  let seenImages, seenOptional
+  const f1 = fixture({
+    searchReady: false,
+    directFallback: true,
+    capturePageImage: async () => ({ data: png, mediaType: 'image/png', name: 'recovery-page.png' }),
+    driver: { prepareSearch: async () => { throw new SourcingHandoff('boss_filters_not_applied') } },
+    fallback: async options => {
+      seenImages = options.inputImages
+      seenOptional = options.optionalInputImages
+      return done
+    },
+  })
+  await f1.run()
+  assert.equal(seenOptional, true)
+  assert.equal(seenImages?.length, 1)
+  assert.deepEqual(seenImages[0].data, png)
+
+  let fallbackRan = false
+  const f2 = fixture({
+    searchReady: false,
+    directFallback: true,
+    capturePageImage: async () => { throw new Error('CAPTURE_FAILED') },
+    driver: { prepareSearch: async () => { throw new SourcingHandoff('boss_filters_not_applied') } },
+    fallback: async options => {
+      fallbackRan = true
+      assert.equal(options.inputImages, undefined)
+      return done
+    },
+  })
+  await f2.run()
+  assert.equal(fallbackRan, true)
+})
+
+test('dialog_requires_interpretation enters obstruction recovery with dialog-first guidance', async () => {
+  let seenRecovery
+  const f = fixture({
+    directFallback: true,
+    driver: { prepareSearch: async () => { throw new SourcingHandoff('recommendation_dialog_requires_interpretation') } },
+    fallback: async options => {
+      const seed = options.initialToolResults?.find(item => item.name === 'sourcing_collect')
+      seenRecovery = seed?.value?.recovery
+      return done
+    },
+  })
+  await f.run()
+  assert.ok(seenRecovery?.obstruction, 'expected obstruction context for dialog handoff')
+  assert.match(String(seenRecovery?.next ?? ''), /识别并处理遮挡/)
+  assert.doesNotMatch(String(seenRecovery?.next ?? ''), /processedCandidateKeys/)
+})
+
+test('paced sourcing skips list mismatches immediately and holds each detail before recording or greeting', async () => {
+  let now = 0
+  const pacer = new SourcingPacer('job51', 2, { closeResumePauseMs: [0, 0] }, {
+    now: () => now, sleep: async ms => { now += ms },
+  })
+  const f = fixture({ pacer, rejected: ['陈1先生'], autoGreet: true })
+  const times = []
+  f.driver.prefetchDetails = async () => assert.fail('must not open other details during review')
+  for (const method of ['open', 'resume', 'greeting']) {
+    const original = f.driver[method]
+    f.driver[method] = async (...args) => { times.push([method, now]); return original(...args) }
+  }
+  const result = await f.run()
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(times, [['open', 0], ['resume', 10000], ['greeting', 10000],
+    ['open', 10000], ['resume', 20000], ['greeting', 20000]])
+})
+
+test('unreadable details cannot be closed early even when assessment is skipped', async () => {
+  let now = 0
+  const pacer = new SourcingPacer('boss', 1, { closeResumePauseMs: [0, 0] }, {
+    now: () => now, sleep: async ms => { now += ms },
+  })
+  let reads = 0
+  const closed = []
+  const f = fixture({ pacer, limit: 1, driver: { returnToList: async () => { closed.push(now) } },
+    hooks: { sourcing_read_resume: async () => {
+      if (++reads === 1) throw Error('RESUME_IMAGE_UNREADABLE: 图片未能识别')
+      return { capturedCharacters: 6 }
+    } } })
+  ownDetails(f)
+  assert.equal((await f.run()).status, 'completed')
+  assert.deepEqual(closed, [10000])
+  assert.equal(now, 20000)
+})
+
+test('V4 compact assessment maps tiered partial levels (high/mid/low) to proportional points', async () => {
+  const req = {
+    keyword: '销售经理',
+    rubricVersion: 4,
+    criteria: [
+      { id: 'c1', label: 'To B企业软件销售', quote: 'To B企业软件销售', tier: 'core', must: false, weight: 40 },
+      { id: 'c2', label: 'To B客户开发', quote: 'To B客户开发', tier: 'core', must: false, weight: 40 },
+      { id: 'c3', label: '客户关系维护', quote: '客户关系维护', tier: 'core', must: false, weight: 20 },
+    ],
+    listCriteria: [],
+    supplementCoverage: [],
+  }
+  const [res] = await evaluateSources(async opts => {
+    await opts.tools[0].execute({
+      candidates: [{
+        sourceId: 'tier-1',
+        assessments: [
+          { id: 'c1', s: 'partial', l: 'high', e: 0, r: '相近企业IT系统销售', k: 'direct', c: 'high' },
+          { id: 'c2', s: 'partial', l: 'mid', e: 0, r: '配合客户开发', k: 'direct', c: 'medium' },
+          { id: 'c3', s: 'partial', l: 'low', e: 0, r: '仅边缘售后支持', k: 'inferred', c: 'medium' },
+        ],
+      }],
+    })
+    return { status: 'completed', message: 'done', turns: 1, modelMs: 0, toolMs: 0 }
+  }, req, [{ sourceId: 'tier-1', name: '何先生', text: '负责企业IT系统销售与客户开发维护' }], signal())
+  assert.equal(res.assessments.find(a => a.criterionId === 'c1').points, 30)
+  assert.equal(res.assessments.find(a => a.criterionId === 'c2').points, 20)
+  assert.equal(res.assessments.find(a => a.criterionId === 'c3').points, 5)
+  assert.equal(res.assessments.every(a => a.partialLevel === undefined), true)
+})
+
+test('the next scored candidate follows the current page after returning from a detail', async () => {
+  const f = fixture({ limit: 2 })
+  const read = f.driver.cards
+  f.driver.cards = async (...args) => {
+    const cards = await read(...args)
+    return f.events.includes('return') ? cards.reverse() : cards
+  }
+  assert.equal((await f.run()).status, 'completed')
+  assert.deepEqual(f.events.filter(e => e.startsWith('open:')), ['open:1', 'open:3'])
 })

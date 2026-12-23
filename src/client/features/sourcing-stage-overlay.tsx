@@ -1,9 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Cross2Icon, MinusIcon, PlayIcon, ReaderIcon, StopIcon } from '@radix-ui/react-icons'
+import { ChevronDownIcon, Cross2Icon, InfoCircledIcon, MinusIcon, PlayIcon, ReaderIcon, StopIcon } from '@radix-ui/react-icons'
 import { PLATFORMS, type Platform } from '../../shared/workbench.js'
 import type { ScreeningOutcome, ScreeningSummary, SourcingRun } from '../../shared/sourcing.js'
 import { minimumScoreToStars, scoreToStars, sourcingMinimumScore, sourcingTotalTarget } from '../../shared/sourcing-score.js'
-import { hasGreeted } from '../../shared/communication.js'
+import { greetingNotice, hasGreeted } from '../../shared/communication.js'
 import { sourcingConclusion } from '../../shared/sourcing-status.js'
 import { renderStarIcons } from '../components/star-rating.js'
 
@@ -32,9 +32,13 @@ type Props = {
   onOpenScreening: () => void
   onStop?: () => void
   stopping?: boolean
+  slowModelHint?: boolean
+  slowModelName?: string
+  onStopAndOpenSettings?: () => void
 }
 
-const POLL_INTERVAL_MS = 1200
+const POLL_INTERVAL_MS = 600
+const SLOW_EVAL_THRESHOLD_SEC = 20
 const HOLD_PASS_MS = 1050
 const HOLD_REJECT_MS = 1200
 const EXIT_PASS_MS = 480
@@ -57,6 +61,7 @@ function liveStepMessage(run: SourcingRun | undefined, candidateName: string | u
   return fallback
 }
 
+const screeningKey = (row: ScreeningSummary) => `${row.platform}:${row.key}`
 const isQualified = (outcome: ScreeningOutcome) => outcome === 'qualified'
 const isSettled = (outcome: ScreeningOutcome) => outcome !== 'pending'
 
@@ -94,9 +99,92 @@ function reducedMotion(): boolean {
     && window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
+// A page can be in "reading" while it is still looking for the first list.
+// Only observed milestones move the timeline. Time changes the help text alone.
+function preparationView(run: SourcingRun | undefined, launch: LaunchSnapshot | undefined, jobName: string,
+  targetCount: number, stopping: boolean, channelIndex: number, feed: React.RefObject<HTMLDivElement>, dimensions: React.RefObject<HTMLDialogElement>) {
+  const channel = run?.channels[channelIndex]?.platform ?? launch?.platforms[channelIndex]
+  const previous = run?.channels[channelIndex - 1]
+  const channelCount = run?.channels.length || launch?.platforms.length || 1
+  const platform = channel ? PLATFORMS[channel].label : '招聘平台'
+  const inlinePlatform = /^[A-Z]/.test(platform) ? ` ${platform} ` : platform
+  const confirming = !run && launch?.status === 'confirming'
+  const ready = run?.phase === 'reading' && /推荐职位已确认|职位与搜索筛选已确认|已自动改用逐人原文初筛/.test(run.detail)
+  const filters = run?.searchFilters
+  const conditions = [filters?.city, filters?.experience, filters?.education].filter(Boolean).join(' · ')
+  const criteria = run?.requirements?.criteria ?? []
+  const groups = { must: '硬性要求', core: '核心要求', bonus: '加分条件', verify: '待核实项', other: '其他匹配维度' }
+  const loaded = !!(run?.position || criteria.length || run?.status === 'running')
+  const current = stopping || loaded ? 1 : 0
+  const stage = stopping ? '正在停止寻聘'
+    : run?.phase === 'connecting' ? '正在连接浏览器'
+    : run?.phase === 'preparing' ? '正在整理匹配标准'
+    : ready ? '正在读取首批候选人'
+    : `${loaded ? '正在' : ''}核对${inlinePlatform}职位和筛选条件`
+  const events = run?.events ?? []
+  const fallback = confirming ? '启动请求已发出，正在等待确认，无需重复点击。'
+    : run?.detail
+  return (
+    <main className="air-stage-prep" aria-label="寻聘准备进度">
+      <div className="air-prep-content">
+        <div role="status">
+          <h2>{stopping ? '正在停止寻聘' : `正在为${jobName || '当前职位'}寻聘`}</h2>
+          <p>{channelCount > 1 && <>第 {channelIndex + 1} / {channelCount} 个渠道 · </>}{platform} · {channelCount > 1 ? '本轮目标' : '目标'} {targetCount} 人</p>
+        </div>
+        <ol>
+          {[previous ? '沿用本轮职位要求' : loaded ? '已读取职位要求' : '正在读取职位要求', stage].map((label, index) => (
+            <li key={index} className={index < current ? 'is-done' : index === current ? 'is-current' : 'is-next'}
+              aria-current={index === current ? 'step' : undefined}>
+              <span className="air-prep-marker" aria-hidden="true">
+                {index < current && '✓'}
+                {index === current && <svg viewBox="0 0 48 48" fill="none" strokeWidth="4.6" focusable="false">
+                  <circle className="air-prep-track" cx="24" cy="24" r="21" />
+                  <circle className="air-prep-arc" cx="24" cy="24" r="21" pathLength="100" strokeDasharray="27 73" strokeDashoffset="25" strokeLinecap="round" />
+                </svg>}
+              </span>
+              <div className="air-prep-step">
+                <strong>{label}</strong>
+                {index === 0 ? <>
+                  {criteria.length > 0 && <button type="button" className="air-prep-link" aria-haspopup="dialog" onClick={() => dimensions.current?.showModal()}>
+                    {`${criteria.length} 个匹配维度`}<ChevronDownIcon aria-hidden="true" />
+                  </button>}
+                  {conditions && <p>{conditions}</p>}
+                  {previous?.status === 'completed' && <p>{`${PLATFORMS[previous.platform].label}已完成，${previous.candidateCount ?? 0} 人达标`}</p>}
+                </> : <div className="air-prep-feed" key={`${run?.id ?? launch?.id}:${channelIndex}`} ref={feed}
+                  role="log" aria-label="寻聘执行动态" aria-live="polite" aria-relevant="additions text" tabIndex={0}
+                  onScroll={({ currentTarget: el }) => { el.dataset.reading = String(el.scrollHeight - el.scrollTop - el.clientHeight > 8) }}>
+                  {events.length ? events.map(event => <div key={event.at + ':' + event.message}>{greetingNotice(event.message)}</div>)
+                    : fallback && <div>{greetingNotice(fallback)}</div>}
+                </div>}
+              </div>
+            </li>
+          ))}
+        </ol>
+        <div className="air-prep-hint"><MinusIcon aria-hidden="true" />收起窗口后，寻聘仍会在后台继续</div>
+        <dialog className="air-prep-dimensions" ref={dimensions} aria-label="职位匹配维度" onClick={event => {
+          if (event.target !== event.currentTarget) return
+          const rect = event.currentTarget.getBoundingClientRect()
+          if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) event.currentTarget.close()
+        }}>
+          <div className="air-prep-dialog-title"><strong>{jobName} · {criteria.length} 个匹配维度</strong>
+            <button type="button" aria-label="关闭匹配维度" onClick={() => dimensions.current?.close()}><Cross2Icon /></button>
+          </div>
+          {Object.entries(groups).map(([tier, name]) => {
+            const items = criteria.filter(item => (item.tier ?? (item.must ? 'must' : 'other')) === tier)
+            return items.length > 0 && <section key={tier}><h3>{name} · {items.length} 项</h3>
+              <div>{items.map((item, i) => <span key={item.id || i}>{item.label}</span>)}</div>
+            </section>
+          })}
+        </dialog>
+      </div>
+    </main>
+  )
+}
+
 export function SourcingStageOverlay({
   jobName, run, launch, phaseText, rpc, minimized,
   onMinimize, onRestore, onClose, onOpenScreening, onStop, stopping = false,
+  slowModelHint = false, slowModelName, onStopAndOpenSettings,
 }: Props) {
   const [rawRows, setRawRows] = useState<ScreeningSummary[]>([])
   const [settledList, setSettledList] = useState<ScreeningSummary[]>([])
@@ -104,13 +192,12 @@ export function SourcingStageOverlay({
   const [hitDock, setHitDock] = useState<'pass' | 'reject' | ''>('')
   const [slotSeq, setSlotSeq] = useState(0)
   const [expandedKey, setExpandedKey] = useState('')
-  const [hovered, setHovered] = useState(false)
   const [nowTick, setNowTick] = useState(() => Date.now())
+  const [slowHintShown, setSlowHintShown] = useState(false)
+  const [slowHintDismissed, setSlowHintDismissed] = useState(false)
   const startedAtRef = useRef<number>(Date.now())
   const cardSinceRef = useRef<number>(Date.now())
   const lastPendingKeyRef = useRef<string>('')
-  const hoveredRef = useRef(false)
-  const exitPendingRef = useRef<(() => void) | undefined>()
   const playedKeysRef = useRef<Set<string>>(new Set())
   const hydratedRef = useRef(false)
   const queueRef = useRef<ScreeningSummary[]>([])
@@ -121,6 +208,8 @@ export function SourcingStageOverlay({
   const heroCardRef = useRef<HTMLDivElement>(null)
   const overlayRef = useRef<HTMLDivElement>(null)
 
+  const feed = useRef<HTMLDivElement>(null)
+  const dimensions = useRef<HTMLDialogElement>(null)
   const currentRunId = run?.id ?? launch?.id
   const isRunning = run
     ? ['queued', 'running', 'stopping'].includes(run.status)
@@ -132,10 +221,18 @@ export function SourcingStageOverlay({
   const minStars = minimumScoreToStars(run ? sourcingMinimumScore(run) : (launch?.minimumScore ?? 74))
   const conclusion = run ? sourcingConclusion(run) : undefined
 
+  // Keep the last channel during the brief save between two channel runs.
+  const channels = run?.channels ?? []
+  const channelIndex = Math.max(0, channels.reduce((last, c, i) => c.startedAt || c.status === 'running' || c.status === 'completed' ? i : last, -1))
+  const channel = channels[channelIndex]
+  const platform = channel?.platform ?? launch?.platforms[0]
+  const previousPlatform = useRef(platform)
+
   // Reset queue cleanly when switching to a brand-new run
   useEffect(() => {
     if (runIdRef.current === currentRunId) return
     runIdRef.current = currentRunId
+    previousPlatform.current = platform
     startedAtRef.current = run?.createdAt ? (Date.parse(run.createdAt) || Date.now()) : Date.now()
     playedKeysRef.current = new Set()
     hydratedRef.current = false
@@ -149,18 +246,35 @@ export function SourcingStageOverlay({
     setHitDock('')
     setSlotSeq(0)
     setExpandedKey('')
-    setHovered(false)
-    hoveredRef.current = false
-    exitPendingRef.current = undefined
     lastPendingKeyRef.current = ''
     cardSinceRef.current = Date.now()
+    setSlowHintShown(false)
+    setSlowHintDismissed(false)
   }, [currentRunId, run?.createdAt])
+
+  // Finish the previous channel’s queued verdicts before switching platforms.
+  useEffect(() => {
+    if (previousPlatform.current === platform) return
+    previousPlatform.current = platform
+    const remaining = [...(activeCard ? [activeCard.row] : []), ...queueRef.current]
+    if (remaining.length) setSettledList(prev => {
+      const known = new Set(prev.map(screeningKey))
+      return [...remaining.slice().reverse().filter(row => !known.has(screeningKey(row))), ...prev]
+    })
+    timersRef.current.forEach(clearTimeout)
+    timersRef.current = []
+    queueRef.current = []
+    playingRef.current = false
+    setActiveCard(undefined)
+    setHitDock('')
+    setExpandedKey('')
+  }, [platform])
 
   // Escape minimizes the overlay instead of killing the run
   useEffect(() => {
     if (minimized) return
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !dimensions.current?.open) {
         event.preventDefault()
         onMinimize()
       }
@@ -228,6 +342,7 @@ export function SourcingStageOverlay({
     })
     let raf = 0
     const step = () => {
+      if (canvasRef.current !== canvas) return
       ctx.clearRect(0, 0, ovRect.width, ovRect.height)
       let alive = false
       for (const p of particles) {
@@ -278,7 +393,7 @@ export function SourcingStageOverlay({
     const pass = isQualified(next.outcome)
 
     if (reducedMotion() || minimized) {
-      setSettledList(prev => prev.some(r => r.key === next.key) ? prev : [next, ...prev])
+      setSettledList(prev => prev.some(r => screeningKey(r) === screeningKey(next)) ? prev : [next, ...prev])
       playingRef.current = false
       if (queueRef.current.length) pumpQueue()
       return
@@ -291,10 +406,9 @@ export function SourcingStageOverlay({
     const exitMs = pass ? EXIT_PASS_MS : EXIT_REJECT_MS
 
     const runExit = () => {
-      exitPendingRef.current = undefined
       setActiveCard({ row: next, phase: 'exit' })
       setHitDock(pass ? 'pass' : 'reject')
-      setSettledList(prev => prev.some(r => r.key === next.key) ? prev : [next, ...prev])
+      setSettledList(prev => prev.some(r => screeningKey(r) === screeningKey(next)) ? prev : [next, ...prev])
 
       timersRef.current.push(setTimeout(() => {
         setActiveCard(undefined)
@@ -307,13 +421,7 @@ export function SourcingStageOverlay({
       }, exitMs))
     }
 
-    timersRef.current.push(setTimeout(() => {
-      if (hoveredRef.current) {
-        exitPendingRef.current = runExit
-        return
-      }
-      runExit()
-    }, holdMs))
+    timersRef.current.push(setTimeout(runExit, holdMs))
   }
 
   // Poll live screening rows for the active run
@@ -327,18 +435,21 @@ export function SourcingStageOverlay({
         const rows = await rpc<ScreeningSummary[]>('sourcingScreening', { jobId: run.jobId, id: run.id }, abort.signal)
         if (abort.signal.aborted || !Array.isArray(rows)) return
         setRawRows(rows)
-        const fresh = rows.filter(row => isSettled(row.outcome) && !playedKeysRef.current.has(row.key))
+        const fresh = rows.filter(row => isSettled(row.outcome) && !playedKeysRef.current.has(screeningKey(row)))
         if (!hydratedRef.current) {
           hydratedRef.current = true
           if (fresh.length) {
-            fresh.forEach(row => playedKeysRef.current.add(row.key))
+            fresh.forEach(row => playedKeysRef.current.add(screeningKey(row)))
             // On initial mount/re-entry, place already-settled candidates straight into the docks
             // without replaying historical animations.
             setSettledList(fresh.slice().reverse())
           }
         } else if (fresh.length) {
-          fresh.forEach(row => playedKeysRef.current.add(row.key))
-          queueRef.current.push(...fresh)
+          fresh.forEach(row => playedKeysRef.current.add(screeningKey(row)))
+          // A final result can arrive one poll after its channel finished.
+          const earlier = fresh.filter(row => platform && row.platform !== platform)
+          if (earlier.length) setSettledList(prev => [...earlier.reverse(), ...prev])
+          queueRef.current.push(...fresh.filter(row => !platform || row.platform === platform))
           pumpQueue()
         }
       } catch {
@@ -355,19 +466,22 @@ export function SourcingStageOverlay({
       abort.abort()
       if (timer) clearTimeout(timer)
     }
-  }, [rpc, run?.jobId, run?.id, run?.status, run?.scanned, run?.evaluatedCount, isRunning])
+  }, [rpc, run?.jobId, run?.id, run?.status, run?.scanned, run?.evaluatedCount, isRunning, platform])
 
-  const pendingRow = useMemo(
-    () => rawRows.find(row => row.outcome === 'pending'),
-    [rawRows],
-  )
-  useEffect(() => {
-    const key = pendingRow?.key ?? ''
-    if (key && key !== lastPendingKeyRef.current) {
-      lastPendingKeyRef.current = key
-      cardSinceRef.current = Date.now()
+  const pendingRow = useMemo(() => {
+    for (let i = rawRows.length - 1; i >= 0; i--) {
+      const row = rawRows[i]
+      if (row.outcome === 'pending' && (!platform || row.platform === platform)) return row
     }
-  }, [pendingRow?.key])
+    return undefined
+  }, [rawRows, platform])
+  useEffect(() => {
+    const key = pendingRow ? screeningKey(pendingRow) : ''
+    if (key !== lastPendingKeyRef.current) {
+      lastPendingKeyRef.current = key
+      if (key) cardSinceRef.current = Date.now()
+    }
+  }, [pendingRow?.key, pendingRow?.platform])
   const passedRows = useMemo(
     () => settledList.filter(row => isQualified(row.outcome)),
     [settledList],
@@ -379,7 +493,7 @@ export function SourcingStageOverlay({
   const greetedKeys = useMemo(() => {
     const set = new Set<string>()
     for (const g of run?.greetings ?? []) {
-      if (hasGreeted(g) && g.key) set.add(g.key)
+      if (hasGreeted(g) && g.key) set.add(`${g.platform}:${g.key}`)
     }
     return set
   }, [run?.greetings])
@@ -411,6 +525,46 @@ export function SourcingStageOverlay({
     ? Math.min(targetCount, passedRows.length)
     : Math.round((Math.min(targetCount, passedRows.length) / targetCount) * slotPips)
 
+  const verdict = activeCard?.row.platform === platform ? activeCard : undefined
+  const cardRow = verdict?.row ?? pendingRow
+  const cardStars = cardRow?.score == null ? undefined : scoreToStars(cardRow.score)
+  const cardIsVerdict = !!verdict
+  const cardIsPass = verdict ? isQualified(verdict.row.outcome) : false
+  const cardIsExit = verdict?.phase === 'exit'
+  const haloScanning = isRunning && !cardIsVerdict
+  const cardElapsedSec = Math.max(0, Math.floor((nowTick - cardSinceRef.current) / 1000))
+  const liveStep = liveStepMessage(run, cardRow?.name, phaseText || '正在读取简历并评估匹配度…')
+
+  const platformSummary = (run?.channels.map(c => PLATFORMS[c.platform].label)
+    ?? launch?.platforms.map(p => PLATFORMS[p].label)
+    ?? []).join(' / ')
+
+  const screeningMessage = /进行列表初筛|^候选人\[/
+  const initialScreening = channelIndex === 0 && (run?.scanned || run?.evaluatedCount || totalPassedCount
+    || run?.events?.some(event => screeningMessage.test(event.message)))
+  const screeningStarted = channel?.screeningStarted || channel?.candidateCount || initialScreening
+    || rawRows.some(row => row.platform === platform) || settledList.some(row => row.platform === platform)
+    || run?.phase === 'evaluating' || run?.phase === 'greeting' || screeningMessage.test(run?.detail ?? '')
+  const preparing = isRunning && !screeningStarted
+  const latestEvent = run?.events?.at(-1)
+  useEffect(() => {
+    const el = feed.current
+    if (el && el.dataset.reading !== 'true') el.scrollTop = el.scrollHeight
+  }, [preparing, minimized, currentRunId, channelIndex, run?.events?.length, latestEvent?.at, latestEvent?.message, run?.detail])
+
+  const statusText = isFailed ? '启动失败'
+    : preparing && !stopping && run?.status !== 'stopping' ? '寻聘准备中'
+    : isRunning ? (stopping || run?.status === 'stopping' ? '正在停止' : 'AI 正在寻聘')
+    : conclusion?.label ?? '本轮已完成'
+
+  const hasAssessmentTimeout = rawRows.some(r => r.outcome === 'assessment_timeout')
+  const isSlowEvaluating = isRunning && !preparing && !cardIsVerdict && !!cardRow && cardElapsedSec >= SLOW_EVAL_THRESHOLD_SEC
+  useEffect(() => {
+    if (!slowModelHint || slowHintShown || slowHintDismissed) return
+    if (isSlowEvaluating || (isRunning && hasAssessmentTimeout)) setSlowHintShown(true)
+  }, [slowModelHint, slowHintShown, slowHintDismissed, isSlowEvaluating, isRunning, hasAssessmentTimeout])
+  const showSlowHint = slowModelHint && slowHintShown && !slowHintDismissed
+
   // Minimized floating capsule so user can freely work underneath
   if (minimized) {
     return (
@@ -430,23 +584,6 @@ export function SourcingStageOverlay({
     )
   }
 
-  const cardRow = activeCard?.row ?? pendingRow
-  const cardStars = cardRow?.score == null ? undefined : scoreToStars(cardRow.score)
-  const cardIsVerdict = !!activeCard
-  const cardIsPass = activeCard ? isQualified(activeCard.row.outcome) : false
-  const cardIsExit = activeCard?.phase === 'exit'
-  const haloScanning = isRunning && !cardIsVerdict
-  const cardElapsedSec = Math.max(0, Math.floor((nowTick - cardSinceRef.current) / 1000))
-  const liveStep = liveStepMessage(run, cardRow?.name, phaseText || '正在读取简历并评估匹配度…')
-
-  const platformSummary = (run?.channels.map(c => PLATFORMS[c.platform].label)
-    ?? launch?.platforms.map(p => PLATFORMS[p].label)
-    ?? []).join(' / ')
-
-  const statusText = isFailed ? '启动失败'
-    : isRunning ? (stopping || run?.status === 'stopping' ? '正在停止' : 'AI 正在寻聘')
-    : conclusion?.label ?? '本轮已完成'
-
   return (
     <div
       ref={overlayRef}
@@ -457,31 +594,32 @@ export function SourcingStageOverlay({
     >
       <div className="air-stage-aurora" aria-hidden="true" />
       <div className="air-stage-grid" aria-hidden="true" />
-      <canvas ref={canvasRef} className="air-stage-fx" aria-hidden="true" />
+      {!preparing && <canvas key={platform} ref={canvasRef} className="air-stage-fx" aria-hidden="true" />}
 
       {/* 1. Top Command Bar */}
-      <header className="air-stage-header">
+      <header className={preparing ? 'air-stage-header is-preparing' : 'air-stage-header'}>
         <div className="air-stage-brand">
           <span className={`air-stage-status-pill${isRunning ? ' is-running' : isFailed ? ' is-error' : ' is-done'}`}>
             <span className="air-stage-status-dot" aria-hidden="true" />
             <span>{statusText}</span>
           </span>
           <span className="air-stage-job-meta">
-            <b>{jobName}</b>
-            {platformSummary && <> · {platformSummary}</>}
+            {!preparing && <><b>{jobName}</b>{platformSummary && <> · {platformSummary}</>}</>}
             {isRunning && <span className="air-stage-clock">{elapsedText}</span>}
           </span>
         </div>
 
-        <div className="air-stage-slots" aria-label={`目标达标进度 ${Math.min(totalPassedCount, targetCount)} / ${targetCount}`}>
-          <span className="air-stage-slots-label">目标</span>
-          <span className="air-stage-pips" aria-hidden="true">
-            {Array.from({ length: slotPips }, (_, i) => (
-              <span key={i} className={`air-stage-pip${i < filledPips ? ' is-lit' : ''}`} />
-            ))}
-          </span>
-          <strong className="air-stage-slots-val">{passedRows.length}/{targetCount}</strong>
-        </div>
+        {!preparing && (
+          <div className="air-stage-slots" aria-label={`目标达标进度 ${Math.min(totalPassedCount, targetCount)} / ${targetCount}`}>
+            <span className="air-stage-slots-label">目标</span>
+            <span className="air-stage-pips" aria-hidden="true">
+              {Array.from({ length: slotPips }, (_, i) => (
+                <span key={i} className={`air-stage-pip${i < filledPips ? ' is-lit' : ''}`} />
+              ))}
+            </span>
+            <strong className="air-stage-slots-val">{passedRows.length}/{targetCount}</strong>
+          </div>
+        )}
 
         <div className="air-stage-actions">
           {isRunning && (
@@ -493,7 +631,7 @@ export function SourcingStageOverlay({
           {isRunning && onStop ? (
             <button type="button" className="air-stage-btn is-danger" disabled={stopping} onClick={onStop}>
               <StopIcon aria-hidden="true" />
-              {stopping ? '停止中…' : '停止'}
+              {stopping ? '停止中…' : '停止寻聘'}
             </button>
           ) : (
             <button type="button" className="air-stage-btn" aria-label="关闭寻聘舞台" onClick={onClose}>
@@ -505,7 +643,7 @@ export function SourcingStageOverlay({
       </header>
 
       {/* 2A. Active Theater OR Launch Error */}
-      {!showFinale ? (
+      {preparing ? preparationView(run, launch, jobName, targetCount, stopping || run?.status === 'stopping', channelIndex, feed, dimensions) : !showFinale ? (
         <main className="air-stage-main">
           <div className="air-stage-center">
             <div className="air-stage-eyebrow">
@@ -513,9 +651,7 @@ export function SourcingStageOverlay({
                 <span className="is-error">未能启动本轮寻聘</span>
               ) : cardIsVerdict ? (
                 <span className={cardIsPass ? 'is-pass' : 'is-reject'}>
-                  {hovered && !cardIsExit
-                    ? '已暂停 · 移开鼠标继续'
-                    : cardIsPass ? '已达标 · 移入右侧名单' : '已淘汰 · 移入左侧名单'}
+                  {cardIsPass ? '已达标 · 移入右侧名单' : '已淘汰 · 移入左侧名单'}
                 </span>
               ) : (
                 <span>
@@ -534,15 +670,6 @@ export function SourcingStageOverlay({
               <div
                 ref={heroCardRef}
                 key={`slot-${slotSeq}`}
-                onMouseEnter={() => { hoveredRef.current = true; setHovered(true) }}
-                onMouseLeave={() => {
-                  hoveredRef.current = false
-                  setHovered(false)
-                  if (exitPendingRef.current) {
-                    const fn = exitPendingRef.current
-                    timersRef.current.push(setTimeout(fn, 220))
-                  }
-                }}
                 className={[
                   'air-stage-hero',
                   !isFailed && 'is-enter',
@@ -608,15 +735,31 @@ export function SourcingStageOverlay({
                   )}
                 </div>
 
-                <p className="air-stage-verdict-text">
-                  {isFailed
-                    ? (launch?.error || '启动请求未成功，请返回检查后重试。')
-                    : cardIsVerdict && cardRow
-                      ? stageReason(cardRow, minStars)
-                      : cardRow
-                        ? liveStep
-                        : 'AI 正在按岗位要求扫描候选人，每位达标与淘汰结果都会实时分流到下方两侧。'}
-                </p>
+                {!isFailed && !cardIsVerdict && cardRow?.liveEval?.latest ? (
+                  <div className="air-stage-verdict-text is-live" aria-live="polite">
+                    <div key={`${cardRow.key}:${cardRow.liveEval.seq}`} className="air-stage-live-item">
+                      <div className="air-stage-live-head">
+                        <span className={`air-stage-live-mark is-${cardRow.liveEval.latest.state}`} aria-hidden="true">
+                          {cardRow.liveEval.latest.state === 'match' ? '✓'
+                            : cardRow.liveEval.latest.state === 'partial' ? '◐'
+                            : cardRow.liveEval.latest.state === 'mismatch' ? '✕' : '–'}
+                        </span>
+                        <span className="air-stage-live-label">{cardRow.liveEval.latest.label}</span>
+                      </div>
+                      <div className="air-stage-live-reason">{cardRow.liveEval.latest.reason}</div>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="air-stage-verdict-text">
+                    {isFailed
+                      ? (launch?.error || '启动请求未成功，请返回检查后重试。')
+                      : cardIsVerdict && cardRow
+                        ? stageReason(cardRow, minStars)
+                        : cardRow
+                          ? liveStep
+                          : 'AI 正在按岗位要求扫描候选人，每位达标与淘汰结果都会实时分流到下方两侧。'}
+                  </p>
+                )}
 
                 <div className="air-stage-hairline" aria-hidden="true">
                   <span className={haloScanning ? 'is-indeterminate' : cardIsPass ? 'is-pass' : 'is-reject'} />
@@ -654,14 +797,14 @@ export function SourcingStageOverlay({
               </header>
               <div className="air-stage-dock-list">
                 {eliminatedRows.length ? eliminatedRows.map(row => {
-                  const open = expandedKey === row.key
+                  const open = expandedKey === screeningKey(row)
                   return (
                     <button
-                      key={row.key}
+                      key={screeningKey(row)}
                       type="button"
                       className={`air-stage-chip is-reject${open ? ' is-open' : ''}`}
                       aria-expanded={open}
-                      onClick={() => setExpandedKey(prev => prev === row.key ? '' : row.key)}
+                      onClick={() => setExpandedKey(prev => prev === screeningKey(row) ? '' : screeningKey(row))}
                     >
                       <div className="air-stage-chip-main">
                         <strong>{row.name || '未命名候选人'}</strong>
@@ -685,19 +828,19 @@ export function SourcingStageOverlay({
               </header>
               <div className="air-stage-dock-list">
                 {passedRows.length ? passedRows.map(row => {
-                  const open = expandedKey === row.key
+                  const open = expandedKey === screeningKey(row)
                   return (
                     <button
-                      key={row.key}
+                      key={screeningKey(row)}
                       type="button"
                       className={`air-stage-chip is-pass${open ? ' is-open' : ''}`}
                       aria-expanded={open}
-                      onClick={() => setExpandedKey(prev => prev === row.key ? '' : row.key)}
+                      onClick={() => setExpandedKey(prev => prev === screeningKey(row) ? '' : screeningKey(row))}
                     >
                       <div className="air-stage-chip-main">
                         <strong>
                           {row.name || '达标候选人'}
-                          {greetedKeys.has(row.key) && <span className="air-stage-chip-greet">已打招呼</span>}
+                          {greetedKeys.has(screeningKey(row)) && <span className="air-stage-chip-greet">已打招呼</span>}
                         </strong>
                         <small title={stageReason(row, minStars)}>{stageReason(row, minStars)}</small>
                       </div>
@@ -723,18 +866,19 @@ export function SourcingStageOverlay({
             <h2>
               {passedRows.length > 0
                 ? `成功筛选出 ${passedRows.length} 位达标人选`
+                : conclusion?.attention ? (run?.scanned === 0 ? '本轮尚未开始初筛' : '本轮寻聘未完成')
                 : '本轮暂无达标人选'}
             </h2>
             <p className="air-stage-finale-sub">
               {conclusion?.attention
-                ? `${conclusion.reason} · 已保留 ${passedRows.length} 位达标、${eliminatedRows.length} 位淘汰记录`
+                ? settledList.length ? `${conclusion.reason} · 已保留 ${passedRows.length} 位达标、${eliminatedRows.length} 位淘汰记录` : conclusion.reason
                 : `共筛选 ${settledList.length} 人 · 淘汰 ${eliminatedRows.length} 人 · 达标 ${passedRows.length} 人`}
             </p>
 
             {passedRows.length > 0 && (
               <div className="air-stage-winners">
                 {passedRows.slice(0, 6).map(row => (
-                  <div key={row.key} className="air-stage-winner-card">
+                  <div key={screeningKey(row)} className="air-stage-winner-card">
                     <span className="air-stage-winner-avatar">{avatarChar(row.name)}</span>
                     <strong>{row.name || '候选人'}</strong>
                     <small>{row.score != null ? `${scoreToStars(row.score).toFixed(1)}★` : '已达标'}</small>
@@ -746,15 +890,36 @@ export function SourcingStageOverlay({
             <div className="air-stage-finale-actions">
               <button type="button" className="air-button air-button-primary" onClick={onClose}>
                 <PlayIcon aria-hidden="true" />
-                进入人才列表
+                {conclusion?.attention && !settledList.length ? '返回寻聘' : '进入人才列表'}
               </button>
-              <button type="button" className="air-button air-button-outline" onClick={() => { onClose(); onOpenScreening() }}>
-                <ReaderIcon aria-hidden="true" />
-                查看筛选流水
-              </button>
+              {(!conclusion?.attention || !!settledList.length || !!run?.scanned) && (
+                <button type="button" className="air-button air-button-outline" onClick={() => { onClose(); onOpenScreening() }}>
+                  <ReaderIcon aria-hidden="true" />
+                  查看筛选流水
+                </button>
+              )}
             </div>
           </div>
         </main>
+      )}
+
+      {showSlowHint && (
+        <aside className="air-stage-slow-banner" role="status" aria-live="polite">
+          <InfoCircledIcon className="air-stage-slow-icon" aria-hidden="true" />
+          <span className="air-stage-slow-text">
+            当前模型{slowModelName ? `（${slowModelName}）` : ''}暂不支持快速模式，评估耗时可能较长。如需提升评估速度，可前往「寻聘设置」切换快速模型。
+          </span>
+          <div className="air-stage-slow-actions">
+            {onStopAndOpenSettings && (
+              <button type="button" className="air-stage-slow-action" disabled={stopping} onClick={onStopAndOpenSettings}>
+                {isRunning ? '停止并去设置' : '去设置'}
+              </button>
+            )}
+            <button type="button" className="air-stage-slow-close" aria-label="关闭提示" onClick={() => setSlowHintDismissed(true)}>
+              <Cross2Icon aria-hidden="true" />
+            </button>
+          </div>
+        </aside>
       )}
     </div>
   )

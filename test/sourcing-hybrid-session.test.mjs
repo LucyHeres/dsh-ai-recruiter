@@ -24,7 +24,7 @@ async function runFixture(options = {}) {
   const sourceMode = options.sourceMode ?? 'search'
   const entryUrl = 'https://lpt.liepin.com/' + (sourceMode === 'recommend' ? 'recommend' : 'search')
   const criteria = [{ id: 'java', label: 'Java开发', quote: 'Java开发', weight: 100, must: true }]
-  let revision = 0, detail = false, released = false, fallbackCalls = 0, batches = 0, greetingClicks = 0, scrollY = options.scrollY ?? 0
+  let revision = 0, detail = !!options.startOnResume, released = false, fallbackCalls = 0, batches = 0, greetingClicks = 0, scrollY = options.scrollY ?? 0
   let resultSnapshots = 0, listFailureRaised = false, positionOpen = !!options.positionOpen, draftSelected = !!options.draftSelected, positionApplied = !options.unselectedPosition
   const diagnostics = []
   const clicks = [], native = [], selected = new Set(options.selectedDegrees ?? [])
@@ -62,11 +62,18 @@ async function runFixture(options = {}) {
   const call = async (name, args) => {
     native.push(name)
     if (name === 'browser_finish') { released = true; return {} }
+    if (name === 'browser_history') {
+      assert.equal(args.action, 'reload')
+      assert.equal(args.tabId, 1)
+      detail = false
+      documentEpoch++
+      return { tabId: 1, url: entryUrl }
+    }
     if (name === 'browser_list_tabs') return { tabs: [{ tabId: 1, url: entryUrl }] }
     if (name === 'browser_snapshot') {
       lastFormat = args.format
       if (closingReads && --closingReads === 0) detail = false
-      if (options.recoverFromList && revision > 0 && !detail && !listFailureRaised && args.format === 'dom' && args.viewportOnly === true) {
+      if (options.recoverFromList && revision > (options.reload ? 1 : 0) && !detail && !listFailureRaised && args.format === 'dom' && args.viewportOnly === true) {
         listFailureRaised = true
         throw Error('SOURCING_HANDOFF: list_no_progress')
       }
@@ -115,9 +122,11 @@ async function runFixture(options = {}) {
         greetingClicks++
         assert.equal(options.autoGreet, true, 'read-only run must not greet')
         assert.equal(args.policy.riskLevel, 'business_write')
+        if (options.greetingChallenge) return { dispatched: true, snapshot: { ...page(), dialogs: [{ text: '操作频繁，请稍后再试' }] } }
         if (options.greetingError) throw Error(options.greetingError)
       }
       if (args.ref === 'name' || args.ref === 'name2') {
+        if (options.challenge) return { dispatched: true, snapshot: { ...page(), text: '账号行为异常 请点击下方图形验证码进行安全验证 点击验证' } }
         if (options.openError) throw Error(options.openError)
         if (options.openFailsOnce && !options._openFailed) { options._openFailed = true; throw Error('ELEMENT_NOT_IN_VIEWPORT') }
         detail = true; activeName = args.ref === 'name' ? candidateName : '李明'; documentEpoch++
@@ -131,6 +140,7 @@ async function runFixture(options = {}) {
   }
   const agent = async opts => {
     if (opts.tools[0]?.name !== 'sourcing_submit_assessments') {
+      if (options.reload) return { status: 'budget', message: 'BROWSER_AGENT_NO_PROGRESS_BUDGET', turns: 1, modelMs: 0, toolMs: 0 }
       const collect = opts.tools.find(tool => tool.name === 'sourcing_collect')
       try {
         await collect.execute({}, opts.signal)
@@ -198,7 +208,8 @@ async function runFixture(options = {}) {
         : { assessments: [{ criterionId: 'java', state: options.lowScore ? 'unknown' : 'match', evidenceId: options.lowScore ? null : 0, reason: '原文明确列出Java开发' }] }) })) }, opts.signal)
     return { status: 'completed', message: 'done', turns: 1, modelMs: 10, toolMs: 1 }
   }
-  const executor = new SourcingAgent(store, call, async () => {}, async () => infos, () => agent, async () => ({
+  const executor = new SourcingAgent(store, call, async () => {}, async () => options.reload
+    ? [...infos, info('browser_history', false, { tabId: properties.tabId, action: { enum: ['reload'] } })] : infos, () => agent, async () => ({
     id: 'job', name: jobName, city: '武汉', department: '研发', description: 'Java开发，学历要求：本科', platforms: ['liepin'], fetchedAt: new Date().toISOString(), searchFields: { education: '本科' },
   }), { write: (_level, event, fields) => diagnostics.push({event,...fields}), updateContext: () => {} },
     options.recommendTabs ? { loadPlatformJobs: async () => [{ id: '83698185', name: jobName }] } : {})
@@ -509,4 +520,46 @@ test('unknown resume close dispatch is never waited out, clicked twice or recove
   assert.equal(f.job.candidates.length, 1)
   assert.equal(f.fallbackCalls, 0)
   assert.deepEqual(f.clicks, ['name', 'close'])
+})
+
+test('a full-page challenge on detail click pauses before assessment, close, greeting or AI recovery', async () => {
+  const f = await runFixture({ challenge: true, autoGreet: true })
+  assert.equal(f.job.status, 'stopped', f.job.detail)
+  assert.match(f.job.detail, /猎聘触发风控保护.*已自动暂停/)
+  assert.equal(f.clicks.at(-1), 'name')
+  assert.equal(f.job.candidates.length, 0)
+  assert.equal(f.fallbackCalls, 0)
+  assert.equal(f.released, true)
+})
+
+test('challenge in a greeting receipt preserves saved results and the uncertain send without retrying', async () => {
+  const f = await runFixture({ greetingChallenge: true, autoGreet: true, detailGreeting: true })
+  assert.equal(f.job.status, 'unknown', f.job.detail)
+  assert.match(f.job.detail, /已自动暂停/)
+  assert.equal(f.job.candidates.length, 1)
+  assert.equal(f.job.greetings[0].stage, 'unknown')
+  assert.equal(f.greetingClicks, 1)
+  assert.equal(f.clicks.at(-1), 'greet')
+  assert.equal(f.fallbackCalls, 0)
+})
+
+test('Liepin startup clears a previous resume without handing navigation to the model', async () => {
+  const f = await runFixture({ sourceMode: 'recommend', recommendTabs: true, startOnResume: true, reload: true, renewDocument: true })
+  assert.equal(f.job.status, 'completed', f.job.detail)
+  assert.equal(f.fallbackCalls, 0)
+  assert.equal(f.job.scanned, 1)
+  assert.equal(f.native.filter(n => n === 'browser_history').length, 1)
+  assert.deepEqual(f.clicks, ['name'])
+})
+
+test('Liepin reloads at startup and once for recovery, then revalidates the original search or recommendation before greeting', async () => {
+  for (const sourceMode of ['recommend', 'search']) {
+    const f = await runFixture({ sourceMode, recommendTabs: sourceMode === 'recommend', recoverFromList: true, reload: true, autoGreet: true })
+    assert.equal(f.job.status, 'completed', f.job.detail)
+    assert.equal(f.native.filter(n => n === 'browser_history').length, 2)
+    assert.equal(f.greetingClicks, 1)
+    assert.equal(f.job.scanned, 1)
+    assert.ok(f.job.events.some(e => e.message.includes(sourceMode === 'recommend' ? '猎聘推荐页暂时' : '猎聘搜索页暂时')))
+    assert.ok(f.released)
+  }
 })

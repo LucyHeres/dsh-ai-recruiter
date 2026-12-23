@@ -32,3 +32,34 @@ test('AI and preset share a guard against open-menu toggles and unchanged reopen
   await route.dispatch(call('job'), page(true), async () => { clicks++ })
   assert.equal(clicks, 2)
 })
+
+test('disambiguates duplicate job names by city and salary hints without guessing', () => {
+  const duplicatePage = (options) => ({
+    tabId: 1, snapshotId: 's-dup', frameId: 3, frameInteraction: 'same-origin',
+    url: 'https://www.zhipin.com/web/chat/recommend',
+    frameUrl: 'https://www.zhipin.com/web/frame/recommend/?jobid=other',
+    items: [
+      { ref: 'root', role: 'div', name: '渠道经理 _ 广州 10-15K', bounds: { x: 840, y: 12, width: 230, height: 36 } },
+      { ref: 'title', role: 'div', name: '渠道经理 _ 广州 10-15K', parentRef: 'root', bounds: { x: 841, y: 13, width: 228, height: 34 } },
+      { ref: 'list', role: 'ul', parentRef: 'root', name: options.map(o => o.name).join(' ') },
+      ...options.map(option => ({ ...option, role: 'li', parentRef: 'list' })),
+    ],
+  })
+
+  const cityPage = duplicatePage([
+    { ref: 'sz', name: '销售经理 _ 深圳 11-16K' },
+    { ref: 'bj', name: '销售经理 _ 北京 11-16K' },
+  ])
+  assert.deepEqual(bossPositionChoices(cityPage, ['销售经理']).map(x => x.ref), ['sz', 'bj'])
+  assert.deepEqual(bossPositionChoices(cityPage, ['销售经理'], { city: '广东省/深圳市' }).map(x => x.ref), ['sz'])
+  assert.deepEqual(bossPositionChoices(cityPage, ['销售经理'], { city: '北京市/朝阳区' }).map(x => x.ref), ['bj'])
+  assert.deepEqual(bossPositionChoices(cityPage, ['销售经理'], { city: '上海市' }).map(x => x.ref), ['sz', 'bj'])
+
+  const sameCityPage = duplicatePage([
+    { ref: 'sz-low', name: '销售经理 _ 深圳 11-16K' },
+    { ref: 'sz-high', name: '销售经理 _ 深圳 20-30K' },
+  ])
+  assert.deepEqual(bossPositionChoices(sameCityPage, ['销售经理'], { city: '深圳' }).map(x => x.ref), ['sz-low', 'sz-high'])
+  assert.deepEqual(bossPositionChoices(sameCityPage, ['销售经理'], { city: '深圳', salary: '11K-16K' }).map(x => x.ref), ['sz-low'])
+  assert.deepEqual(bossPositionChoices(sameCityPage, ['销售经理'], { city: '深圳', salary: '20000-30000' }).map(x => x.ref), ['sz-high'])
+})

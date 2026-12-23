@@ -15,6 +15,7 @@ export interface SourcingSettings {
   minimumScore: number
   autoGreet: boolean
   deepThinking?: boolean
+  fastModel?: FastModel | null
 }
 
 export const defaultSourcingSettings = (): SourcingSettings => ({
@@ -33,4 +34,22 @@ export function withSourcingJobDescription(position: SourcingPosition, text?: st
   ].filter(([, value]) => value).map(([label, value]) => `${label}：${value}`)
   return { ...position, jobDescription: { text, html: '' },
     description: [text, ...requirements].filter(Boolean).join('\n'), descriptionHtml: '' }
+}
+
+export type FastModel = { provider: string; model: string }
+export type FastModelChoice = FastModel & {
+  providerName: string; name: string; effort: 'off' | 'none'
+  recommended?: boolean
+  sample?: { attempts: number; accepted: number; medianMs: number }
+}
+export type ModelCatalogEntry = FastModel & {
+  providerName: string; name: string; supportsFast: boolean
+  effort?: string
+  recommended?: boolean
+}
+export type FastModelCatalog = {
+  choices: FastModelChoice[]
+  allModels?: ModelCatalogEntry[]
+  partial: boolean
+  current?: { model: string; provider: string; effort?: string }
 }

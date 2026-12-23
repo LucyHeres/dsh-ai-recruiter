@@ -48,6 +48,19 @@ export class SourcingGreeting {
     ;(this.job.greetings ??= []).push(row); this.awaiting = candidate.key
     this.detailIdentity = page ? bindResumeDetail(page, candidate, foregroundSource) : undefined
   }
+  async skipUnsent(candidateKey: string, reason: string) {
+    if (this.awaiting !== candidateKey || this.authorized) return false
+    const row = this.job.greetings?.find(r => r.platform === this.platform && r.candidateKey === candidateKey)
+    if (!row || row.stage !== 'sending' || row.attemptedAt || row.clickedAt) return false
+    row.stage = 'skipped'
+    row.detail = reason + '，未发送，请人工核对'
+    row.updatedAt = new Date().toISOString()
+    this.awaiting = undefined
+    this.detailIdentity = undefined
+    await this.save()
+    await this.progress('reading', `候选人[${row.name}]已保留，${row.detail}`)
+    return true
+  }
   async execute(input: z.infer<typeof sourcingGreetingSpec>, signal: AbortSignal) {
     const candidate = this.job.candidates.find(row => row.key === input.candidateKey && row.platform === this.platform)
     if (!this.job.autoGreet || !candidate || candidate.score < sourcingMinimumScore(this.job) || this.awaiting !== candidate.key) throw new Error(`SOURCING_GREETING_NOT_AUTHORIZED: 仅允许当前已保存且达到本轮${sourcingMinimumScore(this.job)}分门槛的人选`)

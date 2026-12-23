@@ -68,7 +68,7 @@ const done = { status: 'completed', message: 'done', turns: 1, modelMs: 1, toolM
 const toolInfo = (name, readOnly, properties) => ({ name, inputSchema: { type: 'object', properties, additionalProperties: false },
   annotations: { readOnlyHint: readOnly }, _meta: { browserAgent: { available: true } } })
 const properties = { tabId: { type: 'integer' }, snapshotId: { type: 'string' }, ref: { type: 'string' } }
-const infos = [toolInfo('browser_list_tabs', true, {}), toolInfo('browser_snapshot', true, { tabId: properties.tabId, format: { type: 'string' } }),
+const infos = [toolInfo('browser_list_tabs', true, {}), toolInfo('browser_snapshot', true, { tabId: properties.tabId, format: { type: 'string' }, within: { type: 'object' }, includeText: { type: 'boolean' }, viewportOnly: { type: 'boolean' } }),
   toolInfo('browser_click', false, properties), toolInfo('browser_type', false, { ...properties, text: { type: 'string' }, clear: { type: 'boolean' } })]
 
 async function sessionFixture(action, options = {}) {
@@ -91,7 +91,15 @@ async function sessionFixture(action, options = {}) {
   const call = async (name, args) => {
     if (name === 'browser_finish') return {}
     if (name === 'browser_list_tabs') return { tabs: [{ tabId: 1, url: selection.url }] }
-    if (name === 'browser_snapshot') { revision++; return page() }
+    if (name === 'browser_snapshot') {
+      if (args.within) {
+        assert.deepEqual(args.within, { snapshotId: page().snapshotId, ref: 'dialog' })
+        revision++
+        const text = options.body
+        return { ...page(), text, scope: { ref: 'dialog', textLength: text.length, ...options.scope } }
+      }
+      revision++; return page()
+    }
     if (name === 'browser_type') keyword = args.text
     else if (name === 'browser_click') {
       clicks.push(args.ref)
@@ -295,4 +303,28 @@ test('Liepin waits for asynchronous detail content and reads beyond viewport-onl
   assert.equal(reads, 3)
   assert.equal(locator.identityRef, 'dialog')
   assert.deepEqual(sourcingResumeParts(current, candidateName, locator.identityRef, locator.resumeRefs), [current.dialogs[0].text])
+})
+
+test('a capped Liepin dialog uses the scoped body including the final evidence in assessment and storage', async () => {
+  const body = fullText + '项目开发。'.repeat(1600) + '末尾经历'
+  const f = await sessionFixture(async t => {
+    await t.open()
+    await t.execute('sourcing_read_resume', t.locator())
+    await t.execute('sourcing_record_candidate', { ...t.locator(), scope: 'online' })
+  }, { text: body.slice(0, 4000), body })
+  assert.equal(f.assessments.at(-1).text, body)
+  assert.equal(f.job.candidates[0].resumeText, body)
+})
+
+test('wrong scope, changed content, transport truncation and scoped size limit never reach detail assessment', async () => {
+  const text = fullText.padEnd(4000, '文')
+  for (const options of [{ scope: { ref: 'other' } }, { body: '另一份简历' }, { scope: { textLength: 6000 } }, { body: text.padEnd(30000, '文') }]) {
+    await sessionFixture(async t => {
+      await t.open()
+      await assert.rejects(t.execute('sourcing_record_candidate', { ...t.locator(), scope: 'online' }), /RESUME_TEXT_INCOMPLETE/)
+      assert.equal(t.assessments.length, 1)
+      assert.equal(t.job.candidates.length, 0)
+      await t.execute('sourcing_skip_candidate', { reason: '简历未完整读取' })
+    }, { text, body: text + '结尾', ...options })
+  }
 })

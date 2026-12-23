@@ -1,3 +1,4 @@
+import { platformDefinition } from '../platforms/catalog.js'
 import { randomInt } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { PLATFORMS, type Platform } from '../../shared/workbench.js'
@@ -45,23 +46,6 @@ export const isSourcingSafetyLimit = (error: unknown) =>
 
 export function defaultSourcingSafetyPolicy(platform: Platform, quota: number): SourcingSafetyPolicy {
   const safeQuota = Math.max(1, quota)
-  if (platform === 'liepin') {
-    return {
-      openResumeIntervalMs: [4500, 8500],
-      openResumeBatchSize: [6, 9],
-      openResumeBatchPauseMs: [20000, 35000],
-      closeResumePauseMs: [1200, 2400],
-      advanceIntervalMs: [2000, 4200],
-      filterClickPauseMs: [600, 1400],
-      greetingIntervalMs: [10000, 20000],
-      greetingBatchSize: [5, 7],
-      greetingBatchPauseMs: [35000, 60000],
-      maxOpenedResumes: Math.min(300, Math.max(25, safeQuota * 3)),
-      maxAdvances: Math.min(150, Math.max(25, safeQuota)),
-      workCycleMs: [20 * 60_000, 40 * 60_000],
-      restCycleMs: [2 * 60_000, 10 * 60_000],
-    }
-  }
   return {
     openResumeIntervalMs: [2500, 5000],
     openResumeBatchSize: [8, 12],
@@ -76,6 +60,7 @@ export function defaultSourcingSafetyPolicy(platform: Platform, quota: number): 
     maxAdvances: Math.min(200, Math.max(35, Math.ceil(safeQuota * 1.5))),
     workCycleMs: [20 * 60_000, 40 * 60_000],
     restCycleMs: [2 * 60_000, 10 * 60_000],
+    ...platformDefinition(platform).sourcingSafetyPolicy?.(safeQuota),
   }
 }
 
@@ -99,6 +84,20 @@ export class SourcingPacer {
   private readonly clock: () => number
   private readonly sleepFn: (ms: number, signal: AbortSignal) => Promise<void>
   private readonly rand: (min: number, maxInclusive: number) => number
+  // Start only once a detail is available. Re-reading the same page must not reset the timer.
+  readonly minimumDetailMs = 10_000
+  private detailUntil?: number
+
+  beginDetail() {
+    this.detailUntil ??= this.clock() + this.minimumDetailMs
+  }
+
+  async waitForDetail(signal: AbortSignal, progress?: (message: string) => Promise<void>) {
+    if (this.detailUntil === undefined) return
+    await this.waitUntil(this.detailUntil, signal, progress, seconds => `简历详情至少停留 ${this.minimumDetailMs / 1000} 秒，还需等待 ${seconds} 秒`)
+    this.detailUntil = undefined
+  }
+
   private nextOpenAt = 0
   private nextAdvanceAt = 0
   private nextGreetAt = 0

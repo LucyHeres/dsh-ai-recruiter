@@ -7,11 +7,40 @@ import { StandardSearchEvidence } from '../types.js'
 const documentPath = '/web/frame/recommend'
 const candidateText = /\d{2}\s*岁|期望|优势|打招呼|工作经历|项目经历|最近关注/
 // 只拆分 BOSS 的「职位名 _ 城市 薪资」。斜杠、空格等可能属于职位名本身。
-function positionTitleName(value: unknown): string | undefined {
+function positionTitleParts(value: unknown): [string, string] | undefined {
   const title = normalized(value)
   if (title.length > 140 || candidateText.test(title)) return undefined
   const parts = title.split(' _ ')
-  return parts.length === 2 && parts[1] ? parts[0] : undefined
+  return parts.length === 2 && parts[0] && parts[1] ? [parts[0], parts[1]] : undefined
+}
+function positionTitleName(value: unknown): string | undefined {
+  return positionTitleParts(value)?.[0]
+}
+function shortBossCity(meta: string): string {
+  const token = normalized(meta).split(/\s+/)[0] ?? ''
+  return token.split(/[·•\-—–/／]/)[0]!.replace(/^.*?(?:省|自治区|自治州)/, '').replace(/市$/, '')
+}
+function targetCityKeys(city?: string): Set<string> {
+  const raw = normalized(city)
+  if (!raw) return new Set()
+  const keys = new Set<string>()
+  for (const part of raw.split(/[/／,，、；;\s·•\-—–]+/)) {
+    const cleaned = part.replace(/^.*?(?:省|自治区|自治州)/, '').trim()
+    if (!cleaned) continue
+    const beforeCity = /^([\u4e00-\u9fff]{2,}?)市/.exec(cleaned)?.[1]
+    const key = beforeCity ?? cleaned.replace(/市$/, '')
+    if (key && !/[省区县]$/.test(key)) keys.add(key)
+  }
+  return keys
+}
+function salaryRangeKey(value?: string): string | undefined {
+  const text = normalized(value)
+  if (!text) return undefined
+  const kMatch = /(\d+(?:\.\d+)?)\s*[kK千]?\s*[-~—–至到]\s*(\d+(?:\.\d+)?)\s*[kK千]/.exec(text)
+  if (kMatch) return `${Number(kMatch[1])}-${Number(kMatch[2])}k`
+  const yuanMatch = /(\d{4,6})\s*[-~—–至到]\s*(\d{4,6})/.exec(text)
+  if (yuanMatch) return `${Number(yuanMatch[1]) / 1000}-${Number(yuanMatch[2]) / 1000}k`
+  return undefined
 }
 /** 职位 tab/按钮走通用选中核验，不能当作推荐文档顶部的静态标题。 */
 const controlRoles = new Set(['tab', 'option', 'menuitem', 'menuitemradio', 'menuitemcheckbox', 'radio', 'checkbox', 'treeitem', 'switch', 'button', 'combobox', 'listbox', 'link', 'textbox', 'searchbox', 'slider', 'spinbutton'])
@@ -84,8 +113,35 @@ export function bossPositionMenu(page: any): { selector: any; options: any[] } |
   return { selector, options }
 }
 
-export function bossPositionChoices(page: any, names: readonly string[]): any[] {
-  return (bossPositionMenu(page)?.options ?? []).filter(item => names.filter(name => normalized(name) === positionTitleName(item.name)).length === 1)
+export interface BossPositionChoiceHints {
+  city?: string
+  salary?: string
+}
+
+export function bossPositionChoices(page: any, names: readonly string[], hints?: BossPositionChoiceHints): any[] {
+  const matches = (bossPositionMenu(page)?.options ?? []).filter(item =>
+    names.filter(name => normalized(name) === positionTitleName(item.name)).length === 1)
+  if (matches.length <= 1 || !hints) return matches
+  let narrowed = matches
+  const cities = targetCityKeys(hints.city)
+  if (cities.size) {
+    const byCity = narrowed.filter(item => {
+      const meta = positionTitleParts(item.name)?.[1]
+      const optionCity = meta ? shortBossCity(meta) : ''
+      return !!optionCity && cities.has(optionCity)
+    })
+    if (byCity.length === 1) return byCity
+    if (byCity.length > 1) narrowed = byCity
+  }
+  const targetSalary = salaryRangeKey(hints.salary)
+  if (targetSalary && narrowed.length > 1) {
+    const bySalary = narrowed.filter(item => {
+      const meta = positionTitleParts(item.name)?.[1]
+      return !!meta && salaryRangeKey(meta) === targetSalary
+    })
+    if (bySalary.length === 1) return bySalary
+  }
+  return matches
 }
 
 /** BOSS 推荐文档以 URL jobid 确定发送职位；页面标题用于核对没有跳错文档。

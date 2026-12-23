@@ -2,6 +2,7 @@ import type { ScreeningOutcome, ScreeningReview, ScreeningSummary, SourcingJob }
 import { sourcingCandidateQualified, sourcingMinimumScore } from '../shared/sourcing-score.js'
 import type { Store } from './store.js'
 import type { DeveloperLog } from './developer-log.js'
+import { getLiveEval } from './sourcing/live-eval.js'
 
 export const screeningPrefix = 'screening-'
 
@@ -17,11 +18,18 @@ function excerpts<T extends { state: string; quote: string; evidenceQuotes?: str
 export function screeningWriter(store: Store, job: SourcingJob) {
   const id = screeningPrefix + job.id
   let rows: ScreeningReview[] | undefined
-  return async (row: ScreeningReview) => {
+  const isAccepted = (platform: string, key: string) =>
+    job.candidates.some(person => person.platform === platform && person.key === key)
+  const write = async (row: ScreeningReview) => {
     try {
       rows ??= await store.find<ScreeningReview[]>(id) ?? []
-      const index = rows.findIndex(other => other.platform === row.platform && other.key === row.key)
-      const next = rows.slice()
+      // At most one active pending candidate per platform; prune orphaned pending rows left by reloads/retries.
+      const base = row.outcome === 'pending'
+        ? rows.filter(other => !(other.platform === row.platform && other.outcome === 'pending'
+          && other.key !== row.key && !isAccepted(other.platform, other.key)))
+        : rows.slice()
+      const index = base.findIndex(other => other.platform === row.platform && other.key === row.key)
+      const next = base.slice()
       next[index < 0 ? next.length : index] = { ...row, listAssessments: excerpts(row.listAssessments),
         filterAssessments: excerpts(row.filterAssessments), assessments: excerpts(row.assessments) }
       await store.put(id, next)
@@ -30,6 +38,19 @@ export function screeningWriter(store: Store, job: SourcingJob) {
       throw new Error('TASK_STORAGE_UNAVAILABLE: 无法保存本轮寻访明细，已停止')
     }
   }
+  write.clearPending = async (platform: ScreeningReview['platform'], key?: string) => {
+    try {
+      rows ??= await store.find<ScreeningReview[]>(id) ?? []
+      const next = rows.filter(other => !(other.platform === platform && other.outcome === 'pending'
+        && (key === undefined || other.key === key) && !isAccepted(other.platform, other.key)))
+      if (next.length === rows.length) return
+      await store.put(id, next)
+      rows = next
+    } catch {
+      throw new Error('TASK_STORAGE_UNAVAILABLE: 无法保存本轮寻访明细，已停止')
+    }
+  }
+  return write
 }
 
 // Old versions discarded all evidence for skipped people. Only use recorded decisions
@@ -108,6 +129,7 @@ export async function screeningReviews(store: Store, job: SourcingJob, logger?: 
   return [...byKey.values()].map((row): ScreeningSummary => {
     const { key, name, platform, outcome, score, coverage, historical, sourceTab } = row
     const reason = summarizeReason(row)
-    return { key, name, platform, outcome, score, coverage, historical, ...(sourceTab ? { sourceTab } : {}), ...(reason ? { reason } : {}) }
+    const liveEval = outcome === 'pending' ? getLiveEval(job.id, key) : undefined
+    return { key, name, platform, outcome, score, coverage, historical, ...(sourceTab ? { sourceTab } : {}), ...(reason ? { reason } : {}), ...(liveEval ? { liveEval } : {}) }
   })
 }

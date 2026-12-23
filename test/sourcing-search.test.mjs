@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { deriveSourcingSearchFilters, hasSourcingPositionSelector, verifySourcingSearchFilters, verifySourcingSearchPosition, verifySourcingExhaustion } from '../lib/lib/sourcing-search.js'
+import { matchesExperienceOption, sourcingExperienceRange, deriveSourcingSearchFilters, hasSourcingPositionSelector, verifySourcingSearchFilters, verifySourcingSearchPosition, verifySourcingExhaustion } from '../lib/lib/sourcing-search.js'
 import { readSourcingPosition } from '../lib/lib/sourcing-position.js'
 import { sourcingTotalTarget } from '../lib/shared/sourcing-score.js'
 const position = { id: 'job', name: 'Java开发', city: '湖北省/武汉市', description: 'Java开发，5年以上，大专及以上' }
@@ -36,11 +36,28 @@ test('unselected options, editable dropdown search text and background dialogs c
   ]) assert.throws(() => verifySourcingSearchFilters(page([item]), { education: '本科' }, [proof('education', 'a', '本科及以上')]), /UNVERIFIED|UNREADABLE/)
 })
 
+test('experience selection excludes adjacent buckets and preserves cross-bucket requirements', () => {
+  const options = ['不限', '应届', '1年以下', '1-3年', '3-5年', '5-10年', '10年以上']
+  const select = value => options.filter(label => matchesExperienceOption(sourcingExperienceRange(value), label))
+  assert.deepEqual(select('1-3年'), ['1-3年'])
+  assert.deepEqual(select('3～5年'), ['3-5年'])
+  assert.deepEqual(select('4~6年'), ['3-5年', '5-10年'])
+  assert.deepEqual(select('2–8年'), ['1-3年', '3-5年', '5-10年'])
+  assert.deepEqual(select('5年以上'), ['5-10年', '10年以上'])
+  assert.deepEqual(select('无经验'), ['应届', '1年以下'])
+})
+
 test('experience buckets must cover the requested interval and education includes higher degrees', () => {
   const current = page([selected('junior', '1-3年'), selected('middle', '3-5年'), selected('senior', '5-10年'), ...['本科', '硕士', '博士'].map(name => selected(name, name))])
   assert.throws(() => verifySourcingSearchFilters(page([selected('all', '经验不限')]), { experience: '3–5年' }, [proof('experience', 'all', '经验不限')]), /未覆盖/)
   assert.throws(() => verifySourcingSearchFilters(current, { experience: '3–5年' }, [proof('experience', 'junior', '1-3年')]), /未覆盖/)
-  assert.equal(verifySourcingSearchFilters(current, { experience: '3–5年' }, [proof('experience', 'middle', '3-5年'), proof('experience', 'senior', '5-10年')]).length, 1)
+  const both = [proof('experience', 'middle', '3-5年'), proof('experience', 'senior', '5-10年')]
+  assert.throws(() => verifySourcingSearchFilters(current, { experience: '3–5年' }, both), /未覆盖/)
+  assert.equal(verifySourcingSearchFilters(current, { experience: '4–6年' }, both).length, 1)
+  const summary = '工作经验：3-5年、5-10年'
+  const verifySummary = experience => verifySourcingSearchFilters(page([selected('summary', summary)]), { experience }, [proof('experience', 'summary', summary)])
+  assert.throws(() => verifySummary('3–5年'), /未覆盖/)
+  assert.equal(verifySummary('4–6年').length, 1)
   assert.throws(() => verifySourcingSearchFilters(current, { education: '本科' }, [proof('education', '本科', '本科')]), /未覆盖/)
   assert.equal(verifySourcingSearchFilters(current, { education: '本科' }, ['本科', '硕士', '博士'].map(name => proof('education', name, name))).length, 1)
 })

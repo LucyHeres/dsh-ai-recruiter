@@ -4,13 +4,20 @@ import type {
   DashboardHeatmapCell,
   DashboardJobOption,
   DashboardPositionRow,
+  DashboardPositionTokenSummary,
   DashboardRadarSeries,
   DashboardRange,
   DashboardRejectSlice,
   DashboardRoundBubble,
   DashboardScoreBucket,
+  DashboardTokenBucket,
+  DashboardTokenModelRow,
+  DashboardTokenModuleRow,
+  DashboardTokenUsage,
   SourcingDashboardData,
+  TokenCounters,
 } from '../shared/sourcing-dashboard.js'
+import { emptyCounters, type StoredTaskTokenUsage } from './token-usage.js'
 import type { ScreeningSummary, SourcingCandidate, SourcingJob } from '../shared/sourcing.js'
 import { PLATFORMS, PLATFORM_KEYS, type JobOption, type Platform, type WorkbenchJob } from '../shared/workbench.js'
 import { candidateResumeReceipt, type CandidateContact } from './candidate-contact.js'
@@ -175,11 +182,105 @@ function buildHeatmap(sourcingJobs: SourcingJob[], screenings: Map<string, Scree
   return { weeks, days, cells }
 }
 
+function addCounters(target: TokenCounters, source: TokenCounters) {
+  target.inputTokens += source.inputTokens
+  target.cacheReadTokens += source.cacheReadTokens
+  target.cacheWriteTokens += source.cacheWriteTokens
+  target.outputTokens += source.outputTokens
+  target.reasoningTokens += source.reasoningTokens
+  target.turns += source.turns
+  target.missingUsageTurns += source.missingUsageTurns
+}
+
+function billedInput(c: TokenCounters): number {
+  return c.inputTokens + c.cacheReadTokens + c.cacheWriteTokens
+}
+
+function totalTokensOf(c: TokenCounters): number {
+  return billedInput(c) + c.outputTokens
+}
+
+function buildTokenUsageSummary(
+  tasks: Pick<WorkbenchJob, 'id' | 'platform' | 'createdAt'>[],
+  tokenUsages: Map<string, StoredTaskTokenUsage>,
+): DashboardTokenUsage {
+  const totals = emptyCounters()
+  const byDayMap = new Map<string, DashboardTokenBucket>()
+  const byPlatformMap = new Map<string, DashboardTokenBucket>()
+  const byModelMap = new Map<string, TokenCounters>()
+  const byModuleMap = new Map<string, { totalTokens: number; turns: number; missingUsageTurns: number }>()
+
+  for (const task of tasks) {
+    const usage = tokenUsages.get(task.id)
+    if (!usage) continue
+    addCounters(totals, usage)
+
+    const ms = parseTime(task.createdAt) ?? parseTime(usage.updatedAt)
+    if (ms !== null) {
+      const fullDate = beijingDateKey(ms)
+      const shortDate = fullDate.slice(5)
+      const dayBucket = byDayMap.get(fullDate) ?? { key: fullDate, label: shortDate, ...emptyCounters() }
+      addCounters(dayBucket, usage)
+      byDayMap.set(fullDate, dayBucket)
+    }
+
+    const platformKey = PLATFORM_KEYS.includes(task.platform) ? task.platform : (PLATFORM_KEYS.includes(usage.platform as Platform) ? (usage.platform as Platform) : 'boss')
+    const platformBucket = byPlatformMap.get(platformKey) ?? { key: platformKey, label: PLATFORMS[platformKey].label, ...emptyCounters() }
+    addCounters(platformBucket, usage)
+    byPlatformMap.set(platformKey, platformBucket)
+
+    for (const [model, counters] of Object.entries(usage.byModel ?? {})) {
+      const target = byModelMap.get(model) ?? emptyCounters()
+      addCounters(target, counters)
+      byModelMap.set(model, target)
+    }
+
+    for (const [mod, stats] of Object.entries(usage.byModule ?? {})) {
+      const target = byModuleMap.get(mod) ?? { totalTokens: 0, turns: 0, missingUsageTurns: 0 }
+      target.totalTokens += stats.totalTokens
+      target.turns += stats.turns
+      target.missingUsageTurns += stats.missingUsageTurns
+      byModuleMap.set(mod, target)
+    }
+  }
+
+  const byDay = [...byDayMap.values()].sort((a, b) => a.key.localeCompare(b.key))
+  const byPlatform = [...byPlatformMap.values()].sort((a, b) => totalTokensOf(b) - totalTokensOf(a))
+  const byModel: DashboardTokenModelRow[] = [...byModelMap.entries()]
+    .map(([model, c]) => {
+      const bi = billedInput(c)
+      return {
+        model,
+        ...c,
+        billedInputTokens: bi,
+        totalTokens: bi + c.outputTokens,
+        cacheRate: ratioPct(c.cacheReadTokens, bi),
+      }
+    })
+    .sort((a, b) => b.totalTokens - a.totalTokens)
+  const byModule: DashboardTokenModuleRow[] = [...byModuleMap.entries()]
+    .map(([module, s]) => ({ module, ...s }))
+    .sort((a, b) => b.totalTokens - a.totalTokens)
+
+  const totalBilled = billedInput(totals)
+  return {
+    ...totals,
+    billedInputTokens: totalBilled,
+    totalTokens: totalBilled + totals.outputTokens,
+    cacheRate: ratioPct(totals.cacheReadTokens, totalBilled),
+    byDay,
+    byPlatform,
+    byModel,
+    byModule,
+  }
+}
+
 export function buildSourcingDashboard(input: {
   tasks: WorkbenchJob[]
   contacts?: CandidateContact[]
   resumes?: ReceivedResumeRecord[]
   screenings?: Map<string, ScreeningSummary[]>
+  tokenUsages?: Map<string, StoredTaskTokenUsage>
   jobOptions?: JobOption[]
   range?: DashboardRange
   jobId?: string
@@ -192,6 +293,7 @@ export function buildSourcingDashboard(input: {
   const contacts = input.contacts ?? []
   const resumes = input.resumes ?? []
   const screenings = input.screenings ?? new Map<string, ScreeningSummary[]>()
+  const tokenUsages = input.tokenUsages ?? new Map<string, StoredTaskTokenUsage>()
   const catalog = new Map((input.jobOptions ?? []).map(opt => [opt.id, opt]))
 
   const allActiveTasks = input.tasks.filter(task => !task.talentCleared)
@@ -235,6 +337,15 @@ export function buildSourcingDashboard(input: {
   const selectedTasks = effectiveJobId === 'all'
     ? rangeTasks
     : rangeTasks.filter(task => task.jobId === effectiveJobId)
+  // 简历同步和登录检测独立于寻聘轮次，计入用量，不增加寻聘次数。
+  const usageTasks: Pick<WorkbenchJob, 'id' | 'jobId' | 'platform' | 'createdAt'>[] = [...selectedTasks]
+  for (const usage of tokenUsages.values()) {
+    if ((!usage.syncJobId && !usage.loginCheck) || !isWithinWindow(usage.updatedAt, windowStart, null)) continue
+    if (effectiveJobId !== 'all' && usage.syncJobId !== effectiveJobId) continue
+    if (PLATFORM_KEYS.includes(usage.platform as Platform)) {
+      usageTasks.push({ id: usage.taskId, jobId: usage.syncJobId, platform: usage.platform as Platform, createdAt: usage.updatedAt })
+    }
+  }
   const selectedImports = input.tasks.filter(task =>
     task.kind === 'resume_import'
     && isWithinWindow(task.createdAt, windowStart, null)
@@ -587,22 +698,62 @@ export function buildSourcingDashboard(input: {
     }
   }
 
+  const posTokenMap = new Map<string, { counters: TokenCounters; byModule: Map<string, { totalTokens: number; turns: number; missingUsageTurns: number }> }>()
+  for (const task of usageTasks) {
+    if (!task.jobId) continue
+    const usage = tokenUsages.get(task.id)
+    if (!usage) continue
+    let entry = posTokenMap.get(task.jobId)
+    if (!entry) {
+      entry = { counters: emptyCounters(), byModule: new Map() }
+      posTokenMap.set(task.jobId, entry)
+    }
+    addCounters(entry.counters, usage)
+    for (const [mod, stats] of Object.entries(usage.byModule ?? {})) {
+      const target = entry.byModule.get(mod) ?? { totalTokens: 0, turns: 0, missingUsageTurns: 0 }
+      target.totalTokens += stats.totalTokens
+      target.turns += stats.turns
+      target.missingUsageTurns += stats.missingUsageTurns
+      entry.byModule.set(mod, target)
+    }
+  }
+
   const positions: DashboardPositionRow[] = [...posGroup.values()]
-    .map(p => ({
-      id: p.id,
-      name: p.name,
-      department: p.department,
-      city: p.city,
-      platforms: [...p.platforms],
-      viewed: p.viewed,
-      qualified: p.qualified,
-      greeted: p.greeted,
-      resumes: p.resumes,
-      imported: p.imported,
-      avgScore: p.scores.length ? round1(p.scores.reduce((a, b) => a + b, 0) / p.scores.length) : null,
-      threshold: p.threshold,
-      replyRate: ratioPct(p.resumes, p.greeted),
-    }))
+    .map(p => {
+      const tok = posTokenMap.get(p.id)
+      const tokens: DashboardPositionTokenSummary | undefined = tok ? (() => {
+        const bi = billedInput(tok.counters)
+        return {
+          totalTokens: bi + tok.counters.outputTokens,
+          billedInputTokens: bi,
+          inputTokens: tok.counters.inputTokens,
+          cacheReadTokens: tok.counters.cacheReadTokens,
+          cacheWriteTokens: tok.counters.cacheWriteTokens,
+          outputTokens: tok.counters.outputTokens,
+          reasoningTokens: tok.counters.reasoningTokens,
+          cacheRate: ratioPct(tok.counters.cacheReadTokens, bi),
+          turns: tok.counters.turns,
+          missingUsageTurns: tok.counters.missingUsageTurns,
+          byModule: [...tok.byModule.entries()].map(([module, s]) => ({ module, ...s })).sort((a, b) => b.totalTokens - a.totalTokens),
+        }
+      })() : undefined
+      return {
+        id: p.id,
+        name: p.name,
+        department: p.department,
+        city: p.city,
+        platforms: [...p.platforms],
+        viewed: p.viewed,
+        qualified: p.qualified,
+        greeted: p.greeted,
+        resumes: p.resumes,
+        imported: p.imported,
+        avgScore: p.scores.length ? round1(p.scores.reduce((a, b) => a + b, 0) / p.scores.length) : null,
+        threshold: p.threshold,
+        replyRate: ratioPct(p.resumes, p.greeted),
+        ...(tokens ? { tokens } : {}),
+      }
+    })
     .sort((a, b) => b.viewed - a.viewed || b.qualified - a.qualified)
 
   const heatmapSource = effectiveJobId === 'all'
@@ -650,5 +801,6 @@ export function buildSourcingDashboard(input: {
     radarAxes: ['供给规模', 'AI 达标率', '达标均星', '回复收简历', '入库完成率'],
     radarSeries,
     positions,
+    tokenUsage: buildTokenUsageSummary(usageTasks, tokenUsages),
   }
 }

@@ -31,7 +31,7 @@ test('model timeout, truncation and failure stops explain the model cause in rea
   assert.doesNotMatch(generic, /BROWSER_AGENT_MODEL_INCOMPLETE/)
 
   const failed = sourcingRunNotice({ detail: 'BOSS 直聘：BROWSER_AGENT_MODEL_FAILED: model=hy4flash-free HTTP 503；停止环节：匹配分析与保存', channels: [] })
-  assert.match(failed, /当前模型（hy4flash-free）调用异常.*检查模型配置/)
+  assert.equal(failed, '模型调用失败，本轮分析未完成。')
   assert.doesNotMatch(failed, /BROWSER_AGENT_MODEL_FAILED/)
 
   assert.equal(sourcingRunNotice({ detail: 'This operation was aborted', channels: [] }), '已手动停止本轮寻聘，已有结果已保留')
@@ -93,4 +93,39 @@ test('sourcingChannelReason translates raw ELEMENT_OCCLUDED errors to Chinese', 
     sourcingChannelReason('McpError: ELEMENT_NOT_FOUND: ELEMENT_NOT_FOUND'),
     '页面结构可能已变化，未能定位到目标按钮',
   )
+})
+
+test('manual cancellation from an older stopped record shows 手动停止 instead of 异常中断', () => {
+  const cancelled = 'BROWSER_AGENT_CANCELLED；停止环节：匹配分析与保存'
+  const run = {
+    status: 'stopped',
+    detail: '本轮已初筛 4 人，详情评估 4 人，已保存 4 人（达标 4 人）；BOSS 直聘：停止环节：匹配分析与保存',
+    channels: [{ platform: 'boss', status: 'stopped', detail: cancelled }],
+  }
+  const conclusion = sourcingConclusion(run)
+  assert.equal(conclusion?.label, '手动停止')
+  assert.equal(conclusion?.reason, 'BOSS 直聘 · 本轮寻聘已按你的操作停止')
+  assert.equal(conclusion?.attention, false)
+  assert.equal(sourcingChannelReason(cancelled), '已手动停止本轮寻聘，已有结果已保留')
+  assert.equal(sourcingChannelReason('操作已取消；停止环节：匹配分析与保存'), '已手动停止本轮寻聘，已有结果已保留')
+  assert.equal(sourcingConclusion({ ...run, channels: [{ platform: 'boss', status: 'stopped', detail: '操作已取消；停止环节：匹配分析与保存' }] })?.label, '手动停止')
+})
+
+test('risk pause tells the user to resume manually while an uncertain greeting still requires reconciliation', () => {
+  const run = { status: 'stopped', detail: '猎聘触发风控保护，已自动暂停', channels: [{ platform: 'liepin', status: 'stopped' }] }
+  assert.equal(sourcingConclusion(run).label, '已自动暂停')
+  assert.match(sourcingConclusion(run).reason, /手动开始寻聘/)
+  assert.equal(sourcingConclusion({ ...run, status: 'unknown' }).label, '结果待核对')
+})
+
+test('historical model errors use a concise summary across the progress and detail views', () => {
+  const detail = 'BROWSER_AGENT_MODEL_FAILED: model=some-long-model-name HTTP 429 Temporary overload'
+  const channel = { platform: 'job51', status: 'stopped', detail, errorSummary: '模型服务暂时繁忙。' }
+  const run = { status: 'stopped', detail: '本轮中断', channels: [channel] }
+  assert.equal(sourcingConclusion(run).reason, '前程无忧 · 模型服务暂时繁忙。')
+  assert.equal(sourcingRunNotice(run), sourcingConclusion(run).reason)
+  assert.equal(sourcingChannelReason(detail, channel.errorSummary), channel.errorSummary)
+  assert.equal(sourcingChannelReason(detail), '模型调用失败，本轮分析未完成。')
+  assert.equal(sourcingChannelReason('BROWSER_AGENT_MODEL_FAILED: model=demo QUOTA HTTP 429'), '模型可用额度已用完。')
+  assert.doesNotMatch(sourcingChannelReason('BROWSER_AGENT_MODEL_FAILED: model=demo HTTP 401 Bearer abc123 https://example.com/key'), /abc123|example.com/)
 })

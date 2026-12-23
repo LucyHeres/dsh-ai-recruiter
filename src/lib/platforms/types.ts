@@ -1,3 +1,4 @@
+import type { SourcingSafetyPolicy } from '../sourcing/safety-pacing.js'
 import type { AgentBrowserCall, AgentBrowserTools } from '../agent-browser-tools.js'
 import type { PositionEvidence, PositionOutcome } from '../position-evidence.js'
 import type { GreetingJob, PlatformCandidateIdentity } from '../../shared/workbench.js'
@@ -82,6 +83,7 @@ export interface PositionRoute {
 }
 /** 纯元数据 + 纯页面判断，供通用流程与既有预设共用；不 import 任何浏览器驱动。 */
 export interface PlatformDefinition {
+  sourcingSafetyPolicy?: (quota: number) => Partial<SourcingSafetyPolicy>
   sourcingEntry: string
   /** 同一推荐来源的内嵌文档地址；只识别帧快照的页面归属，
    *  顶层导航始终使用 sourcingEntry，不单独打开这些文档。 */

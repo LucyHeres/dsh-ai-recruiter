@@ -282,16 +282,48 @@ export class AgentBrowserTools {
     }
     const snapshotTool = this.tools.find(tool => tool.name === 'browser_snapshot')!
     const format: any = (snapshotTool.inputSchema.properties as any)?.format
-    const domFallback = interactionBlocked && page.format === 'semantic' && format
-      && (!Array.isArray(format.enum) || format.enum.includes('dom'))
-    const snapshot = code === 'CANDIDATE_EVIDENCE_UNREADABLE' || interactionBlocked
+    const supportsDom = !!(format && (!Array.isArray(format.enum) || format.enum.includes('dom')))
+    const supportsFrameId = !!(snapshotTool.inputSchema.properties as any)?.frameId
+    const domFallback = interactionBlocked && page.format === 'semantic' && supportsDom
+    const targetFrameId = args.frameId === undefined
+      ? (Number.isInteger(page.frameId) && page.frameId > 0 ? page.frameId : undefined)
+      : args.frameId
+    let snapshot = code === 'CANDIDATE_EVIDENCE_UNREADABLE' || interactionBlocked
       ? await snapshotTool.execute({ tabId: args.tabId, ...(domFallback ? { format: 'dom' } : {}),
         ...(args.frameId === undefined ? {} : { frameId: args.frameId }) }, signal) : undefined
+    // When an element inside an iframe is occluded, an outer-frame (frameId=0) modal/mask
+    // is often covering the iframe. Automatically observe frameId=0 if no close control is
+    // visible inside the iframe so the model is never trapped blind inside the iframe.
+    let iframeSnapshot: unknown
+    let outerFrameObstruction: { blockedFrameId: number; activeFrameId: number; returnFrameId: number } | undefined
+    if (code === 'ELEMENT_OCCLUDED' && Number.isInteger(targetFrameId) && Number(targetFrameId) > 0 && supportsFrameId) {
+      const refreshedIframe = this.pages.get(Number(args.tabId))
+      const dismissLabel = /^(?:关闭(?:此|当前)?(?:弹窗|窗口|对话框|提示|浮层|广告|引导)?|我知道了|知道了|暂不需要|暂不开启|以后再说|下次再说|稍后再说|跳过(?:引导)?|不再提示|close(?:[-_\s]+(?:dialog|modal|popup|window))?|dismiss|×|✕|✖|╳)$/i
+      const closeInIframe = !!refreshedIframe?.dialogs?.length || refreshedIframe?.items?.some((item: any) =>
+        dismissLabel.test(normalized(item.name))
+        && !statesOf(item).some(state => ['hidden', 'invisible', 'occluded', 'blocked_by_dialog', 'disabled'].includes(state)))
+      if (!closeInIframe) {
+        try {
+          const outerSnapshot = await snapshotTool.execute({ tabId: args.tabId, frameId: 0, ...(supportsDom ? { format: 'dom' } : {}) }, signal)
+          iframeSnapshot = snapshot
+          snapshot = outerSnapshot
+          outerFrameObstruction = { blockedFrameId: Number(targetFrameId), activeFrameId: 0, returnFrameId: Number(targetFrameId) }
+        } catch {
+          signal.throwIfAborted()
+        }
+      }
+    }
     return { snapshotId: page.snapshotId, evidence, ...(snapshot ? { snapshot } : {}),
+      ...(iframeSnapshot ? { iframeSnapshot } : {}),
+      ...(outerFrameObstruction ? { obstruction: outerFrameObstruction } : {}),
       ...(inspection === undefined ? {} : { inspection }), ...(inspectionError ? { inspectionError } : {}),
       ...(domFallback ? { observationMode: 'dom' } : {}),
       note: interactionBlocked
-        ? `The original input was not replayed. ${code === 'ELEMENT_HIDDEN' ? 'The browser reported a hidden target, not proof of a covering overlay. A dropdown may expose an internal search input that is not its visible trigger.' : 'The browser reported a failed hit-test, which may involve another layer of the same component or a real obstruction.'} Inspection describes the failed target and its ancestors, not permission to click. Use the fresh snapshot refs to identify the visible trigger or resolve a real obstruction; do not repeat the unchanged failed target.`
+        ? `The original input was not replayed. ${code === 'ELEMENT_HIDDEN'
+          ? 'The browser reported a hidden target, not proof of a covering overlay. A dropdown may expose an internal search input that is not its visible trigger.'
+          : outerFrameObstruction
+            ? `目标在 iframe (frameId=${outerFrameObstruction.blockedFrameId}) 内被遮挡（ELEMENT_OCCLUDED），遮挡弹窗/遮罩层很可能位于外层主帧（已自动切换到 frameId=0 的最新快照）。请先在 frameId=0 找到并关闭弹窗（如「×」「关闭」「我知道了」「暂不需要」「跳过」或先 browser_inspect_element 核对无文字关闭图标，或尝试 browser_press_key(Escape)），关闭确认后再切回 frameId=${outerFrameObstruction.returnFrameId}。不要重复点击被遮挡目标，也不要连续只调 browser_snapshot。`
+            : '目标被页面前景遮挡（ELEMENT_OCCLUDED），原始点击未派发。请优先查找并关闭前景弹窗或遮罩层（检查「×」「关闭」「我知道了」「暂不需要」「跳过」按钮，无文字关闭图标先 browser_inspect_element 核对关闭语义再点击，或尝试 browser_press_key(Escape)；若当前在 iframe 内，也可检查外层 frameId=0）。不要重复点击被遮挡目标，也不要连续只调 browser_snapshot。'}`
         : 'Current identity evidence, not permission to click. Hidden or modal-background identity sources are invalid; choose a readable related source or resolve the foreground.' }
   }
   private withoutStaleSnapshot(value: any): any {

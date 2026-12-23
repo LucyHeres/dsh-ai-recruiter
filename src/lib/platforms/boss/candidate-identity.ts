@@ -54,6 +54,11 @@ export function bossCandidateIdentity(page: any, refs: string[], broker: AgentBr
   try { if (new URL(pageUrl).origin !== 'https://www.zhipin.com') return } catch { return }
   const numericIds = new Set<string>(), encryptedIds = new Set<string>()
   for (const ref of new Set(refs)) {
+    // The extension exposes links on snapshot items even when inspection omits href.
+    const item = page.items?.find((row: any) => row.ref === ref)
+    const link = extractIdFromBossUrl(item?.href, /\/(?:geek|resume|candidate|profile)(?:[/.]|$)/i)
+    if (link.numeric) numericIds.add(link.numeric)
+    if (link.encrypted) encryptedIds.add(link.encrypted)
     const detail = broker.getInspection(page, ref)
     for (const node of [detail?.element, ...(detail?.ancestors ?? [])]) {
       if (!node || ['body', 'html', 'main'].includes(String(node.tagName ?? '').toLowerCase())) break
@@ -114,6 +119,8 @@ function collectSignals(record: Record<string, unknown>): string[] {
     if (text.length >= 2 && text.length <= 60) signals.push(text)
   }
   push(record.ageDesc)
+  push(record.degreeNameDesc); push(record.geekDegreeName); push(record.schoolName); push(record.companyName)
+  push(record.expectPosition); push(record.expectCityName)
   if (typeof record.geekAge === 'number' && record.geekAge >= 16 && record.geekAge <= 75) signals.push(`${record.geekAge}岁`)
   else push(record.geekAge)
   push(record.geekDegree); push(record.degreeName); push(record.degreeCategory)
@@ -138,17 +145,21 @@ export function extractBossNetworkCandidates(payload: unknown): BossNetworkCandi
   let visited = 0
 
   const inspectRecord = (raw: Record<string, unknown>) => {
-    const card = raw.geekCard && typeof raw.geekCard === 'object' && !Array.isArray(raw.geekCard)
-      ? { ...raw, ...(raw.geekCard as Record<string, unknown>) }
-      : raw.geekBaseInfo && typeof raw.geekBaseInfo === 'object' && !Array.isArray(raw.geekBaseInfo)
-        ? { ...raw, ...(raw.geekBaseInfo as Record<string, unknown>) }
-        : raw
+    // Detail responses can put the ID on the envelope and the name/experience under geekInfo.
+    let card = raw
+    for (const field of ['geekCard', 'geekInfo', 'geekDetailInfo', 'geekBaseInfo']) {
+      const nested = card[field]
+      if (!nested || typeof nested !== 'object' || Array.isArray(nested)) continue
+      const child = nested as Record<string, unknown>
+      if (card.geekId != null && child.geekId != null && String(card.geekId) !== String(child.geekId)) return
+      card = { ...card, ...child }
+    }
     const nameRaw = card.geekName ?? card.name
     if (typeof nameRaw !== 'string') return
     const name = normalized(nameRaw)
     if (!name || name.length > 30) return
-    const rawGeekId = card.geekId ?? (card.geekName || card.expectPositionName || card.geekWorks || card.friendSource === 0 ? card.uid : undefined)
-    const geekId = rawGeekId !== undefined && rawGeekId !== null && numericUid.test(String(rawGeekId).trim())
+    const rawGeekId = card.geekId ?? (card !== raw || card.geekName || card.expectPositionName || card.geekWorks || card.friendSource === 0 ? card.uid : undefined)
+    const geekId = (typeof rawGeekId !== 'number' || Number.isSafeInteger(rawGeekId)) && rawGeekId !== undefined && rawGeekId !== null && numericUid.test(String(rawGeekId).trim())
       ? String(rawGeekId).trim() : undefined
     const rawEnc = card.encryptGeekId ?? card.encGeekId ?? card.encryptUid
     const encryptGeekId = typeof rawEnc === 'string' && validId.test(rawEnc.trim()) ? rawEnc.trim() : undefined

@@ -8,7 +8,7 @@ import { Store, hash } from '../lib/lib/store.js'
 import { syncLiepinResumes, refreshLiepinAttachment, assertLiepinResumeRead } from '../lib/lib/platforms/liepin/resume-sync.js'
 import { liepinResumeResponses } from '../lib/lib/platforms/liepin/received-resumes.js'
 import { resumeFileFingerprint } from '../lib/lib/received-resume-file.js'
-import { receivedResumes, saveReceivedResume, updateReceivedResume } from '../lib/lib/received-resume-store.js'
+import { receivedResumes, saveReceivedResume, updateReceivedResume, clearReceivedResumeRecords } from '../lib/lib/received-resume-store.js'
 
 const person = index => ({ key: hash(`resume_${index}`), platform: 'liepin', name: `候选人${index}`,
   platformIdentity: { kind: 'resume', id: `resume_${index}`, source: 'card_class' }, fields: [], score: 90 })
@@ -29,7 +29,7 @@ async function withStore(run) {
   finally { await rm(root, { recursive: true, force: true }) }
 }
 
-function fixture({ count = 1, cached = [], attachment = false, fail = [], foreignResponse = false, pendingRefresh = false, unavailable = [], wrongNoticeName = false, login = false, unknown = false,
+function fixture({ count = 1, incremental = false, cached = [], attachment = false, fail = [], foreignResponse = false, pendingRefresh = false, unavailable = [], wrongNoticeName = false, login = false, unknown = false,
   initialFilterSelected = true, resetFilterClicks = 0, filterDelay = 0, withWait = false, nameInChat = false, newTab = false, sharedName = false, cachedList = false } = {}) {
   let current, guard, active = 0, preview = false, unavailableDialog = false, navigated = false, pendingReads = 0
   let filterSelected = initialFilterSelected, filterClicks = 0, pendingFilterFrames = 0
@@ -55,7 +55,7 @@ function fixture({ count = 1, cached = [], attachment = false, fail = [], foreig
     if (name === 'browser_navigate') {
       if (!navigated) {
         navigated = true
-        if (!cachedList) observe('contacts', liepinResumeResponses.contacts, response(Array.from({ length: count }, (_, i) => ({ ...contact(i), name: person(sharedName ? 0 : i).name }))))
+        if (!cachedList) observe('contacts', liepinResumeResponses.contacts, response(Array.from({ length: incremental ? 1 : count }, (_, i) => ({ ...contact(i), name: person(sharedName ? 0 : i).name }))))
         for (const i of cached) observe(`cached-${i}`, liepinResumeResponses.messages, messages(i, attachment))
       }
       return {}
@@ -93,6 +93,7 @@ function fixture({ count = 1, cached = [], attachment = false, fail = [], foreig
         observe(`contacts-filter-${filterClicks}`, liepinResumeResponses.contacts, response(Array.from({ length: count }, (_, i) => contact(i))))
       } else if (args.ref.startsWith('person-')) {
         active = Number(args.ref.slice(7))
+        if (incremental && active === 0) observe('later', liepinResumeResponses.contacts, response([contact(1), contact(0)]))
         if (login && active === 0) throw Object.assign(new Error('PLATFORM_LOGIN_REQUIRED'), { code: 'PLATFORM_LOGIN_REQUIRED' })
         if (unknown && active === 0) throw new Error('BROWSER_WRITE_OUTCOME_UNKNOWN')
         if (unavailable.includes(active)) { unavailableDialog = true; return {} }
@@ -142,6 +143,7 @@ test('same-name contacts are navigated separately and linked only by each fresh 
   assert.equal(result.status, 'completed')
   const files = await receivedResumes(store)
   assert.equal(files.length, 2)
+  assert.equal(result.newResumes, 2)
   for (const i of [0, 1]) assert.ok(files.some(row => row.resumeId === `resume_${i}` && row.conversationId === `chat_${i}` && row.messageId === `message_${i}`))
 }))
 
@@ -149,6 +151,7 @@ test('same-name rows cannot reuse an old chat response when the current click pr
   const f = fixture({ count: 2, cached: [0], attachment: true, sharedName: true })
   const result = await syncLiepinResumes(f.broker, f.people, store, AbortSignal.timeout(20000))
   assert.equal(result.status, 'partial'); assert.match(result.detail, /PLATFORM_RESUME_RESPONSE_MISSING/)
+  assert.match(result.detail, /等待了 8 秒/)
   assert.equal(f.calls.some(c => c.name === 'browser_network_response' && c.args.responseRef === 'cached-0'), false)
   const files = await receivedResumes(store)
   assert.equal(files.length, 1); assert.equal(files[0].resumeId, 'resume_1')
@@ -264,7 +267,7 @@ test('a candidate response read failure preserves partial results and continues 
   const result = await syncLiepinResumes(f.broker, f.people, store, AbortSignal.timeout(15000))
   assert.equal(result.status, 'partial'); assert.equal(result.scanned, 2)
   assert.ok(f.calls.some(call => call.name === 'browser_click' && call.args.ref === 'person-1'))
-  assert.match(result.detail, /1 位候选人读取失败/)
+  assert.match(result.detail, /1 次读取失败/)
   const rows = await receivedResumes(store)
   assert.equal(rows.length, 1); assert.equal(rows[0].resumeId, 'resume_1')
 }))
@@ -372,4 +375,152 @@ test('Liepin sync finds non-label 有简历 tab and ignores non-blocking unread 
   assert.equal(result.matched, 1)
   assert.equal(result.updated, 1)
   assert.ok(f.calls.some(call => call.name === 'browser_click' && call.args.ref === 'received'))
+}))
+
+test('Liepin sync prefers existing chat tab when multiple inactive Liepin tabs are open', async () => withStore(async store => {
+  const f = fixture({ count: 1 })
+  const listTool = f.broker.tools.find(tool => tool.name === 'browser_list_tabs')
+  listTool.execute = async () => ({
+    tabs: [
+      { tabId: 3, url: 'https://lpt.liepin.com/recommend', active: false },
+      { tabId: 7, url: 'https://lpt.liepin.com/chat/im', active: false },
+    ],
+  })
+  const result = await syncLiepinResumes(f.broker, f.people, store, AbortSignal.timeout(15000))
+  assert.equal(result.status, 'completed')
+  assert.equal(result.matched, 1)
+  assert.ok(f.calls.some(call => call.name === 'browser_navigate' && call.args.tabId === 7))
+}))
+
+test('Liepin sync rebinds a unique contact row even when its y offset shifts slightly between snapshots', async () => withStore(async store => {
+  const f = fixture({ count: 1 })
+  let snaps = 0
+  const snapTool = f.broker.tools.find(tool => tool.name === 'browser_snapshot'), runSnap = snapTool.execute
+  snapTool.execute = async args => {
+    const page = await runSnap(args)
+    snaps++
+    page.items = page.items.map(item => item.ref === 'person-0' ? { ...item, bounds: { ...item.bounds, y: snaps * 10 } } : item)
+    return page
+  }
+  const result = await syncLiepinResumes(f.broker, f.people, store, AbortSignal.timeout(15000))
+  assert.equal(result.status, 'completed')
+  assert.equal(result.matched, 1)
+  assert.equal(result.updated, 1)
+}))
+
+test('Liepin sync completes cleanly when only same-name unrelated contacts exist and reports no new resumes', async () => withStore(async store => {
+  const f = fixture({ count: 2, sharedName: true })
+  // Target has the same display name (候选人0) as the two observed contacts, but a different resume ID.
+  const target = {
+    ...person(0),
+    key: hash('resume_target_other'),
+    platformIdentity: { kind: 'resume', id: 'resume_target_other', source: 'card_class' },
+  }
+  // Hide the second contact from the visible DOM list to simulate an unreached same-name historical row.
+  const snapTool = f.broker.tools.find(tool => tool.name === 'browser_snapshot'), runSnap = snapTool.execute
+  snapTool.execute = async args => {
+    const page = await runSnap(args)
+    page.items = page.items.filter(item => item.ref !== 'person-1')
+    return page
+  }
+  const result = await syncLiepinResumes(f.broker, [target], store, AbortSignal.timeout(15000))
+  assert.equal(result.status, 'completed')
+  assert.equal(result.matched, 0)
+  assert.equal(result.updated, 0)
+  assert.match(result.detail, /暂未发现当前职位候选人的新简历/)
+  assert.doesNotMatch(result.detail, /简历 ID 缺失|尚未在列表中定位/)
+}))
+
+test('Liepin sync still marks partial when an exact resume-ID matched contact cannot be located in the list', async () => withStore(async store => {
+  const f = fixture({ count: 1 })
+  const snapTool = f.broker.tools.find(tool => tool.name === 'browser_snapshot'), runSnap = snapTool.execute
+  snapTool.execute = async args => {
+    const page = await runSnap(args)
+    page.items = page.items.filter(item => item.ref !== 'person-0')
+    return page
+  }
+  const result = await syncLiepinResumes(f.broker, f.people, store, AbortSignal.timeout(15000))
+  assert.equal(result.status, 'partial')
+  assert.match(result.detail, /1 个关联会话尚未在列表中定位/)
+}))
+
+test('a disappearing conversation is counted and explained without clicking the stale row', async () => withStore(async store => {
+  const f = fixture()
+  const inspect = f.broker.getInspection
+  let reads = 0
+  f.broker.getInspection = (page, ref) => ref === 'person-0' && [2, 3].includes(++reads) ? undefined : inspect(page, ref)
+  const result = await syncLiepinResumes(f.broker, f.people, store, AbortSignal.timeout(15000))
+  assert.equal(result.status, 'partial')
+  assert.equal(result.unresolvedRows, 1)
+  assert.match(result.detail, /会话列表刷新后，无法确认部分会话对应的候选人/)
+  assert.doesNotMatch(result.detail, /已更新 0 份|^；/)
+  assert.equal(f.calls.some(c => c.name === 'browser_click' && c.args.ref === 'person-0'), false)
+}))
+
+test('a transient contact list rerender is resolved with one fresh observation', async () => withStore(async store => {
+  const f = fixture({attachment:true})
+  const inspect = f.broker.getInspection
+  let reads = 0
+  f.broker.getInspection = (page, ref) => ref === 'person-0' && ++reads === 2 ? undefined : inspect(page, ref)
+  const result = await syncLiepinResumes(f.broker, f.people, store, AbortSignal.timeout(15000))
+  assert.equal(result.status, 'completed')
+  assert.equal(result.newResumes, 1)
+  assert.equal(f.calls.filter(c => c.name === 'browser_click' && c.args.ref === 'person-0').length, 1)
+}))
+
+test('only new attachment identities count, including after link refresh, aliases and clearing the list', async () => withStore(async store => {
+  async function run(attachment) {
+    const f = fixture({attachment})
+    return syncLiepinResumes(f.broker,[...f.people,{...f.people[0],key:hash('alias')}],store,AbortSignal.timeout(15000))
+  }
+  assert.equal((await run(false)).newResumes, 0)
+  assert.equal((await run(true)).newResumes, 1)
+  const [record] = await receivedResumes(store)
+  await updateReceivedResume(store,record.id,row => { row.downloadUrl = 'https://example.org/expired' })
+  assert.equal((await run(true)).newResumes, 0)
+  assert.equal((await receivedResumes(store)).length,1)
+  await clearReceivedResumeRecords(store)
+  assert.equal((await run(true)).newResumes, 0)
+}))
+
+test('a new list response during processing adds a target without repeating the first', async () => withStore(async store => {
+  const f = fixture({ count: 2, incremental: true, attachment: true })
+  const result = await syncLiepinResumes(f.broker, f.people, store, AbortSignal.timeout(20000))
+  assert.equal(result.status, 'completed')
+  assert.equal(result.newResumes, 2)
+  assert.equal((await receivedResumes(store)).length, 2)
+  assert.deepEqual(f.calls.filter(c => c.name === 'browser_click' && c.args.ref.startsWith('person-')).map(c => c.args.ref), ['person-0', 'person-1'])
+  assert.equal(f.calls.filter(c => c.name === 'browser_network_response' && c.args.responseRef === 'later').length, 1)
+}))
+
+test('sync chooses the next visible row from a reordered page after each contact', async () => withStore(async store => {
+  const f = fixture({ count: 3 })
+  const snapshot = f.broker.tools.find(t => t.name === 'browser_snapshot'), read = snapshot.execute
+  snapshot.execute = async args => {
+    const page = await read(args)
+    if (f.calls.some(c => c.name === 'browser_click' && c.args.ref === 'person-0')) page.items.reverse()
+    return page
+  }
+  const result = await syncLiepinResumes(f.broker, f.people, store, AbortSignal.timeout(20000))
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(f.calls.filter(c => c.name === 'browser_click' && c.args.ref.startsWith('person-')).map(c => c.args.ref), ['person-0','person-2','person-1'])
+}))
+
+test('a verified active chat moving down must not hide a namesake at its old position', async () => withStore(async store => {
+  const f = fixture({ count: 2, sharedName: true, attachment: true })
+  const snap = f.broker.tools.find(t => t.name === 'browser_snapshot'), read = snap.execute
+  snap.execute = async args => {
+    const page = await read(args)
+    if (f.calls.some(c => c.name === 'browser_click' && c.args.ref === 'person-0')) {
+      for (const item of page.items.filter(r => r.ref.startsWith('person-'))) {
+        item.bounds.y = 50 - item.bounds.y
+        if (item.ref === 'person-0') item.states = ['selected']
+      }
+    }
+    return page
+  }
+  const result = await syncLiepinResumes(f.broker, f.people, store, AbortSignal.timeout(15000))
+  assert.deepEqual(f.calls.filter(c => c.name === 'browser_click' && c.args.ref.startsWith('person-')).map(c => c.args.ref), ['person-0', 'person-1'])
+  assert.equal(result.newResumes, 2)
+  assert.equal(result.status, 'completed')
 }))

@@ -250,7 +250,7 @@ test('Workbench.sourcingDashboard RPC and SourcingDashboard React view render al
   assert.equal(dashboard.roi.rounds, 1)
   assert.equal(dashboard.kpis.viewed, 40)
 
-  const stateValues = ['30d', 'all', dashboard, false, '', 0, 'bubble', 4.0, null, null]
+  const stateValues = ['30d', 'all', dashboard, false, '', 0, 'bubble', 'day', [], 4.0, null, null]
   let idx = 0
   const react = { ...require('react'), useEffect() {}, useState: () => [stateValues[idx++], () => {}] }
   const { SourcingDashboard } = renderModule('src/client/features/sourcing-dashboard.tsx', react)
@@ -265,4 +265,5 @@ test('Workbench.sourcingDashboard RPC and SourcingDashboard React view render al
   assert.ok(text.includes('AI 筛除归因（双层环图）'))
   assert.ok(text.includes('三平台综合效能雷达'))
   assert.ok(text.includes('AI 功能渗透与健康度'))
+  assert.ok(text.includes('Token 消耗趋势'))
 })
